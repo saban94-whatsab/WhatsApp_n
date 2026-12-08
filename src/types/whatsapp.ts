@@ -33,6 +33,7 @@ export interface WhatsAppConversation {
   windowOpen: boolean;
   windowExpiresLabel: string;
   lastMessageAt: string;
+  lastMessagePreview?: string;
   notes: string;
   channelLabel: string;
   messages: WhatsAppMessage[];

@@ -11,6 +11,7 @@ interface ConversationListProps {
   statusFilter: 'all' | ConversationStatus;
   onStatusFilterChange: (status: 'all' | ConversationStatus) => void;
   isLoading: boolean;
+  onSeedDemo?: () => void;
 }
 
 const STATUS_LABELS: Record<ConversationStatus, string> = {
@@ -41,6 +42,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
   statusFilter,
   onStatusFilterChange,
   isLoading,
+  onSeedDemo,
 }) => {
   return (
     <aside className="flex h-full w-full flex-col border-l border-slate-200 bg-white lg:w-80 xl:w-88 shrink-0">
@@ -112,9 +114,11 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             <MessageSquare className="h-8 w-8 text-slate-300" aria-hidden="true" />
             <p className="mt-3 text-sm font-medium text-slate-900">לא נמצאו שיחות תואמות</p>
             <p className="mt-1 text-xs text-slate-500">
-              נסה לשנות את מילות החיפוש או לאפס את מסנן הסטטוס.
+              {searchQuery || statusFilter !== 'all'
+                ? 'נסה לשנות את מילות החיפוש או לאפס את מסנן הסטטוס.'
+                : 'פתח שיחה חדשה או טען שיחות דוגמה ראשוניות ל-Firestore.'}
             </p>
-            {(searchQuery || statusFilter !== 'all') && (
+            {(searchQuery || statusFilter !== 'all') ? (
               <button
                 type="button"
                 onClick={() => {
@@ -125,6 +129,16 @@ export const ConversationList: React.FC<ConversationListProps> = ({
               >
                 איפוס סינון
               </button>
+            ) : (
+              onSeedDemo && (
+                <button
+                  type="button"
+                  onClick={onSeedDemo}
+                  className="mt-4 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  טען שיחות דוגמה ל-Firestore
+                </button>
+              )
             )}
           </div>
         ) : (
@@ -162,7 +176,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                   </div>
 
                   <p className="mt-1 truncate text-xs text-slate-600">
-                    {lastMsg?.text || 'אין הודעות עדיין'}
+                    {conv.lastMessagePreview || lastMsg?.text || 'אין הודעות עדיין'}
                   </p>
 
                   <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-500">

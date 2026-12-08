@@ -1,0 +1,238 @@
+{
+  "entities": {
+    "Conversation": {
+      "title": "Conversation",
+      "description": "WhatsApp customer conversation thread owned by an authenticated workspace agent.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "contactName": {
+          "type": "string",
+          "description": "Customer display name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "phone": {
+          "type": "string",
+          "description": "Customer phone number in E.164 format.",
+          "minLength": 8,
+          "maxLength": 20,
+          "pattern": "^\\+?[0-9]{8,16}$"
+        },
+        "status": {
+          "type": "string",
+          "description": "Conversation workflow status.",
+          "enum": ["open", "pending", "closed"]
+        },
+        "unreadCount": {
+          "type": "integer",
+          "description": "Unread inbound messages count."
+        },
+        "windowOpen": {
+          "type": "boolean",
+          "description": "Whether the 24-hour Meta Customer Service Window is active."
+        },
+        "windowExpiresLabel": {
+          "type": "string",
+          "description": "Human-readable 24h window label.",
+          "maxLength": 120
+        },
+        "lastMessagePreview": {
+          "type": "string",
+          "description": "Latest message preview text.",
+          "maxLength": 500
+        },
+        "lastMessageAt": {
+          "type": "string",
+          "description": "Short display time of latest message.",
+          "maxLength": 32
+        },
+        "notes": {
+          "type": "string",
+          "description": "Internal agent notes.",
+          "maxLength": 2000
+        },
+        "channelLabel": {
+          "type": "string",
+          "description": "Messaging channel display label.",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "contactName",
+        "phone",
+        "status",
+        "unreadCount",
+        "windowOpen",
+        "windowExpiresLabel",
+        "lastMessagePreview",
+        "lastMessageAt",
+        "notes",
+        "channelLabel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Individual WhatsApp message stored inside a conversation subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the conversation owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "conversationId": {
+          "type": "string",
+          "description": "Parent conversation document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "wamid": {
+          "type": "string",
+          "description": "Meta WhatsApp message ID.",
+          "maxLength": 256
+        },
+        "direction": {
+          "type": "string",
+          "description": "Message direction.",
+          "enum": ["inbound", "outbound"]
+        },
+        "type": "string",
+        "text": {
+          "type": "string",
+          "description": "Message text content.",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "templateName": {
+          "type": "string",
+          "description": "Approved Meta template name if template message.",
+          "maxLength": 128
+        },
+        "timestampLabel": {
+          "type": "string",
+          "description": "Display time label.",
+          "maxLength": 32
+        },
+        "status": {
+          "type": "string",
+          "description": "Delivery status.",
+          "enum": ["queued", "sent", "delivered", "read", "failed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "conversationId",
+        "direction",
+        "type",
+        "text",
+        "timestampLabel",
+        "status",
+        "createdAt"
+      ]
+    },
+    "DeliveryLog": {
+      "title": "DeliveryLog",
+      "description": "Webhook or API delivery event recorded for a conversation.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the conversation owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "conversationId": {
+          "type": "string",
+          "description": "Parent conversation document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "timestampLabel": {
+          "type": "string",
+          "description": "Display time label.",
+          "maxLength": 32
+        },
+        "event": {
+          "type": "string",
+          "description": "Event identifier.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "status": {
+          "type": "string",
+          "description": "Log severity status.",
+          "enum": ["ok", "pending", "error"]
+        },
+        "detail": {
+          "type": "string",
+          "description": "Human-readable event summary.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "conversationId",
+        "timestampLabel",
+        "event",
+        "status",
+        "detail",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/conversations/{conversationId}": {
+      "schema": {
+        "$ref": "#/entities/Conversation"
+      },
+      "description": "WhatsApp conversations scoped to the authenticated owner."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/Message"
+      },
+      "description": "Chronological WhatsApp messages inside a conversation."
+    },
+    "/conversations/{conversationId}/logs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/DeliveryLog"
+      },
+      "description": "Delivery and webhook diagnostic logs inside a conversation."
+    }
+  }
+}

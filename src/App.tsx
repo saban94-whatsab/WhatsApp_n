@@ -1,5 +1,7 @@
-import {Plus} from 'lucide-react';
+import {User, onAuthStateChanged, signOut} from 'firebase/auth';
+import {LogOut, Plus} from 'lucide-react';
 import React, {useEffect, useMemo, useState} from 'react';
+import {AuthGate} from './components/AuthGate';
 import {CloudApiSettingsView} from './components/CloudApiSettingsView';
 import {ContactDetailsPanel} from './components/ContactDetailsPanel';
 import {ConversationList} from './components/ConversationList';
@@ -8,16 +10,29 @@ import {NewConversationModal} from './components/NewConversationModal';
 import {OfflineIndicator} from './components/OfflineIndicator';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {TemplatesView} from './components/TemplatesView';
-import {APPROVED_TEMPLATES, INITIAL_CONVERSATIONS} from './data/initialData';
+import {APPROVED_TEMPLATES} from './data/initialData';
+import {auth} from './firebase';
+import {
+  ConversationSummaryDoc,
+  appendMessageInFirestore,
+  createConversationInFirestore,
+  markConversationReadInFirestore,
+  seedStarterConversations,
+  subscribeConversationLogs,
+  subscribeConversationMessages,
+  subscribeConversations,
+  updateConversationNotesInFirestore,
+  updateConversationStatusInFirestore,
+} from './services/firestoreWhatsApp';
 import {fetchCloudApiHealth, fetchMetaTemplates, sendWhatsAppMessage} from './services/whatsappApi';
 import {
   CloudApiHealth,
   ConversationStatus,
+  DeliveryLogEntry,
   WhatsAppConversation,
+  WhatsAppMessage,
   WhatsAppTemplate,
 } from './types/whatsapp';
-
-const STORAGE_KEY = 'kapso_wa_conversations_v1';
 
 type ActiveTab = 'inbox' | 'templates' | 'settings';
 
@@ -35,21 +50,17 @@ function interpolateTemplate(template: WhatsAppTemplate, params: string[]): stri
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('inbox');
-  const [conversations, setConversations] = useState<WhatsAppConversation[]>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved) as WhatsAppConversation[];
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {
-      // Fallback to initial workspace data
-    }
-    return INITIAL_CONVERSATIONS;
-  });
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [firestoreError, setFirestoreError] = useState<Error | null>(null);
 
-  const [selectedId, setSelectedId] = useState<string>(() => conversations[0]?.id || '');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('inbox');
+  const [conversations, setConversations] = useState<ConversationSummaryDoc[]>([]);
+  const [loadingConversations, setLoadingConversations] = useState(true);
+  const [selectedId, setSelectedId] = useState<string>('');
+  const [activeMessages, setActiveMessages] = useState<WhatsAppMessage[]>([]);
+  const [activeLogs, setActiveLogs] = useState<DeliveryLogEntry[]>([]);
+
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | ConversationStatus>('all');
   const [mobileShowThread, setMobileShowThread] = useState(false);
@@ -69,6 +80,20 @@ export default function App() {
     checks: {accessToken: false, phoneNumberId: false, verifyToken: false},
   });
   const [isCheckingHealth, setIsCheckingHealth] = useState(false);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setAuthReady(true);
+      if (!currentUser) {
+        setConversations([]);
+        setSelectedId('');
+        setActiveMessages([]);
+        setActiveLogs([]);
+      }
+    });
+    return unsubscribe;
+  }, []);
 
   const refreshHealth = async () => {
     setIsCheckingHealth(true);
@@ -90,42 +115,115 @@ export default function App() {
     void refreshTemplates();
   }, []);
 
+  const uid = user?.uid || null;
+
+  // Real-time Firestore listener for conversations list
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(conversations));
-    } catch {
-      // Ignore storage quota errors
+    if (!authReady || !uid) return;
+    setLoadingConversations(true);
+    const unsubscribe = subscribeConversations(
+      uid,
+      (items) => {
+        setConversations(items);
+        setLoadingConversations(false);
+        setSelectedId((prev) => {
+          if (prev && items.some((i) => i.id === prev)) return prev;
+          return items[0]?.id || '';
+        });
+      },
+      (err) => {
+        setLoadingConversations(false);
+        setFirestoreError(err);
+      },
+    );
+    return unsubscribe;
+  }, [authReady, uid]);
+
+  // Real-time Firestore listeners for active conversation messages & logs
+  useEffect(() => {
+    if (!authReady || !uid || !selectedId) {
+      setActiveMessages([]);
+      setActiveLogs([]);
+      return;
     }
-  }, [conversations]);
 
-  const filteredConversations = useMemo(() => {
+    const unsubMessages = subscribeConversationMessages(
+      uid,
+      selectedId,
+      setActiveMessages,
+      (err) => setFirestoreError(err),
+    );
+    const unsubLogs = subscribeConversationLogs(
+      uid,
+      selectedId,
+      setActiveLogs,
+      (err) => setFirestoreError(err),
+    );
+
+    return () => {
+      unsubMessages();
+      unsubLogs();
+    };
+  }, [authReady, uid, selectedId]);
+
+  const filteredConversations: WhatsAppConversation[] = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return conversations.filter((conv) => {
-      const matchesStatus = statusFilter === 'all' || conv.status === statusFilter;
-      const matchesQuery =
-        !q ||
-        conv.contactName.toLowerCase().includes(q) ||
-        conv.phone.toLowerCase().includes(q);
-      return matchesStatus && matchesQuery;
-    });
-  }, [conversations, searchQuery, statusFilter]);
+    return conversations
+      .filter((conv) => {
+        const matchesStatus = statusFilter === 'all' || conv.status === statusFilter;
+        const matchesQuery =
+          !q ||
+          conv.contactName.toLowerCase().includes(q) ||
+          conv.phone.toLowerCase().includes(q);
+        return matchesStatus && matchesQuery;
+      })
+      .map((c) => ({
+        ...c,
+        messages: c.id === selectedId ? activeMessages : [],
+        logs: c.id === selectedId ? activeLogs : [],
+      }));
+  }, [conversations, searchQuery, statusFilter, selectedId, activeMessages, activeLogs]);
 
-  const activeConversation = useMemo(
-    () => conversations.find((c) => c.id === selectedId) || null,
-    [conversations, selectedId],
-  );
+  const activeConversation: WhatsAppConversation | null = useMemo(() => {
+    const found = conversations.find((c) => c.id === selectedId);
+    if (!found) return null;
+    return {
+      ...found,
+      messages: activeMessages,
+      logs: activeLogs,
+    };
+  }, [conversations, selectedId, activeMessages, activeLogs]);
+
+  if (firestoreError) {
+    throw firestoreError;
+  }
+
+  if (!authReady) {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-slate-50 text-sm text-slate-500">
+        טוען חיבור מאובטח ל-Firebase...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthGate />;
+  }
 
   const handleSelectConversation = (id: string) => {
     setSelectedId(id);
     setMobileShowThread(true);
     setSendError(null);
-    setConversations((prev) =>
-      prev.map((c) => (c.id === id ? {...c, unreadCount: 0} : c)),
-    );
+    const target = conversations.find((c) => c.id === id);
+    if (target && target.unreadCount > 0) {
+      void markConversationReadInFirestore(id).catch((err) =>
+        setFirestoreError(err instanceof Error ? err : new Error(String(err))),
+      );
+    }
   };
 
   const handleSendText = async (text: string) => {
-    if (!activeConversation) return;
+    if (!activeConversation || !uid) return;
     setIsSending(true);
     setSendError(null);
 
@@ -139,69 +237,42 @@ export default function App() {
 
     if (!res.ok) {
       setSendError(res.error || 'שליחת ההודעה נכשלה');
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === activeConversation.id
-            ? {
-                ...c,
-                logs: [
-                  {
-                    id: `log-${Date.now()}`,
-                    timestamp,
-                    event: 'messages.send.error',
-                    status: 'error',
-                    detail: res.error || 'שגיאה בשליחה ל-Meta Cloud API',
-                  },
-                  ...c.logs,
-                ],
-              }
-            : c,
-        ),
-      );
-      setIsSending(false);
-      return;
     }
 
-    setConversations((prev) =>
-      prev.map((c) =>
-        c.id === activeConversation.id
-          ? {
-              ...c,
-              lastMessageAt: timestamp,
-              messages: [
-                ...c.messages,
-                {
-                  id: `msg-${Date.now()}`,
-                  wamid: res.wamid,
-                  direction: 'outbound',
-                  type: 'text',
-                  text,
-                  timestamp,
-                  status: res.mode === 'live' ? 'sent' : 'queued',
-                },
-              ],
-              logs: [
-                {
-                  id: `log-${Date.now()}`,
-                  timestamp,
-                  event: res.mode === 'live' ? 'messages.send.live' : 'messages.send.preview',
-                  status: res.mode === 'live' ? 'ok' : 'pending',
-                  detail:
-                    res.mode === 'live'
-                      ? `נשלח דרך Meta Graph API (${res.wamid})`
-                      : 'נרשם בתור תצוגה מקומית (הגדר מפתחות Meta ב-Vercel לשליחה חיה)',
-                },
-                ...c.logs,
-              ],
-            }
-          : c,
-      ),
-    );
-    setIsSending(false);
+    try {
+      await appendMessageInFirestore({
+        uid,
+        conversationId: activeConversation.id,
+        direction: 'outbound',
+        messageType: 'text',
+        text,
+        wamid: res.wamid,
+        status: res.ok ? (res.mode === 'live' ? 'sent' : 'queued') : 'failed',
+        timestampLabel: timestamp,
+        windowOpen: activeConversation.windowOpen,
+        windowExpiresLabel: activeConversation.windowExpiresLabel,
+        unreadCount: activeConversation.unreadCount,
+        logEvent: res.ok
+          ? res.mode === 'live'
+            ? 'messages.send.live'
+            : 'messages.send.preview'
+          : 'messages.send.error',
+        logStatus: res.ok ? (res.mode === 'live' ? 'ok' : 'pending') : 'error',
+        logDetail: res.ok
+          ? res.mode === 'live'
+            ? `נשלח דרך Meta Graph API (${res.wamid})`
+            : 'נשמר ב-Firestore במצב תצוגה מקומית'
+          : res.error || 'שגיאה בשליחה ל-Meta Cloud API',
+      });
+    } catch (err) {
+      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setIsSending(false);
+    }
   };
 
   const handleSendTemplate = async (template: WhatsAppTemplate, params: string[]) => {
-    if (!activeConversation) return;
+    if (!activeConversation || !uid) return;
     setIsSending(true);
     setSendError(null);
 
@@ -222,43 +293,57 @@ export default function App() {
       return;
     }
 
-    setConversations((prev) =>
-      prev.map((c) =>
-        c.id === activeConversation.id
-          ? {
-              ...c,
-              lastMessageAt: timestamp,
-              messages: [
-                ...c.messages,
-                {
-                  id: `msg-${Date.now()}`,
-                  wamid: res.wamid,
-                  direction: 'outbound',
-                  type: 'template',
-                  templateName: template.name,
-                  text: renderedBody,
-                  timestamp,
-                  status: res.mode === 'live' ? 'sent' : 'queued',
-                },
-              ],
-              logs: [
-                {
-                  id: `log-${Date.now()}`,
-                  timestamp,
-                  event: `template.${template.name}`,
-                  status: res.mode === 'live' ? 'ok' : 'pending',
-                  detail:
-                    res.mode === 'live'
-                      ? `תבנית נשלחה בהצלחה (${res.wamid})`
-                      : 'תבנית נשמרה בתור תצוגה מקומית',
-                },
-                ...c.logs,
-              ],
-            }
-          : c,
-      ),
-    );
-    setIsSending(false);
+    try {
+      await appendMessageInFirestore({
+        uid,
+        conversationId: activeConversation.id,
+        direction: 'outbound',
+        messageType: 'template',
+        templateName: template.name,
+        text: renderedBody,
+        wamid: res.wamid,
+        status: res.mode === 'live' ? 'sent' : 'queued',
+        timestampLabel: timestamp,
+        windowOpen: activeConversation.windowOpen,
+        windowExpiresLabel: activeConversation.windowExpiresLabel,
+        unreadCount: activeConversation.unreadCount,
+        logEvent: `template.${template.name}`,
+        logStatus: res.mode === 'live' ? 'ok' : 'pending',
+        logDetail:
+          res.mode === 'live'
+            ? `תבנית נשלחה בהצלחה (${res.wamid})`
+            : 'תבנית נשמרה ב-Firestore במצב תצוגה',
+      });
+    } catch (err) {
+      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setIsSending(false);
+    }
+  };
+
+  const handleSimulateInbound = async (text: string) => {
+    if (!activeConversation || !uid) return;
+    const timestamp = formatNowTime();
+    try {
+      await appendMessageInFirestore({
+        uid,
+        conversationId: activeConversation.id,
+        direction: 'inbound',
+        messageType: 'text',
+        text,
+        wamid: `wamid.inbound.${Date.now()}`,
+        status: 'read',
+        timestampLabel: timestamp,
+        windowOpen: true,
+        windowExpiresLabel: 'חלון 24ש׳ פתוח (עודכן כעת)',
+        unreadCount: activeConversation.unreadCount + 1,
+        logEvent: 'webhook.messages.inbound',
+        logStatus: 'ok',
+        logDetail: 'התקבלה הודעה נכנסת בזמן אמת ל-Firestore',
+      });
+    } catch (err) {
+      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    }
   };
 
   const handleCreateConversation = async (payload: {
@@ -267,6 +352,7 @@ export default function App() {
     template: WhatsAppTemplate;
     params: string[];
   }) => {
+    if (!uid) return;
     const timestamp = formatNowTime();
     const res = await sendWhatsAppMessage({
       to: payload.phone,
@@ -276,57 +362,51 @@ export default function App() {
       parameters: payload.params,
     });
 
-    const newId = `conv-${Date.now()}`;
-    const newConv: WhatsAppConversation = {
-      id: newId,
-      contactName: payload.contactName,
-      phone: payload.phone,
-      status: 'open',
-      unreadCount: 0,
-      windowOpen: false,
-      windowExpiresLabel: 'ממתין למענה לקוח (תבנית נשלחה)',
-      lastMessageAt: timestamp,
-      notes: '',
-      channelLabel: 'WhatsApp Cloud',
-      messages: [
-        {
-          id: `msg-${Date.now()}`,
-          wamid: res.wamid,
-          direction: 'outbound',
-          type: 'template',
-          templateName: payload.template.name,
-          text: interpolateTemplate(payload.template, payload.params),
-          timestamp,
-          status: res.ok ? (res.mode === 'live' ? 'sent' : 'queued') : 'failed',
-        },
-      ],
-      logs: [
-        {
-          id: `log-${Date.now()}`,
-          timestamp,
-          event: `template.${payload.template.name}`,
-          status: res.ok ? (res.mode === 'live' ? 'ok' : 'pending') : 'error',
-          detail: res.ok
-            ? res.mode === 'live'
-              ? `שיחה נפתחה ונשלחה תבנית (${res.wamid})`
-              : 'שיחה נפתחה במצב תצוגה מקומית'
-            : res.error || 'שגיאה בשליחת תבנית פתיחה',
-        },
-      ],
-    };
+    try {
+      const newId = await createConversationInFirestore({
+        uid,
+        contactName: payload.contactName,
+        phone: payload.phone,
+        messageText: interpolateTemplate(payload.template, payload.params),
+        messageType: 'template',
+        templateName: payload.template.name,
+        wamid: res.wamid,
+        status: res.ok ? (res.mode === 'live' ? 'sent' : 'queued') : 'failed',
+        timestampLabel: timestamp,
+        windowOpen: false,
+        windowExpiresLabel: 'ממתין למענה לקוח (תבנית נשלחה)',
+        logEvent: `template.${payload.template.name}`,
+        logStatus: res.ok ? (res.mode === 'live' ? 'ok' : 'pending') : 'error',
+        logDetail: res.ok
+          ? res.mode === 'live'
+            ? `שיחה נפתחה ונשלחה תבנית (${res.wamid})`
+            : 'שיחה נפתחה ב-Firestore במצב תצוגה'
+          : res.error || 'שגיאה בשליחת תבנית פתיחה',
+      });
 
-    setConversations((prev) => [newConv, ...prev]);
-    setSelectedId(newId);
-    setActiveTab('inbox');
-    setMobileShowThread(true);
-    setSendError(res.ok ? null : res.error || 'שגיאה בשליחת תבנית פתיחה');
+      setSelectedId(newId);
+      setActiveTab('inbox');
+      setMobileShowThread(true);
+      setSendError(res.ok ? null : res.error || 'שגיאה בשליחת תבנית פתיחה');
+    } catch (err) {
+      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const handleSeedDemo = async () => {
+    if (!uid) return;
+    try {
+      const firstId = await seedStarterConversations(uid);
+      setSelectedId(firstId);
+    } catch (err) {
+      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    }
   };
 
   return (
     <div className="flex h-dvh flex-col bg-slate-50 text-slate-900">
-      {/* Top Navigation Bar (3-zone contract) */}
+      {/* Top Navigation Bar */}
       <header className="flex h-16 shrink-0 items-center justify-between gap-8 border-b border-slate-200 bg-white px-4 sm:px-6">
-        {/* Zone 1: Brand wordmark */}
         <div className="flex items-center gap-2.5 shrink-0">
           <img
             src="/icon.svg"
@@ -340,7 +420,6 @@ export default function App() {
           </span>
         </div>
 
-        {/* Zone 2: Concise navigation */}
         <nav
           aria-label="ניווט ראשי"
           className="hidden md:flex items-center gap-6 text-sm font-medium"
@@ -370,8 +449,7 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: PWA Install & Primary Action */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <PWAInstallButton />
           <button
             type="button"
@@ -383,6 +461,15 @@ export default function App() {
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
             <span>הודעה חדשה</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void signOut(auth)}
+            title={user.email || 'התנתקות'}
+            aria-label="התנתקות מחשבון"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 shrink-0"
+          >
+            <LogOut className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
       </header>
@@ -427,7 +514,8 @@ export default function App() {
               onSearchChange={setSearchQuery}
               statusFilter={statusFilter}
               onStatusFilterChange={setStatusFilter}
-              isLoading={false}
+              isLoading={loadingConversations}
+              onSeedDemo={() => void handleSeedDemo()}
             />
           </div>
 
@@ -446,8 +534,8 @@ export default function App() {
               onSendTemplate={handleSendTemplate}
               onStatusChange={(status) => {
                 if (!activeConversation) return;
-                setConversations((prev) =>
-                  prev.map((c) => (c.id === activeConversation.id ? {...c, status} : c)),
+                void updateConversationStatusInFirestore(activeConversation.id, status).catch(
+                  (err) => setFirestoreError(err instanceof Error ? err : new Error(String(err))),
                 );
               }}
               onBackToList={() => setMobileShowThread(false)}
@@ -460,10 +548,11 @@ export default function App() {
             health={health}
             onUpdateNotes={(notes) => {
               if (!activeConversation) return;
-              setConversations((prev) =>
-                prev.map((c) => (c.id === activeConversation.id ? {...c, notes} : c)),
+              void updateConversationNotesInFirestore(activeConversation.id, notes).catch((err) =>
+                setFirestoreError(err instanceof Error ? err : new Error(String(err))),
               );
             }}
+            onSimulateInbound={handleSimulateInbound}
             mobileOpen={mobileDetailsOpen}
             onCloseMobile={() => setMobileDetailsOpen(false)}
           />

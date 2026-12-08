@@ -1,11 +1,12 @@
-import {CheckCircle2, Clock, Info, X, XCircle} from 'lucide-react';
-import React from 'react';
+import {CheckCircle2, Clock, Info, MessageSquarePlus, X, XCircle} from 'lucide-react';
+import React, {useEffect, useRef, useState} from 'react';
 import {CloudApiHealth, WhatsAppConversation} from '../types/whatsapp';
 
 interface ContactDetailsPanelProps {
   conversation: WhatsAppConversation | null;
   health: CloudApiHealth;
   onUpdateNotes: (notes: string) => void;
+  onSimulateInbound: (text: string) => Promise<void>;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -14,15 +15,59 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
   conversation,
   health,
   onUpdateNotes,
+  onSimulateInbound,
   mobileOpen,
   onCloseMobile,
 }) => {
+  const [draftNotes, setDraftNotes] = useState(conversation?.notes || '');
+  const [simText, setSimText] = useState('');
+  const [simulating, setSimulating] = useState(false);
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setDraftNotes(conversation?.notes || '');
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+    };
+  }, [conversation?.id, conversation?.notes]);
+
   if (!conversation) {
     return null;
   }
 
   const outboundMessages = conversation.messages.filter((m) => m.direction === 'outbound');
   const lastOutbound = outboundMessages[outboundMessages.length - 1];
+
+  const handleNotesChange = (value: string) => {
+    setDraftNotes(value);
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    debounceRef.current = setTimeout(() => {
+      onUpdateNotes(value);
+    }, 1200);
+  };
+
+  const handleNotesBlur = () => {
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    if (draftNotes !== conversation.notes) {
+      onUpdateNotes(draftNotes);
+    }
+  };
+
+  const handleSimulateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = simText.trim();
+    if (!text || simulating) return;
+    setSimulating(true);
+    try {
+      await onSimulateInbound(text);
+      setSimText('');
+    } finally {
+      setSimulating(false);
+    }
+  };
 
   const panelContent = (
     <div className="flex h-full flex-col divide-y divide-slate-200 overflow-y-auto bg-white">
@@ -68,9 +113,9 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
       {/* Meta Cloud API delivery status */}
       <div className="space-y-3 p-4">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold text-slate-500">Meta Cloud API</h3>
+          <h3 className="text-xs font-semibold text-slate-500">Meta Cloud API · Firestore</h3>
           <span className="text-[11px] font-medium text-slate-500">
-            {health.configured ? 'חיבור פעיל' : 'מצב תצוגה / ממתין למפתחות'}
+            {health.configured ? 'חיבור פעיל' : 'סנכרון Firestore חי'}
           </span>
         </div>
 
@@ -106,16 +151,39 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
         </div>
       </div>
 
+      {/* Real-time Inbound Test */}
+      <div className="space-y-2 p-4">
+        <h3 className="text-xs font-semibold text-slate-500">בדיקת סנכרון נכנס בזמן אמת</h3>
+        <form onSubmit={handleSimulateSubmit} className="flex gap-2">
+          <input
+            type="text"
+            value={simText}
+            onChange={(e) => setSimText(e.target.value)}
+            placeholder="הקלד הודעת לקוח לבדיקה..."
+            className="h-9 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={!simText.trim() || simulating}
+            className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+            <span>קלוט</span>
+          </button>
+        </form>
+      </div>
+
       {/* Notes */}
       <div className="space-y-2 p-4">
         <label htmlFor="contact-notes" className="block text-xs font-semibold text-slate-500">
-          הערות צוות
+          הערות צוות (נשמר ל-Firestore)
         </label>
         <textarea
           id="contact-notes"
           rows={3}
-          value={conversation.notes}
-          onChange={(e) => onUpdateNotes(e.target.value)}
+          value={draftNotes}
+          onChange={(e) => handleNotesChange(e.target.value)}
+          onBlur={handleNotesBlur}
           placeholder="הוסף הערה פנימית לשיחה..."
           className="w-full resize-none rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:bg-white focus:outline-none"
         />

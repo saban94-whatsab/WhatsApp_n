@@ -1,0 +1,248 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && request.auth.token.email == 'saban94.ituran@gmail.com';
+    }
+
+    function isOwner(ownerId) {
+      return isVerified() && request.auth.uid == ownerId;
+    }
+
+    function isConversationOwner(conversationId) {
+      return exists(/databases/$(database)/documents/conversations/$(conversationId))
+        && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+    }
+
+    function isConversationOwnerAfter(conversationId) {
+      return existsAfter(/databases/$(database)/documents/conversations/$(conversationId))
+        && getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'contactName',
+        'phone',
+        'status',
+        'unreadCount',
+        'windowOpen',
+        'windowExpiresLabel',
+        'lastMessagePreview',
+        'lastMessageAt',
+        'notes',
+        'channelLabel',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'contactName',
+        'phone',
+        'status',
+        'unreadCount',
+        'windowOpen',
+        'windowExpiresLabel',
+        'lastMessagePreview',
+        'lastMessageAt',
+        'notes',
+        'channelLabel',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.contactName is string && data.contactName.size() >= 1 && data.contactName.size() <= 120
+      && data.phone is string && data.phone.size() >= 8 && data.phone.size() <= 20 && data.phone.matches('^\\+?[0-9]{8,16}$')
+      && data.status is string && data.status in ['open', 'pending', 'closed']
+      && data.unreadCount is int && data.unreadCount >= 0 && data.unreadCount <= 9999
+      && data.windowOpen is bool
+      && data.windowExpiresLabel is string && data.windowExpiresLabel.size() <= 120
+      && data.lastMessagePreview is string && data.lastMessagePreview.size() <= 500
+      && data.lastMessageAt is string && data.lastMessageAt.size() <= 32
+      && data.notes is string && data.notes.size() <= 2000
+      && data.channelLabel is string && data.channelLabel.size() <= 40
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data, conversationId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'conversationId',
+        'direction',
+        'type',
+        'text',
+        'timestampLabel',
+        'status',
+        'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'conversationId',
+        'wamid',
+        'direction',
+        'type',
+        'text',
+        'templateName',
+        'timestampLabel',
+        'status',
+        'createdAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.conversationId is string && data.conversationId == conversationId
+      && (!('wamid' in data) || (data.wamid is string && data.wamid.size() <= 256))
+      && data.direction is string && data.direction in ['inbound', 'outbound']
+      && data.type is string && data.type in ['text', 'template']
+      && data.text is string && data.text.size() >= 1 && data.text.size() <= 4096
+      && (!('templateName' in data) || (data.templateName is string && data.templateName.size() <= 128))
+      && data.timestampLabel is string && data.timestampLabel.size() <= 32
+      && data.status is string && data.status in ['queued', 'sent', 'delivered', 'read', 'failed']
+      && data.createdAt is timestamp;
+    }
+
+    function isValidDeliveryLog(data, conversationId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'conversationId',
+        'timestampLabel',
+        'event',
+        'status',
+        'detail',
+        'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'conversationId',
+        'timestampLabel',
+        'event',
+        'status',
+        'detail',
+        'createdAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.conversationId is string && data.conversationId == conversationId
+      && data.timestampLabel is string && data.timestampLabel.size() <= 32
+      && data.event is string && data.event.size() >= 1 && data.event.size() <= 120
+      && data.status is string && data.status in ['ok', 'pending', 'error']
+      && data.detail is string && data.detail.size() <= 500
+      && data.createdAt is timestamp;
+    }
+
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified()
+        && isValidId(conversationId)
+        && isValidConversation(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(conversationId)
+        && isValidConversation(incoming())
+        && (isOwner(existing().ownerId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['unreadCount', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'lastMessagePreview',
+            'lastMessageAt',
+            'windowOpen',
+            'windowExpiresLabel',
+            'unreadCount',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isValidId(conversationId) && (isOwner(existing().ownerId) || isAdmin());
+
+      match /messages/{messageId} {
+        allow get: if isValidId(conversationId)
+          && isValidId(messageId)
+          && isVerified()
+          && (isConversationOwner(conversationId) || isAdmin());
+
+        allow list: if isValidId(conversationId)
+          && isVerified()
+          && (existing().ownerId == request.auth.uid || isAdmin())
+          && (isConversationOwner(conversationId) || isAdmin());
+
+        allow create: if isVerified()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && isValidMessage(incoming(), conversationId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && (isConversationOwner(conversationId) || isConversationOwnerAfter(conversationId) || isAdmin());
+
+        allow update: if isVerified()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && isValidMessage(incoming(), conversationId)
+          && (isOwner(existing().ownerId) || isAdmin())
+          && incoming().ownerId == existing().ownerId
+          && incoming().conversationId == existing().conversationId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'wamid'])
+          && (isConversationOwner(conversationId) || isAdmin());
+
+        allow delete: if false;
+      }
+
+      match /logs/{logId} {
+        allow get: if isValidId(conversationId)
+          && isValidId(logId)
+          && isVerified()
+          && (isConversationOwner(conversationId) || isAdmin());
+
+        allow list: if isValidId(conversationId)
+          && isVerified()
+          && (existing().ownerId == request.auth.uid || isAdmin())
+          && (isConversationOwner(conversationId) || isAdmin());
+
+        allow create: if isVerified()
+          && isValidId(conversationId)
+          && isValidId(logId)
+          && isValidDeliveryLog(incoming(), conversationId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && (isConversationOwner(conversationId) || isConversationOwnerAfter(conversationId) || isAdmin());
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}
