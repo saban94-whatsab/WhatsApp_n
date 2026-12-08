@@ -147,3 +147,96 @@ export async function sendWhatsAppMessage(req: SendMessageRequest): Promise<Send
     };
   }
 }
+
+export interface WebhookTestResult {
+  reachable: boolean;
+  persisted: boolean;
+  processedMessages: number;
+  processedStatuses: number;
+  reason?: string;
+}
+
+export async function triggerWebhookInboundTest(params: {
+  phone: string;
+  contactName: string;
+  text: string;
+}): Promise<WebhookTestResult> {
+  const digits = params.phone.replace(/[^\d]/g, '');
+  const waId = digits.length === 10 && digits.startsWith('05') ? `972${digits.slice(1)}` : digits;
+
+  const payload = {
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              contacts: [
+                {
+                  wa_id: waId,
+                  profile: {name: params.contactName.trim() || `+${waId}`},
+                },
+              ],
+              messages: [
+                {
+                  id: `wamid.test.${Date.now()}`,
+                  from: waId,
+                  timestamp: String(Math.floor(Date.now() / 1000)),
+                  type: 'text',
+                  text: {body: params.text.trim()},
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  try {
+    const res = await fetch('/api/whatsapp/webhook', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        reachable: false,
+        persisted: false,
+        processedMessages: 0,
+        processedStatuses: 0,
+        reason: 'סביבת תצוגה מקומית (Vite) — יש לבדוק על שרת Vercel הפעיל.',
+      };
+    }
+
+    const data = (await res.json()) as {
+      persisted?: boolean;
+      processedMessages?: number;
+      processedStatuses?: number;
+      reason?: string;
+    };
+
+    return {
+      reachable: true,
+      persisted: Boolean(data.persisted),
+      processedMessages: Number(data.processedMessages || 0),
+      processedStatuses: Number(data.processedStatuses || 0),
+      reason: data.reason,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      persisted: false,
+      processedMessages: 0,
+      processedStatuses: 0,
+      reason: err instanceof Error ? err.message : 'שגיאת רשת בבדיקת Webhook',
+    };
+  }
+}
+

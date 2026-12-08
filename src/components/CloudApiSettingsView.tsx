@@ -1,5 +1,6 @@
-import {Check, CheckCircle2, Copy, RefreshCw, XCircle} from 'lucide-react';
+import {Check, CheckCircle2, Copy, Inbox, RefreshCw, Send, XCircle} from 'lucide-react';
 import React, {useState} from 'react';
+import {WebhookTestResult, triggerWebhookInboundTest} from '../services/whatsappApi';
 import {CloudApiHealth} from '../types/whatsapp';
 
 interface CloudApiSettingsViewProps {
@@ -14,6 +15,11 @@ export const CloudApiSettingsView: React.FC<CloudApiSettingsViewProps> = ({
   onRefreshHealth,
 }) => {
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [testPhone, setTestPhone] = useState('+972546128831');
+  const [testName, setTestName] = useState('בדיקת Webhook נכנס');
+  const [testText, setTestText] = useState('שלום, זו הודעה נכנסת לבדיקת סנכרון בזמן אמת');
+  const [testingInbound, setTestingInbound] = useState(false);
+  const [inboundResult, setInboundResult] = useState<WebhookTestResult | null>(null);
 
   const webhookUrl =
     typeof window !== 'undefined'
@@ -30,14 +36,30 @@ export const CloudApiSettingsView: React.FC<CloudApiSettingsViewProps> = ({
     }
   };
 
+  const handleRunInboundTest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!testPhone.trim() || !testText.trim() || testingInbound) return;
+    setTestingInbound(true);
+    try {
+      const result = await triggerWebhookInboundTest({
+        phone: testPhone,
+        contactName: testName,
+        text: testText,
+      });
+      setInboundResult(result);
+    } finally {
+      setTestingInbound(false);
+    }
+  };
+
   return (
     <main className="flex-1 overflow-y-auto bg-slate-50 p-4 sm:p-8">
       <div className="mx-auto max-w-4xl space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
           <div>
-            <h1 className="text-xl font-semibold text-slate-900">חיבור Vercel ו-Meta Cloud API</h1>
+            <h1 className="text-xl font-semibold text-slate-900">חיבור Vercel ו-Cloud API</h1>
             <p className="mt-1 text-sm text-slate-500">
-              בדיקת תקינות Serverless Functions ב-Vercel, כתובת Webhook והגדרות PWA.
+              בדיקת תקינות Serverless Functions ב-Vercel, כלי עזר לקליטת הודעות Webhook והגדרות PWA.
             </p>
           </div>
           <button
@@ -130,6 +152,93 @@ export const CloudApiSettingsView: React.FC<CloudApiSettingsViewProps> = ({
               )}
             </button>
           </div>
+        </section>
+
+        {/* Inbound Message Helper Tool */}
+        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <Inbox className="h-4 w-4 text-emerald-600 shrink-0" aria-hidden="true" />
+            <h2 className="text-sm font-semibold text-slate-900">
+              כלי עזר לקליטת הודעות Webhook (בדיקת שרת ל-Firestore)
+            </h2>
+          </div>
+          <p className="text-xs leading-relaxed text-slate-500">
+            שולח בקשת POST במבנה Meta הרשמי אל{' '}
+            <code dir="ltr" className="font-mono text-slate-700">
+              /api/whatsapp/webhook
+            </code>{' '}
+            כדי לבדוק שהשרת קולט הודעות נכנסות ושומר אותן בזמן אמת ב-Firestore.
+          </p>
+
+          <form onSubmit={(e) => void handleRunInboundTest(e)} className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="wb-phone" className="mb-1 block text-xs font-medium text-slate-600">
+                  מספר שולח
+                </label>
+                <input
+                  id="wb-phone"
+                  type="tel"
+                  dir="ltr"
+                  value={testPhone}
+                  onChange={(e) => setTestPhone(e.target.value)}
+                  className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 tabular-nums focus:border-emerald-600 focus:bg-white focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="wb-name" className="mb-1 block text-xs font-medium text-slate-600">
+                  שם פרופיל איש קשר
+                </label>
+                <input
+                  id="wb-name"
+                  type="text"
+                  value={testName}
+                  onChange={(e) => setTestName(e.target.value)}
+                  className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                type="text"
+                value={testText}
+                onChange={(e) => setTestText(e.target.value)}
+                aria-label="תוכן הודעה לבדיקת קליטה"
+                className="h-10 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={testingInbound || !testPhone.trim() || !testText.trim()}
+                className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 text-xs font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{testingInbound ? 'שולח בדיקה...' : 'בדוק קליטת הודעה'}</span>
+              </button>
+            </div>
+          </form>
+
+          {inboundResult && (
+            <div
+              className={`rounded-lg border p-3 text-xs ${
+                inboundResult.persisted
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                  : 'border-amber-200 bg-amber-50 text-amber-900'
+              }`}
+            >
+              {inboundResult.persisted ? (
+                <p>
+                  הקליטה הצליחה ונשמרה ל-Firestore ({inboundResult.processedMessages} הודעות עובדו) — ההודעה תופיע מיד בלשונית ״שיחות״.
+                </p>
+              ) : (
+                <p>
+                  {inboundResult.reachable
+                    ? `ה-Webhook ענה (200 OK), אך השמירה ל-Firestore לא בוצעה: ${inboundResult.reason || 'בדוק הרשאות ADC/OIDC ב-Vercel'}`
+                    : inboundResult.reason}
+                </p>
+              )}
+            </div>
+          )}
         </section>
 
         {/* PWA Verification Summary */}
