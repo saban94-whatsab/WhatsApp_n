@@ -17,7 +17,31 @@ interface ApiResponse {
 }
 
 function normalizePhone(input: string): string {
-  return input.replace(/[^\d]/g, '');
+  let digits = input.replace(/[^\d]/g, '');
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
+  if (digits.startsWith('9720')) {
+    digits = '972' + digits.slice(4);
+  } else if (digits.length === 10 && digits.startsWith('05')) {
+    digits = '972' + digits.slice(1);
+  }
+  return digits;
+}
+
+function formatMetaError(code?: number, rawMessage?: string): string {
+  switch (code) {
+    case 131030:
+      return 'מספר הנמען אינו מאושר ברשימת ה-Sandbox של Meta (קוד 131030). הוסף את המספר תחת To ב-Meta API Setup.';
+    case 132001:
+      return 'שם התבנית או שפת התבנית אינם קיימים בחשבון Meta שלך (קוד 132001). נסה לשלוח את hello_world (en_US) או צור/אשר את התבנית ב-Meta.';
+    case 131047:
+      return 'עברו יותר מ-24 שעות מהודעת הלקוח האחרונה (קוד 131047). יש לשלוח הודעת תבנית מאושרת.';
+    case 190:
+      return 'טוקן הגישה (WHATSAPP_ACCESS_TOKEN) פג תוקף או אינו תקין (קוד 190). עדכן טוקן קבוע בהגדרות Vercel.';
+    default:
+      return rawMessage || 'שגיאה בשליחה מול Meta WhatsApp Cloud API';
+  }
 }
 
 export default async function handler(req: ApiRequest, res: ApiResponse) {
@@ -46,7 +70,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   if (to.length < 8 || to.length > 16) {
     return res.status(400).json({
       ok: false,
-      error: 'מספר הטלפון של הנמען אינו תקין.',
+      error: 'מספר הטלפון של הנמען אינו תקין. יש להזין מספר בפורמט בינלאומי (לדוגמה +972546128831).',
     });
   }
 
@@ -57,12 +81,15 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     if (!templateName || !/^[a-z0-9_]+$/.test(templateName)) {
       return res.status(400).json({
         ok: false,
-        error: 'שם תבנית Meta אינו תקין.',
+        error: 'שם תבנית Meta אינו תקין (אותיות אנגליות קטנות, מספרים וקו תחתון בלבד).',
       });
     }
 
     const params = Array.isArray(body.parameters)
-      ? body.parameters.map((p) => ({type: 'text', text: String(p)}))
+      ? body.parameters
+          .map((p) => String(p).trim())
+          .filter((p) => p.length > 0)
+          .map((p) => ({type: 'text', text: p}))
       : [];
 
     payload = {
@@ -73,7 +100,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       template: {
         name: templateName,
         language: {
-          code: String(body.languageCode || 'he'),
+          code: String(body.languageCode || 'en_US'),
         },
         ...(params.length > 0
           ? {
@@ -130,7 +157,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       return res.status(response.status).json({
         ok: false,
         configured: true,
-        error: data.error?.message || 'שגיאה בשליחה מול Meta WhatsApp Cloud API',
+        error: formatMetaError(data.error?.code, data.error?.message),
+        rawError: data.error?.message,
         code: data.error?.code,
       });
     }

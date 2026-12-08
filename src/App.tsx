@@ -9,7 +9,7 @@ import {OfflineIndicator} from './components/OfflineIndicator';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {TemplatesView} from './components/TemplatesView';
 import {APPROVED_TEMPLATES, INITIAL_CONVERSATIONS} from './data/initialData';
-import {fetchCloudApiHealth, sendWhatsAppMessage} from './services/whatsappApi';
+import {fetchCloudApiHealth, fetchMetaTemplates, sendWhatsAppMessage} from './services/whatsappApi';
 import {
   CloudApiHealth,
   ConversationStatus,
@@ -58,6 +58,7 @@ export default function App() {
   const [sendError, setSendError] = useState<string | null>(null);
   const [newConvOpen, setNewConvOpen] = useState(false);
   const [presetTemplate, setPresetTemplate] = useState<WhatsAppTemplate | null>(null);
+  const [templates, setTemplates] = useState<WhatsAppTemplate[]>(APPROVED_TEMPLATES);
 
   const [health, setHealth] = useState<CloudApiHealth>({
     reachable: false,
@@ -77,6 +78,11 @@ export default function App() {
 
   useEffect(() => {
     void refreshHealth();
+    void fetchMetaTemplates().then((liveTemplates) => {
+      if (liveTemplates.length > 0) {
+        setTemplates(liveTemplates);
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -308,6 +314,7 @@ export default function App() {
     setSelectedId(newId);
     setActiveTab('inbox');
     setMobileShowThread(true);
+    setSendError(res.ok ? null : res.error || 'שגיאה בשליחת תבנית פתיחה');
   };
 
   return (
@@ -426,7 +433,7 @@ export default function App() {
           >
             <MessageThread
               conversation={activeConversation}
-              templates={APPROVED_TEMPLATES}
+              templates={templates}
               isSending={isSending}
               sendError={sendError}
               onClearError={() => setSendError(null)}
@@ -458,7 +465,7 @@ export default function App() {
         </main>
       ) : activeTab === 'templates' ? (
         <TemplatesView
-          templates={APPROVED_TEMPLATES}
+          templates={templates}
           onUseTemplate={(tpl) => {
             setPresetTemplate(tpl);
             setNewConvOpen(true);
@@ -474,7 +481,7 @@ export default function App() {
 
       <NewConversationModal
         open={newConvOpen}
-        templates={APPROVED_TEMPLATES}
+        templates={templates}
         initialTemplate={presetTemplate}
         onClose={() => setNewConvOpen(false)}
         onCreate={handleCreateConversation}
