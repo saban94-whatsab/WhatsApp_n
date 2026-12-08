@@ -45,11 +45,14 @@ export interface ConversationSummaryDoc extends Omit<WhatsAppConversation, 'mess
 
 export function subscribeConversations(
   uid: string,
+  isAdminUser: boolean,
   onData: (items: ConversationSummaryDoc[]) => void,
   onError: (err: Error) => void,
 ): () => void {
   const path = 'conversations';
-  const q = query(collection(db, path), where('ownerId', '==', uid), limit(50));
+  const q = isAdminUser
+    ? query(collection(db, path), limit(50))
+    : query(collection(db, path), where('ownerId', '==', uid), limit(50));
 
   return onSnapshot(
     q,
@@ -86,12 +89,15 @@ export function subscribeConversations(
 
 export function subscribeConversationMessages(
   uid: string,
+  isAdminUser: boolean,
   conversationId: string,
   onData: (messages: WhatsAppMessage[]) => void,
   onError: (err: Error) => void,
 ): () => void {
   const path = `conversations/${conversationId}/messages`;
-  const q = query(collection(db, path), where('ownerId', '==', uid), limit(100));
+  const q = isAdminUser
+    ? query(collection(db, path), limit(100))
+    : query(collection(db, path), where('ownerId', '==', uid), limit(100));
 
   return onSnapshot(
     q,
@@ -130,12 +136,15 @@ export function subscribeConversationMessages(
 
 export function subscribeConversationLogs(
   uid: string,
+  isAdminUser: boolean,
   conversationId: string,
   onData: (logs: DeliveryLogEntry[]) => void,
   onError: (err: Error) => void,
 ): () => void {
   const path = `conversations/${conversationId}/logs`;
-  const q = query(collection(db, path), where('ownerId', '==', uid), limit(50));
+  const q = isAdminUser
+    ? query(collection(db, path), limit(50))
+    : query(collection(db, path), where('ownerId', '==', uid), limit(50));
 
   return onSnapshot(
     q,

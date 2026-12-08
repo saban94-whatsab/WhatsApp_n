@@ -116,6 +116,9 @@ export default function App() {
   }, []);
 
   const uid = user?.uid || null;
+  const isAdminUser = Boolean(
+    user?.emailVerified && user?.email === 'saban94.ituran@gmail.com',
+  );
 
   // Real-time Firestore listener for conversations list
   useEffect(() => {
@@ -123,6 +126,7 @@ export default function App() {
     setLoadingConversations(true);
     const unsubscribe = subscribeConversations(
       uid,
+      isAdminUser,
       (items) => {
         setConversations(items);
         setLoadingConversations(false);
@@ -137,7 +141,7 @@ export default function App() {
       },
     );
     return unsubscribe;
-  }, [authReady, uid]);
+  }, [authReady, uid, isAdminUser]);
 
   // Real-time Firestore listeners for active conversation messages & logs
   useEffect(() => {
@@ -149,12 +153,14 @@ export default function App() {
 
     const unsubMessages = subscribeConversationMessages(
       uid,
+      isAdminUser,
       selectedId,
       setActiveMessages,
       (err) => setFirestoreError(err),
     );
     const unsubLogs = subscribeConversationLogs(
       uid,
+      isAdminUser,
       selectedId,
       setActiveLogs,
       (err) => setFirestoreError(err),
@@ -164,7 +170,7 @@ export default function App() {
       unsubMessages();
       unsubLogs();
     };
-  }, [authReady, uid, selectedId]);
+  }, [authReady, uid, isAdminUser, selectedId]);
 
   const filteredConversations: WhatsAppConversation[] = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
