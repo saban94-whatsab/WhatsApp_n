@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "Kapso WA",
+  "description": "סביבת עבודה מקצועית בסגנון Kapso לניהול שיחות ותבניות מול Meta WhatsApp Cloud API.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
