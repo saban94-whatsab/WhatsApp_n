@@ -67,14 +67,40 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
 }) => {
   const [composerMode, setComposerMode] = useState<'text' | 'template'>('text');
   const [draftText, setDraftText] = useState('');
-  const [selectedTemplateName, setSelectedTemplateName] = useState(templates[0]?.name || '');
+  const [selectedTemplateName, setSelectedTemplateName] = useState(
+    templates[0]?.name || '__custom__',
+  );
+  const [customTemplateName, setCustomTemplateName] = useState('hello_world');
+  const [customLanguageCode, setCustomLanguageCode] = useState('en_US');
   const [templateParams, setTemplateParams] = useState<string[]>(
     templates[0]?.sampleParams || [],
   );
   const timelineEndRef = useRef<HTMLDivElement>(null);
 
-  const selectedTemplate =
-    templates.find((t) => t.name === selectedTemplateName) || templates[0];
+  const isCustomTemplate = selectedTemplateName === '__custom__' || templates.length === 0;
+  const selectedTemplate: WhatsAppTemplate = isCustomTemplate
+    ? {
+        name: customTemplateName.trim() || 'hello_world',
+        displayName: customTemplateName.trim() || 'תבנית מותאמת אישית',
+        category: 'UTILITY',
+        language: customLanguageCode.trim() || 'en_US',
+        body: `תבנית ${customTemplateName.trim() || 'hello_world'} (${customLanguageCode.trim() || 'en_US'})`,
+        variablesCount: 0,
+        sampleParams: [],
+      }
+    : templates.find((t) => t.name === selectedTemplateName) || templates[0];
+
+  useEffect(() => {
+    if (templates.length === 0) {
+      setSelectedTemplateName('__custom__');
+    } else if (
+      selectedTemplateName !== '__custom__' &&
+      !templates.some((t) => t.name === selectedTemplateName)
+    ) {
+      setSelectedTemplateName(templates[0].name);
+      setTemplateParams([...templates[0].sampleParams]);
+    }
+  }, [templates, selectedTemplateName]);
 
   useEffect(() => {
     if (conversation && !conversation.windowOpen) {
@@ -90,6 +116,10 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
 
   const handleTemplateSelect = (name: string) => {
     setSelectedTemplateName(name);
+    if (name === '__custom__') {
+      setTemplateParams([]);
+      return;
+    }
     const tpl = templates.find((t) => t.name === name);
     setTemplateParams(tpl ? [...tpl.sampleParams] : []);
   };
@@ -332,14 +362,48 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                     className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
                   >
                     {templates.map((tpl) => (
-                      <option key={tpl.name} value={tpl.name}>
-                        {tpl.displayName} ({tpl.name})
+                      <option key={`${tpl.name}-${tpl.language}`} value={tpl.name}>
+                        {tpl.displayName} ({tpl.language})
                       </option>
                     ))}
+                    <option value="__custom__">הזנת שם תבנית ושפה ידנית...</option>
                   </select>
                 </div>
 
-                {selectedTemplate && selectedTemplate.variablesCount > 0 && (
+                {isCustomTemplate && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label htmlFor="custom-tpl-name" className="mb-1 block text-xs font-medium text-slate-600">
+                        שם תבנית ב-Meta
+                      </label>
+                      <input
+                        id="custom-tpl-name"
+                        type="text"
+                        dir="ltr"
+                        value={customTemplateName}
+                        onChange={(e) => setCustomTemplateName(e.target.value)}
+                        placeholder="hello_world"
+                        className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="custom-tpl-lang" className="mb-1 block text-xs font-medium text-slate-600">
+                        קוד שפה
+                      </label>
+                      <input
+                        id="custom-tpl-lang"
+                        type="text"
+                        dir="ltr"
+                        value={customLanguageCode}
+                        onChange={(e) => setCustomLanguageCode(e.target.value)}
+                        placeholder="en_US / he"
+                        className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {!isCustomTemplate && selectedTemplate && selectedTemplate.variablesCount > 0 && (
                   <div className="grid grid-cols-2 gap-2">
                     {Array.from({length: selectedTemplate.variablesCount}).map((_, idx) => (
                       <div key={idx}>

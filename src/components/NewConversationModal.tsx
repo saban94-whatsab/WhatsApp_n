@@ -25,7 +25,9 @@ export const NewConversationModal: React.FC<NewConversationModalProps> = ({
   const defaultTemplate = initialTemplate || templates[0];
   const [contactName, setContactName] = useState('');
   const [phone, setPhone] = useState('+972');
-  const [templateName, setTemplateName] = useState(defaultTemplate?.name || '');
+  const [templateName, setTemplateName] = useState(defaultTemplate?.name || '__custom__');
+  const [customName, setCustomName] = useState('hello_world');
+  const [customLang, setCustomLang] = useState('en_US');
   const [params, setParams] = useState<string[]>(defaultTemplate?.sampleParams || []);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -36,6 +38,9 @@ export const NewConversationModal: React.FC<NewConversationModalProps> = ({
       if (target) {
         setTemplateName(target.name);
         setParams([...target.sampleParams]);
+      } else {
+        setTemplateName('__custom__');
+        setParams([]);
       }
       setError(null);
     }
@@ -43,8 +48,18 @@ export const NewConversationModal: React.FC<NewConversationModalProps> = ({
 
   if (!open) return null;
 
-  const activeTemplate =
-    templates.find((t) => t.name === templateName) || defaultTemplate;
+  const isCustom = templateName === '__custom__' || templates.length === 0;
+  const activeTemplate: WhatsAppTemplate = isCustom
+    ? {
+        name: customName.trim() || 'hello_world',
+        displayName: customName.trim() || 'hello_world',
+        category: 'UTILITY',
+        language: customLang.trim() || 'en_US',
+        body: `תבנית ${customName.trim() || 'hello_world'} (${customLang.trim() || 'en_US'})`,
+        variablesCount: 0,
+        sampleParams: [],
+      }
+    : templates.find((t) => t.name === templateName) || templates[0];
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -57,7 +72,6 @@ export const NewConversationModal: React.FC<NewConversationModalProps> = ({
       setError('יש להזין מספר טלפון תקין בפורמט בינלאומי.');
       return;
     }
-    if (!activeTemplate) return;
 
     setError(null);
     setSubmitting(true);
@@ -144,14 +158,46 @@ export const NewConversationModal: React.FC<NewConversationModalProps> = ({
               className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
             >
               {templates.map((tpl) => (
-                <option key={tpl.name} value={tpl.name}>
-                  {tpl.displayName} ({tpl.name})
+                <option key={`${tpl.name}-${tpl.language}`} value={tpl.name}>
+                  {tpl.displayName} ({tpl.language})
                 </option>
               ))}
+              <option value="__custom__">הזנת שם תבנית ושפה ידנית...</option>
             </select>
           </div>
 
-          {activeTemplate && activeTemplate.variablesCount > 0 && (
+          {isCustom && (
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  שם תבנית ב-Meta
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={customName}
+                  onChange={(e) => setCustomName(e.target.value)}
+                  placeholder="hello_world"
+                  className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  קוד שפה
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={customLang}
+                  onChange={(e) => setCustomLang(e.target.value)}
+                  placeholder="en_US"
+                  className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
+                />
+              </div>
+            </div>
+          )}
+
+          {!isCustom && activeTemplate.variablesCount > 0 && (
             <div className="grid grid-cols-2 gap-2">
               {Array.from({length: activeTemplate.variablesCount}).map((_, idx) => (
                 <div key={idx}>

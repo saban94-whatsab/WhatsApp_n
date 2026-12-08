@@ -42,7 +42,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
   try {
     const response = await fetch(
-      `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(wabaId)}/message_templates?status=APPROVED&limit=50`,
+      `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(wabaId)}/message_templates?limit=50`,
       {
         headers: {
           Authorization: `Bearer ${token}`,
@@ -66,13 +66,14 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       const variablesCount = matches.length;
 
       return {
-        name: item.name || 'hello_world',
-        displayName: item.name === 'hello_world' ? 'בדיקת חיבור Meta (hello_world)' : item.name || '',
+        name: item.name || '',
+        displayName: item.name || '',
         category:
           item.category === 'MARKETING' || item.category === 'AUTHENTICATION'
             ? item.category
             : 'UTILITY',
         language: item.language || 'en_US',
+        status: item.status || 'APPROVED',
         body: bodyText,
         variablesCount,
         sampleParams: Array.from({length: variablesCount}, (_, i) => `ערך ${i + 1}`),

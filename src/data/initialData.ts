@@ -3,39 +3,13 @@ import {WhatsAppConversation, WhatsAppTemplate} from '../types/whatsapp';
 export const APPROVED_TEMPLATES: WhatsAppTemplate[] = [
   {
     name: 'hello_world',
-    displayName: 'בדיקת חיבור Meta (מוכן מראש)',
+    displayName: 'בדיקת חיבור Meta (hello_world)',
     category: 'UTILITY',
     language: 'en_US',
+    status: 'APPROVED',
     body: 'Welcome and congratulations!! This message demonstrates your ability to send a WhatsApp message notification from the Cloud API, hosted by Meta.',
     variablesCount: 0,
     sampleParams: [],
-  },
-  {
-    name: 'order_confirmation_he',
-    displayName: 'אישור הזמנה (דורש אישור תבנית ב-Meta)',
-    category: 'UTILITY',
-    language: 'he',
-    body: 'שלום {{1}}, ההזמנה שלך מספר {{2}} אושרה ונמצאת כעת בהכנה למשלוח.',
-    variablesCount: 2,
-    sampleParams: ['נועה', '#4821'],
-  },
-  {
-    name: 'appointment_reminder_he',
-    displayName: 'תזכורת פגישה (דורש אישור תבנית ב-Meta)',
-    category: 'UTILITY',
-    language: 'he',
-    body: 'היי {{1}}, תזכורת לפגישה שלך מחר בשעה {{2}}. להזזה או ביטול ניתן להשיב להודעה זו.',
-    variablesCount: 2,
-    sampleParams: ['דניאל', '10:30'],
-  },
-  {
-    name: 'support_followup_he',
-    displayName: 'המשך טיפול בפנייה (דורש אישור תבנית ב-Meta)',
-    category: 'UTILITY',
-    language: 'he',
-    body: 'שלום {{1}}, רצינו לעדכן שהפנייה שלך ({{2}}) טופלה. נשמח לדעת אם הכל תקין.',
-    variablesCount: 2,
-    sampleParams: ['מאיה', 'תיק 904'],
   },
 ];
 

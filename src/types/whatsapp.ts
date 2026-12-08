@@ -44,6 +44,7 @@ export interface WhatsAppTemplate {
   displayName: string;
   category: 'UTILITY' | 'MARKETING' | 'AUTHENTICATION';
   language: string;
+  status?: string;
   body: string;
   variablesCount: number;
   sampleParams: string[];

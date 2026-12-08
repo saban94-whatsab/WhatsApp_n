@@ -59,6 +59,7 @@ export default function App() {
   const [newConvOpen, setNewConvOpen] = useState(false);
   const [presetTemplate, setPresetTemplate] = useState<WhatsAppTemplate | null>(null);
   const [templates, setTemplates] = useState<WhatsAppTemplate[]>(APPROVED_TEMPLATES);
+  const [templateSource, setTemplateSource] = useState<'meta' | 'default'>('default');
 
   const [health, setHealth] = useState<CloudApiHealth>({
     reachable: false,
@@ -76,13 +77,17 @@ export default function App() {
     setIsCheckingHealth(false);
   };
 
+  const refreshTemplates = async () => {
+    const result = await fetchMetaTemplates();
+    setTemplateSource(result.source);
+    if (result.source === 'meta') {
+      setTemplates(result.templates);
+    }
+  };
+
   useEffect(() => {
     void refreshHealth();
-    void fetchMetaTemplates().then((liveTemplates) => {
-      if (liveTemplates.length > 0) {
-        setTemplates(liveTemplates);
-      }
-    });
+    void refreshTemplates();
   }, []);
 
   useEffect(() => {
@@ -466,6 +471,8 @@ export default function App() {
       ) : activeTab === 'templates' ? (
         <TemplatesView
           templates={templates}
+          source={templateSource}
+          onRefresh={() => void refreshTemplates()}
           onUseTemplate={(tpl) => {
             setPresetTemplate(tpl);
             setNewConvOpen(true);

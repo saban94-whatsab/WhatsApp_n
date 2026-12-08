@@ -1,18 +1,29 @@
 import {CloudApiHealth, WhatsAppTemplate} from '../types/whatsapp';
 
-export async function fetchMetaTemplates(): Promise<WhatsAppTemplate[]> {
+export interface MetaTemplatesResult {
+  source: 'meta' | 'default';
+  templates: WhatsAppTemplate[];
+}
+
+export async function fetchMetaTemplates(): Promise<MetaTemplatesResult> {
   try {
     const res = await fetch('/api/whatsapp/templates', {
       headers: {Accept: 'application/json'},
     });
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json') || !res.ok) {
-      return [];
+      return {source: 'default', templates: []};
     }
-    const data = (await res.json()) as {templates?: WhatsAppTemplate[]};
-    return Array.isArray(data.templates) ? data.templates : [];
+    const data = (await res.json()) as {
+      source?: 'meta' | 'default';
+      templates?: WhatsAppTemplate[];
+    };
+    return {
+      source: data.source === 'meta' ? 'meta' : 'default',
+      templates: Array.isArray(data.templates) ? data.templates : [],
+    };
   } catch {
-    return [];
+    return {source: 'default', templates: []};
   }
 }
 
