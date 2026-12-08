@@ -115,6 +115,42 @@ export const CloudApiSettingsView: React.FC<CloudApiSettingsViewProps> = ({
               </div>
             ))}
           </div>
+
+          {health.firestore && (
+            <div className="border-t border-slate-100 pt-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-slate-800">חיבור שרת ל-Firestore (Vercel OIDC / ADC)</h3>
+                <span
+                  className={`text-xs font-medium ${
+                    health.firestore.ready ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {health.firestore.ready ? 'הרשאות שרת מוגדרות' : 'נדרשת הגדרת WIF ב-Vercel'}
+                </span>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-3">
+                {[
+                  {label: 'VERCEL_OIDC_TOKEN', ok: health.firestore.oidcTokenPresent},
+                  {label: 'GCP_WIF_VARS (Pool/SA)', ok: health.firestore.wifConfigured},
+                  {label: 'Firestore Server Ready', ok: health.firestore.ready},
+                ].map((item) => (
+                  <div
+                    key={item.label}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5"
+                  >
+                    <code dir="ltr" className="truncate font-mono text-[11px] text-slate-700">
+                      {item.label}
+                    </code>
+                    {item.ok ? (
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" aria-label="מוגדר" />
+                    ) : (
+                      <XCircle className="h-4 w-4 text-slate-400 shrink-0" aria-label="לא מוגדר" />
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Webhook URL */}

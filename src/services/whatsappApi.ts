@@ -64,6 +64,12 @@ export async function fetchCloudApiHealth(): Promise<CloudApiHealth> {
       configured?: boolean;
       apiVersion?: string;
       checks?: {accessToken?: boolean; phoneNumberId?: boolean; verifyToken?: boolean};
+      firestore?: {
+        oidcTokenPresent?: boolean;
+        wifConfigured?: boolean;
+        adcConfigured?: boolean;
+        ready?: boolean;
+      };
     };
 
     return {
@@ -76,6 +82,16 @@ export async function fetchCloudApiHealth(): Promise<CloudApiHealth> {
         phoneNumberId: Boolean(data.checks?.phoneNumberId),
         verifyToken: Boolean(data.checks?.verifyToken),
       },
+      ...(data.firestore
+        ? {
+            firestore: {
+              oidcTokenPresent: Boolean(data.firestore.oidcTokenPresent),
+              wifConfigured: Boolean(data.firestore.wifConfigured),
+              adcConfigured: Boolean(data.firestore.adcConfigured),
+              ready: Boolean(data.firestore.ready),
+            },
+          }
+        : {}),
     };
   } catch {
     return {

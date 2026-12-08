@@ -1,5 +1,6 @@
 interface ApiRequest {
   method?: string;
+  headers?: Record<string, string | string[] | undefined>;
 }
 
 interface ApiResponse {
@@ -20,6 +21,25 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   const hasVerifyToken = Boolean(process.env.WHATSAPP_VERIFY_TOKEN);
   const apiVersion = process.env.WHATSAPP_API_VERSION || 'v21.0';
 
+  const headerOidc = req.headers?.['x-vercel-oidc-token'];
+  const oidcTokenPresent = Boolean(
+    (typeof headerOidc === 'string' && headerOidc.trim()) ||
+      (Array.isArray(headerOidc) && headerOidc[0]?.trim()) ||
+      process.env.VERCEL_OIDC_TOKEN?.trim(),
+  );
+
+  const hasAudience = Boolean(
+    process.env.GCP_WIF_AUDIENCE?.trim() ||
+      (process.env.GCP_PROJECT_NUMBER?.trim() &&
+        process.env.GCP_WORKLOAD_IDENTITY_POOL_ID?.trim() &&
+        process.env.GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID?.trim()),
+  );
+  const hasServiceAccount = Boolean(process.env.GCP_SERVICE_ACCOUNT_EMAIL?.trim());
+  const wifConfigured = hasAudience && hasServiceAccount;
+  const adcConfigured = Boolean(
+    process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.K_SERVICE || process.env.VERCEL !== '1',
+  );
+
   return res.status(200).json({
     ok: true,
     platform: 'vercel',
@@ -29,6 +49,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       accessToken: hasToken,
       phoneNumberId: hasPhoneId,
       verifyToken: hasVerifyToken,
+    },
+    firestore: {
+      oidcTokenPresent,
+      wifConfigured,
+      adcConfigured,
+      ready: (oidcTokenPresent && wifConfigured) || adcConfigured,
     },
   });
 }

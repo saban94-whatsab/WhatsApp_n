@@ -61,4 +61,10 @@ export interface CloudApiHealth {
     phoneNumberId: boolean;
     verifyToken: boolean;
   };
+  firestore?: {
+    oidcTokenPresent: boolean;
+    wifConfigured: boolean;
+    adcConfigured: boolean;
+    ready: boolean;
+  };
 }
