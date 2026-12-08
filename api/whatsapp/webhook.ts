@@ -1,5 +1,6 @@
 interface ApiRequest {
   method?: string;
+  url?: string;
   query?: Record<string, string | string[] | undefined>;
   body?: unknown;
 }
@@ -11,16 +12,42 @@ interface ApiResponse {
   setHeader: (name: string, value: string) => void;
 }
 
+function getQueryParam(req: ApiRequest, key: string): string | undefined {
+  const raw = req.query?.[key];
+  if (typeof raw === 'string') return raw;
+  if (Array.isArray(raw) && typeof raw[0] === 'string') return raw[0];
+
+  if (req.url) {
+    try {
+      const parsed = new URL(req.url, 'https://localhost');
+      const val = parsed.searchParams.get(key);
+      if (val !== null) return val;
+    } catch {
+      // Ignore malformed URL fallback
+    }
+  }
+  return undefined;
+}
+
 export default async function handler(req: ApiRequest, res: ApiResponse) {
   res.setHeader('Cache-Control', 'no-store');
 
-  if (req.method === 'GET') {
-    const mode = req.query?.['hub.mode'];
-    const token = req.query?.['hub.verify_token'];
-    const challenge = req.query?.['hub.challenge'];
-    const expectedToken = process.env.WHATSAPP_VERIFY_TOKEN || 'kapso_verify_token';
+  if (req.method === 'HEAD') {
+    return res.status(200).send('');
+  }
 
-    if (mode === 'subscribe' && token === expectedToken && typeof challenge === 'string') {
+  if (req.method === 'GET') {
+    const mode = getQueryParam(req, 'hub.mode')?.trim();
+    const token = getQueryParam(req, 'hub.verify_token')?.trim();
+    const challenge = getQueryParam(req, 'hub.challenge');
+    const expectedToken = (
+      process.env.WHATSAPP_VERIFY_TOKEN ||
+      process.env.VERIFY_TOKEN ||
+      'kapso_verify_token'
+    ).trim();
+
+    if (mode === 'subscribe' && token && token === expectedToken && typeof challenge === 'string') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       return res.status(200).send(challenge);
     }
 
@@ -28,7 +55,6 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   }
 
   if (req.method === 'POST') {
-    // Acknowledge Meta Webhook event immediately with 200 OK
     return res.status(200).json({received: true});
   }
 
