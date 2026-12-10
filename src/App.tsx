@@ -7,11 +7,18 @@ import {ContactDetailsPanel} from './components/ContactDetailsPanel';
 import {ConversationList} from './components/ConversationList';
 import {MessageThread} from './components/MessageThread';
 import {NewConversationModal} from './components/NewConversationModal';
+import {NoaServerStudioView} from './components/NoaServerStudioView';
 import {OfflineIndicator} from './components/OfflineIndicator';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {TemplatesView} from './components/TemplatesView';
 import {APPROVED_TEMPLATES} from './data/initialData';
+import {DEFAULT_NOA_SERVER_CONFIG} from './data/noaServerDefaults';
 import {auth} from './firebase';
+import {
+  PRIMARY_NOA_CONFIG_ID,
+  saveNoaServerConfig,
+  subscribeNoaServerConfig,
+} from './services/firestoreNoaConfig';
 import {
   ConversationSummaryDoc,
   appendMessageInFirestore,
@@ -33,8 +40,9 @@ import {
   WhatsAppMessage,
   WhatsAppTemplate,
 } from './types/whatsapp';
+import {NoaServerConfig} from './types/noaServer';
 
-type ActiveTab = 'inbox' | 'templates' | 'settings';
+type ActiveTab = 'inbox' | 'templates' | 'studio' | 'settings';
 
 function formatNowTime(): string {
   const now = new Date();
@@ -80,6 +88,11 @@ export default function App() {
     checks: {accessToken: false, phoneNumberId: false, verifyToken: false},
   });
   const [isCheckingHealth, setIsCheckingHealth] = useState(false);
+
+  const [noaConfig, setNoaConfig] = useState<NoaServerConfig>(DEFAULT_NOA_SERVER_CONFIG);
+  const [noaConfigExistsInDb, setNoaConfigExistsInDb] = useState(false);
+  const [noaConfigDocId, setNoaConfigDocId] = useState(PRIMARY_NOA_CONFIG_ID);
+  const [isSavingNoaConfig, setIsSavingNoaConfig] = useState(false);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
@@ -171,6 +184,22 @@ export default function App() {
       unsubLogs();
     };
   }, [authReady, uid, isAdminUser, selectedId]);
+
+  // Real-time Firestore listener for dynamic Noa server config
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    const unsubscribe = subscribeNoaServerConfig(
+      uid,
+      isAdminUser,
+      ({config, existsInDb, docId}) => {
+        setNoaConfig(config);
+        setNoaConfigExistsInDb(existsInDb);
+        setNoaConfigDocId(docId);
+      },
+      (err) => setFirestoreError(err),
+    );
+    return unsubscribe;
+  }, [authReady, uid, isAdminUser]);
 
   const filteredConversations: WhatsAppConversation[] = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -434,6 +463,7 @@ export default function App() {
             [
               {id: 'inbox', label: 'שיחות'},
               {id: 'templates', label: 'תבניות Meta'},
+              {id: 'studio', label: 'עיצוב ושרת נועה'},
               {id: 'settings', label: 'חיבור Vercel ו-Cloud API'},
             ] as const
           ).map((item) => {
@@ -486,6 +516,7 @@ export default function App() {
           [
             {id: 'inbox', label: 'שיחות'},
             {id: 'templates', label: 'תבניות'},
+            {id: 'studio', label: 'שרת נועה'},
             {id: 'settings', label: 'הגדרות'},
           ] as const
         ).map((item) => (
@@ -571,6 +602,30 @@ export default function App() {
           onUseTemplate={(tpl) => {
             setPresetTemplate(tpl);
             setNewConvOpen(true);
+          }}
+        />
+      ) : activeTab === 'studio' ? (
+        <NoaServerStudioView
+          serverConfig={noaConfig}
+          existsInDb={noaConfigExistsInDb}
+          docId={noaConfigDocId}
+          isSaving={isSavingNoaConfig}
+          onSaveConfig={async (next) => {
+            if (!uid) return;
+            setIsSavingNoaConfig(true);
+            try {
+              await saveNoaServerConfig({
+                docId: noaConfigDocId,
+                uid,
+                userEmail: user.email || '',
+                existsInDb: noaConfigExistsInDb,
+                config: next,
+              });
+            } catch (err) {
+              setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+            } finally {
+              setIsSavingNoaConfig(false);
+            }
           }}
         />
       ) : (

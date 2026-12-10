@@ -213,6 +213,157 @@
         "detail",
         "createdAt"
       ]
+    },
+    "NoaServerConfig": {
+      "title": "NoaServerConfig",
+      "description": "Dynamic runtime configuration, menu design, media pool, routing phones, AI tools, and tasks for the Noa WhatsApp server.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the configuration owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "version": {
+          "type": "integer",
+          "description": "Incremental config revision counter."
+        },
+        "brainProvider": {
+          "type": "string",
+          "description": "Active AI provider.",
+          "enum": ["gemini", "claude"]
+        },
+        "brainModel": {
+          "type": "string",
+          "description": "Model identifier for the active AI provider.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "temperaturePercent": {
+          "type": "integer",
+          "description": "AI temperature scaled 0..100."
+        },
+        "maxHistory": {
+          "type": "integer",
+          "description": "Conversation history window turns."
+        },
+        "maxRounds": {
+          "type": "integer",
+          "description": "Maximum tool-calling rounds."
+        },
+        "agentHours": {
+          "type": "string",
+          "description": "Active scheduled hours window.",
+          "maxLength": 40
+        },
+        "commandMode": {
+          "type": "string",
+          "description": "Bot control mode.",
+          "enum": ["scheduled", "manual_on", "manual_off"]
+        },
+        "allMuted": {
+          "type": "boolean",
+          "description": "Whether automated replies are muted."
+        },
+        "draftMode": {
+          "type": "boolean",
+          "description": "Whether draft mode is enabled."
+        },
+        "ownerPhone": {
+          "type": "string",
+          "description": "Primary owner WhatsApp phone digits.",
+          "minLength": 7,
+          "maxLength": 32
+        },
+        "dispatchGroupId": {
+          "type": "string",
+          "description": "WhatsApp dispatch group JID.",
+          "maxLength": 80
+        },
+        "bridgeUrl": {
+          "type": "string",
+          "description": "Optional live URL of the Noa Express bridge.",
+          "maxLength": 300
+        },
+        "systemPrompt": {
+          "type": "string",
+          "description": "System prompt text (prompt_v71).",
+          "maxLength": 32000
+        },
+        "runtimeRules": {
+          "type": "string",
+          "description": "Dynamic server runtime instruction block.",
+          "maxLength": 8000
+        },
+        "menuConfigJson": {
+          "type": "string",
+          "description": "Serialized menu routes, greeting, image URL, and WhatsApp reply card styling.",
+          "maxLength": 24000
+        },
+        "routingConfigJson": {
+          "type": "string",
+          "description": "Serialized phone lists, friends list, and chameleon role mappings.",
+          "maxLength": 24000
+        },
+        "mediaPoolJson": {
+          "type": "string",
+          "description": "Serialized media pool catalog.",
+          "maxLength": 32000
+        },
+        "toolsConfigJson": {
+          "type": "string",
+          "description": "Serialized AI tool permissions and descriptions.",
+          "maxLength": 24000
+        },
+        "tasksJson": {
+          "type": "string",
+          "description": "Serialized scheduled owner tasks.",
+          "maxLength": 32000
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Email of the last editor.",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "version",
+        "brainProvider",
+        "brainModel",
+        "temperaturePercent",
+        "maxHistory",
+        "maxRounds",
+        "agentHours",
+        "commandMode",
+        "allMuted",
+        "draftMode",
+        "ownerPhone",
+        "dispatchGroupId",
+        "bridgeUrl",
+        "systemPrompt",
+        "runtimeRules",
+        "menuConfigJson",
+        "routingConfigJson",
+        "mediaPoolJson",
+        "toolsConfigJson",
+        "tasksJson",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -233,6 +384,12 @@
         "$ref": "#/entities/DeliveryLog"
       },
       "description": "Delivery and webhook diagnostic logs inside a conversation."
+    },
+    "/noaServerConfigs/{configId}": {
+      "schema": {
+        "$ref": "#/entities/NoaServerConfig"
+      },
+      "description": "Live dynamic configuration documents for the Noa WhatsApp server."
     }
   }
 }

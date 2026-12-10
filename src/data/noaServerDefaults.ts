@@ -1,0 +1,301 @@
+import {NoaMenuConfig, NoaServerConfig} from '../types/noaServer';
+
+export function toDirectMediaUrl(rawUrl: string): string {
+  const u = String(rawUrl || '').trim();
+  if (!u) return '';
+  const driveMatch = u.match(/https?:\/\/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
+  if (driveMatch && driveMatch[1]) {
+    return `https://drive.google.com/uc?export=download&id=${driveMatch[1]}`;
+  }
+  return u;
+}
+
+export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
+  version: 1,
+  brainProvider: 'gemini',
+  brainModel: 'gemini-2.5-flash',
+  temperaturePercent: 30,
+  maxHistory: 16,
+  maxRounds: 6,
+  agentHours: '17:30-07:00',
+  commandMode: 'scheduled',
+  allMuted: false,
+  draftMode: true,
+  ownerPhone: '972508861080',
+  dispatchGroupId: '120363428842730390@g.us',
+  bridgeUrl: '',
+  systemPrompt:
+    'את נועה, הסדרנית הדיגיטלית של ח. סבן חומרי בניין (1994) בהוד השרון, בניהולו של ראמי מסארווה.\n' +
+    'עני בעברית ברורה, אדיבה ומדויקת. הקפידי לשמור על הפרדה מלאה בין פניות עסקיות (הזמנות, אתרים, מלאי, לוגיסטיקה) לבין פניות פרטיות וחברים.',
+  runtimeRules: [
+    '- מספר הטלפון של הפונה מוזרק על ידי השרת. אין לבקש מספר מגוף ההודעה.',
+    '- לפני רישום הזמנה: סיכום ואישור מפורש של הלקוח. לרשום פעם אחת בלבד.',
+    '- מחירים, הנחות, תשלומים, תלונות ובקשת נציג: handoff_to_human.',
+    '- שאלה אחת בכל הודעה. טקסט וואטסאפ פשוט (*הדגשה*, בלי טבלאות).',
+  ].join('\n'),
+  menuConfig: {
+    title: 'ברוך הבא ל-*ח. סבן חומרי בניין (1994)* 🏗️',
+    greetingKnown: 'שלום {{name}} 👋',
+    greetingGuest: 'שלום רב 👋',
+    subtitle: 'איך אוכל לעזור לך היום? בחר מסלול:',
+    separator: '━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
+    footer: '👉 *השב בספרה 1, 2 או 3* (0 לחזרה לתפריט)',
+    menuImageUrl: 'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/welcom.jpeg',
+    routes: [
+      {
+        key: '1',
+        emoji: '1️⃣',
+        label: 'מסלול 1: הזמנה חדשה',
+        stage: 'NEW_ORDER',
+        autoReply:
+          'מצוין 🏗️ *מסלול 1: הזמנה חדשה* — כתוב לי שם לקוח, כתובת האתר ורשימת החומרים.',
+      },
+      {
+        key: '2',
+        emoji: '2️⃣',
+        label: 'מסלול 2: עזרה בהקמת הזמנה',
+        stage: 'ASSISTED_ORDER',
+        autoReply:
+          'בשמחה 🛠️ *מסלול 2: עזרה בהקמת הזמנה* — לאיזה שלב עבודה אתה צריך חומרים?',
+      },
+      {
+        key: '3',
+        emoji: '3️⃣',
+        label: 'מסלול 3: פנייה פרטית לראמי',
+        stage: 'RAMI_PRIVATE_MENU',
+        autoReply:
+          '👨‍💼 *מסלול 3: פנייה פרטית לראמי* — השב 1 לקביעת פגישה בסניף התלמיד 6 או 2 לפתיחת משימה.',
+      },
+    ],
+    replyCardStyle: {
+      defaultEmoji: '👤',
+      bulletIcon: '•',
+      questionPrefix: '👉',
+      sampleHeadline: 'מילון_לוגסטי · חול ים סבן',
+    },
+  },
+  routingConfig: {
+    ramiPhones: [
+      '972508860896',
+      '0508860896',
+      '972508801080',
+      '0508801080',
+      '140901368230048',
+      '46772210659365',
+    ],
+    harelPhones: ['972505227724', '0505227724'],
+    momPhones: ['972523402355', '0523402355'],
+    chameleonSimPhones: ['972508861080'],
+    friendsList: [],
+    chameleonRoles: [
+      {keyword: 'קבלן', tier: 'VIP_CONTRACTOR'},
+      {keyword: 'ספק', tier: 'SUPPLIER_LOGISTICS'},
+      {keyword: 'רגיש', tier: 'SENSITIVE_CUSTOMER'},
+      {keyword: 'חבר', tier: 'PERSONAL_FRIENDS'},
+      {keyword: 'לקוח', tier: 'CUSTOMER'},
+      {keyword: 'חדש', tier: 'NEW'},
+      {keyword: 'הנהלה', tier: 'VERED'},
+    ],
+    botMenuMarkers: [
+      'חזרה לתפריט הראשי',
+      'חזרה לתפריט קודם',
+      'סיימתי, תודה',
+      'האם נוכל לעזור לך במשהו נוסף',
+      'פניה לשירות ותמיכה',
+      'לקוחות ענ"א',
+    ],
+  },
+  mediaPool: [
+    {
+      code: 'WELCOME_CARD',
+      eventType: 'WELCOME_CARD',
+      url: 'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/welcom.jpeg',
+      active: true,
+      triggers: 'תפריט, פתיחה, שלום',
+    },
+    {
+      code: 'SUCCESS_ORDER',
+      eventType: 'הצלחה',
+      url: 'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/Designer.png',
+      active: true,
+      triggers: 'הזמנה אושרה, הצלחה',
+    },
+    {
+      code: 'NOA_HERO_COMPOSITE',
+      eventType: 'פתיחה',
+      url: 'https://drive.google.com/file/d/1LFeKhj5IEbWFXhb5gKESaJvlx1WpaVHs/view?usp=drivesdk',
+      active: true,
+      triggers: 'באנר, פתיחה',
+    },
+    {
+      code: 'BRANCH_HAHARASH',
+      eventType: 'מיקום',
+      url: 'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/harash.jpg',
+      active: true,
+      triggers: 'החרש 10, סניף ראשי',
+    },
+    {
+      code: 'BRANCH_HATALMID',
+      eventType: 'מיקום',
+      url: 'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/talmed.jpg',
+      active: true,
+      triggers: 'התלמיד 6, פגישה',
+    },
+    {
+      code: 'SKU_10002',
+      eventType: 'מוצר',
+      url: 'https://drive.google.com/file/d/16HMK8P4K065Um6qIX_g8UbfEgtimWVZ-/view',
+      active: true,
+      triggers: '10002',
+    },
+    {
+      code: 'SKU_112260',
+      eventType: 'PRODUCT_IMAGE',
+      url: 'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/112260.jpg',
+      active: true,
+      triggers: '112260',
+    },
+    {
+      code: 'SUCCESS_MEETING',
+      eventType: 'MEETING_SUCCESS',
+      url: 'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/invest2.jpg',
+      active: true,
+      triggers: 'פגישה נקבעה',
+    },
+  ],
+  toolsConfig: [
+    {
+      name: 'find_customer',
+      description: 'מזהה את הלקוח לפי המספר המאומת של השולח מול טאב לקוחות ב-GAS.',
+      customerEnabled: true,
+      ownerEnabled: false,
+    },
+    {
+      name: 'get_orders',
+      description: 'מחזיר הזמנות פעילות והיסטוריית אספקות של הלקוח המזוהה בלבד.',
+      customerEnabled: true,
+      ownerEnabled: false,
+    },
+    {
+      name: 'lookup_logistics_product',
+      description:
+        'מחפש מוצר בטאב מילון_לוגסטי (getCatalog) ומחזיר תמונה, סרטון יוטיוב, משקל וכללי פריקה.',
+      customerEnabled: true,
+      ownerEnabled: true,
+    },
+    {
+      name: 'inject_order_to_sheet',
+      description:
+        'רושם הזמנה בגיליון המערכת המאוחדת פעם אחת בלבד, רק אחרי אישור מפורש של הלקוח לסיכום.',
+      customerEnabled: true,
+      ownerEnabled: false,
+    },
+    {
+      name: 'handoff_to_human',
+      description:
+        'מעביר את הפנייה לראמי בנושאי מחיר, הנחות, תשלומים, תעודות משלוח או בקשת נציג.',
+      customerEnabled: true,
+      ownerEnabled: false,
+    },
+    {
+      name: 'get_ituran_pto',
+      description:
+        'מושך סטטוס חי מאיתוראן (אירועי PTO מנוף ועצירות אחרונות של חכמת ועלי) דרך GAS.',
+      customerEnabled: true,
+      ownerEnabled: true,
+    },
+    {
+      name: 'get_sites',
+      description: 'שולף רשימת אתרי בנייה פעילים ומאומתים ללקוח מהמערכת המאוחדת.',
+      customerEnabled: true,
+      ownerEnabled: true,
+    },
+    {
+      name: 'create_task',
+      description: 'יוצר משימת עבודה או משימה פרטית עבור ראמי עם מיקום ותזכורת.',
+      customerEnabled: false,
+      ownerEnabled: true,
+    },
+    {
+      name: 'list_tasks',
+      description: 'מציג את רשימת המשימות הפעילות של ראמי.',
+      customerEnabled: false,
+      ownerEnabled: true,
+    },
+    {
+      name: 'complete_task',
+      description: 'מסמן משימה כבוצעה או סגורה להיום.',
+      customerEnabled: false,
+      ownerEnabled: true,
+    },
+  ],
+  tasks: [
+    {
+      id: 'task_morning_dispatch',
+      kind: 'work',
+      title: 'בדיקת סידור בוקר משאיות ואיטוראן',
+      dow: 0,
+      dueTime: '06:45',
+      place: 'סניף החרש 10 הוד השרון',
+      leadMin: 15,
+      status: 'active',
+    },
+  ],
+  updatedBy: '',
+};
+
+export function buildMenuPreviewText(menu: NoaMenuConfig, sampleCustomerName = 'דוד'): string {
+  const greeting = sampleCustomerName.trim()
+    ? menu.greetingKnown.replace('{{name}}', sampleCustomerName.trim())
+    : menu.greetingGuest;
+
+  return [
+    menu.title,
+    greeting,
+    menu.subtitle,
+    menu.separator,
+    ...menu.routes.map((r) => `${r.emoji} ${r.label}`.trim()),
+    menu.separator,
+    menu.footer,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function buildFormattedReplyPreview(menu: NoaMenuConfig): string {
+  const s = menu.replyCardStyle;
+  return [
+    `${s.defaultEmoji} *${s.sampleHeadline}*`,
+    menu.separator,
+    `${s.bulletIcon} *מק"ט:* 112260`,
+    `${s.bulletIcon} *אריזה:* בלה 1 טון / מנוף`,
+    `${s.bulletIcon} *סטטוס:* זמין לאספקה מהירה`,
+    '',
+    `${s.questionPrefix} *האם להוסיף את המוצר להזמנה?*`,
+  ].join('\n');
+}
+
+export function buildDynamicBridgeSnippet(endpointUrl: string): string {
+  return `// הדבק בראש noa_server_2.mjs או טען כמודול סנכרון חי
+const NOA_DYNAMIC_CONFIG_URL = process.env.NOA_DYNAMIC_CONFIG_URL || '${endpointUrl}';
+const NOA_SERVER_SECRET = process.env.NOA_SERVER_SECRET || '';
+
+export async function fetchDynamicNoaConfig() {
+  if (!NOA_DYNAMIC_CONFIG_URL) return null;
+  const res = await fetch(NOA_DYNAMIC_CONFIG_URL, {
+    headers: { Authorization: \`Bearer \${NOA_SERVER_SECRET}\` },
+  });
+  if (!res.ok) throw new Error(\`HTTP \${res.status}\`);
+  const payload = await res.json();
+  return payload.config || null;
+}
+
+// קריאה בעליית השרת ובסנכרון מחזורי (כל 60 שניות):
+// const live = await fetchDynamicNoaConfig();
+// if (live) {
+//   noaSystemPrompt = live.systemPrompt;
+//   MEDIA_POOL.splice(0, MEDIA_POOL.length, ...live.mediaPool);
+//   agentState.commandMode = live.commandMode;
+//   agentState.allMuted = live.allMuted;
+// }`;
+}

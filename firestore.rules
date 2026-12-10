@@ -244,5 +244,106 @@ service cloud.firestore {
         allow update, delete: if false;
       }
     }
+
+    function isValidNoaServerConfig(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'version',
+        'brainProvider',
+        'brainModel',
+        'temperaturePercent',
+        'maxHistory',
+        'maxRounds',
+        'agentHours',
+        'commandMode',
+        'allMuted',
+        'draftMode',
+        'ownerPhone',
+        'dispatchGroupId',
+        'bridgeUrl',
+        'systemPrompt',
+        'runtimeRules',
+        'menuConfigJson',
+        'routingConfigJson',
+        'mediaPoolJson',
+        'toolsConfigJson',
+        'tasksJson',
+        'updatedBy',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'version',
+        'brainProvider',
+        'brainModel',
+        'temperaturePercent',
+        'maxHistory',
+        'maxRounds',
+        'agentHours',
+        'commandMode',
+        'allMuted',
+        'draftMode',
+        'ownerPhone',
+        'dispatchGroupId',
+        'bridgeUrl',
+        'systemPrompt',
+        'runtimeRules',
+        'menuConfigJson',
+        'routingConfigJson',
+        'mediaPoolJson',
+        'toolsConfigJson',
+        'tasksJson',
+        'updatedBy',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.version is int && data.version >= 1 && data.version <= 1000000
+      && data.brainProvider is string && data.brainProvider in ['gemini', 'claude']
+      && data.brainModel is string && data.brainModel.size() >= 1 && data.brainModel.size() <= 80
+      && data.temperaturePercent is int && data.temperaturePercent >= 0 && data.temperaturePercent <= 100
+      && data.maxHistory is int && data.maxHistory >= 1 && data.maxHistory <= 100
+      && data.maxRounds is int && data.maxRounds >= 1 && data.maxRounds <= 20
+      && data.agentHours is string && data.agentHours.size() <= 40
+      && data.commandMode is string && data.commandMode in ['scheduled', 'manual_on', 'manual_off']
+      && data.allMuted is bool
+      && data.draftMode is bool
+      && data.ownerPhone is string && data.ownerPhone.size() >= 7 && data.ownerPhone.size() <= 32
+      && data.dispatchGroupId is string && data.dispatchGroupId.size() <= 80
+      && data.bridgeUrl is string && data.bridgeUrl.size() <= 300
+      && data.systemPrompt is string && data.systemPrompt.size() <= 32000
+      && data.runtimeRules is string && data.runtimeRules.size() <= 8000
+      && data.menuConfigJson is string && data.menuConfigJson.size() <= 24000
+      && data.routingConfigJson is string && data.routingConfigJson.size() <= 24000
+      && data.mediaPoolJson is string && data.mediaPoolJson.size() <= 32000
+      && data.toolsConfigJson is string && data.toolsConfigJson.size() <= 24000
+      && data.tasksJson is string && data.tasksJson.size() <= 32000
+      && data.updatedBy is string && data.updatedBy.size() <= 120
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    match /noaServerConfigs/{configId} {
+      allow get: if isValidId(configId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified()
+        && isValidId(configId)
+        && isValidNoaServerConfig(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(configId)
+        && isValidNoaServerConfig(incoming())
+        && (isOwner(existing().ownerId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(configId) && (isOwner(existing().ownerId) || isAdmin());
+    }
   }
 }
