@@ -39,13 +39,15 @@ interface MetaWebhookMessage {
   timestamp?: string;
   type?: string;
   text?: {body?: string};
-  button?: {text?: string};
+  button?: {text?: string; payload?: string};
   interactive?: {
-    button_reply?: {title?: string};
-    list_reply?: {title?: string};
+    type?: string;
+    button_reply?: {id?: string; title?: string};
+    list_reply?: {id?: string; title?: string};
   };
   image?: {caption?: string};
   video?: {caption?: string};
+  audio?: {id?: string};
   document?: {caption?: string; filename?: string};
 }
 
@@ -74,12 +76,49 @@ interface InboundProcessResult {
   authMode?: 'vercel-oidc' | 'adc';
   processedMessages: number;
   processedStatuses: number;
+  skippedDuplicates?: number;
   reason?: string;
 }
 
 const oidcTokenStorage = new AsyncLocalStorage<string>();
 let cachedOidcDb: CloudFirestore | null = null;
 let cachedOidcKey = '';
+
+const BLOCKED_PHONES = new Set(
+  (process.env.HAREL_PHONES || '972505227724,0505227724')
+    .split(',')
+    .map((p) => p.replace(/\D/g, ''))
+    .filter(Boolean)
+    .flatMap((d) => (d.startsWith('05') && d.length === 10 ? [d, '972' + d.slice(1)] : [d])),
+);
+
+function isBlockedPhone(raw: string): boolean {
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return false;
+  if (BLOCKED_PHONES.has(digits)) return true;
+  if (digits.length >= 9) {
+    const tail9 = digits.slice(-9);
+    for (const blocked of BLOCKED_PHONES) {
+      if (blocked.length >= 9 && blocked.endsWith(tail9)) return true;
+    }
+  }
+  return false;
+}
+
+function parseBodySafe(rawBody: unknown): MetaWebhookPayload {
+  if (!rawBody) return {};
+  if (typeof rawBody === 'string') {
+    try {
+      return JSON.parse(rawBody) as MetaWebhookPayload;
+    } catch {
+      return {};
+    }
+  }
+  if (typeof rawBody === 'object') {
+    return rawBody as MetaWebhookPayload;
+  }
+  return {};
+}
 
 function getHeaderValue(req: ApiRequest, name: string): string | undefined {
   const raw = req.headers?.[name] ?? req.headers?.[name.toLowerCase()];
@@ -219,8 +258,6 @@ function getFirestoreClient(req: ApiRequest): {
     };
   }
 
-  // If running on Vercel without WIF vars and without explicit GOOGLE_APPLICATION_CREDENTIALS,
-  // fail fast with a precise Hebrew setup message instead of hanging on GCP metadata lookup.
   if (process.env.VERCEL === '1' && !process.env.GOOGLE_APPLICATION_CREDENTIALS) {
     const oidcHint = requestOidcToken
       ? 'טוקן Vercel OIDC מזוהה, אך חסרים משתני GCP WIF ב-Vercel.'
@@ -273,6 +310,23 @@ function formatIsraelTime(unixSeconds?: string): string {
   }
 }
 
+function extractInteractiveMeta(msg: MetaWebhookMessage): {actionId?: string; label?: string} {
+  if (msg.type === 'interactive') {
+    const btn = msg.interactive?.button_reply;
+    if (btn?.id || btn?.title) {
+      return {actionId: btn.id, label: btn.title};
+    }
+    const list = msg.interactive?.list_reply;
+    if (list?.id || list?.title) {
+      return {actionId: list.id, label: list.title};
+    }
+  }
+  if (msg.type === 'button') {
+    return {actionId: msg.button?.payload, label: msg.button?.text};
+  }
+  return {};
+}
+
 function extractInboundMessageText(msg: MetaWebhookMessage): string {
   switch (msg.type) {
     case 'text':
@@ -315,6 +369,7 @@ async function processMetaWebhookPayload(
       persisted: false,
       processedMessages: 0,
       processedStatuses: 0,
+      skippedDuplicates: 0,
       reason: 'אירוע שאינו WhatsApp Business Webhook (דולג).',
     };
   }
@@ -325,6 +380,7 @@ async function processMetaWebhookPayload(
       persisted: false,
       processedMessages: 0,
       processedStatuses: 0,
+      skippedDuplicates: 0,
       reason: ctx.errorReason,
     };
   }
@@ -334,6 +390,7 @@ async function processMetaWebhookPayload(
   let defaultOwnerId: string | null = null;
   let processedMessages = 0;
   let processedStatuses = 0;
+  let skippedDuplicates = 0;
 
   for (const entry of payload.entry) {
     for (const change of entry.changes || []) {
@@ -348,13 +405,16 @@ async function processMetaWebhookPayload(
       }
 
       for (const msg of value.messages || []) {
-        if (!msg.from) continue;
+        if (!msg.from || isBlockedPhone(msg.from)) continue;
 
         const e164Phone = normalizePhoneE164(msg.from);
         const contactName = (contactsByWaId.get(msg.from) || e164Phone).slice(0, 120);
         const text = extractInboundMessageText(msg).slice(0, 4096);
+        const messageType = (msg.type || 'text').slice(0, 40);
+        const interactiveMeta = extractInteractiveMeta(msg);
         const timestampLabel = formatIsraelTime(msg.timestamp);
-        const wamid = (msg.id || `wamid_in_${Date.now()}`).slice(0, 256);
+        const wamid = (msg.id || `wamid_in_${Date.now()}_${Math.floor(Math.random() * 1000)}`).slice(0, 256);
+        const msgId = sanitizeId(`in_${wamid}`);
 
         const existingSnap = await db
           .collection('conversations')
@@ -362,14 +422,18 @@ async function processMetaWebhookPayload(
           .limit(1)
           .get();
 
-        const batch = db.batch();
-
         if (!existingSnap.empty) {
           const convDoc = existingSnap.docs[0];
+          const existingMsgSnap = await convDoc.ref.collection('messages').doc(msgId).get();
+          if (existingMsgSnap.exists) {
+            skippedDuplicates += 1;
+            continue;
+          }
+
           const convId = convDoc.id;
           const ownerId = sanitizeId(String(convDoc.data()?.ownerId || 'workspace_owner'));
-          const msgId = sanitizeId(`in_${wamid}`);
           const logId = sanitizeId(`log_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
+          const batch = db.batch();
 
           batch.update(convDoc.ref, {
             lastMessagePreview: text.slice(0, 500),
@@ -385,7 +449,8 @@ async function processMetaWebhookPayload(
             conversationId: convId,
             wamid,
             direction: 'inbound',
-            type: 'text',
+            type: messageType,
+            ...(interactiveMeta.actionId ? {actionId: interactiveMeta.actionId} : {}),
             text,
             timestampLabel,
             status: 'read',
@@ -398,9 +463,12 @@ async function processMetaWebhookPayload(
             timestampLabel,
             event: 'webhook.messages.inbound',
             status: 'ok',
-            detail: `הודעה נכנסת נקלטה מ-${e164Phone}`,
+            detail: `הודעה נכנסת (${messageType}) נקלטה מ-${e164Phone}`,
             createdAt: fieldValue.serverTimestamp(),
           });
+
+          await batch.commit();
+          processedMessages += 1;
         } else {
           if (!defaultOwnerId) {
             if (process.env.WHATSAPP_OWNER_UID) {
@@ -417,8 +485,14 @@ async function processMetaWebhookPayload(
 
           const convId = sanitizeId(`conv_${e164Phone.replace(/\D/g, '')}`);
           const convRef = db.collection('conversations').doc(convId);
-          const msgId = sanitizeId(`in_${wamid}`);
+          const existingMsgSnap = await convRef.collection('messages').doc(msgId).get();
+          if (existingMsgSnap.exists) {
+            skippedDuplicates += 1;
+            continue;
+          }
+
           const logId = sanitizeId(`log_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
+          const batch = db.batch();
 
           batch.set(convRef, {
             ownerId: defaultOwnerId,
@@ -441,7 +515,8 @@ async function processMetaWebhookPayload(
             conversationId: convId,
             wamid,
             direction: 'inbound',
-            type: 'text',
+            type: messageType,
+            ...(interactiveMeta.actionId ? {actionId: interactiveMeta.actionId} : {}),
             text,
             timestampLabel,
             status: 'read',
@@ -457,10 +532,10 @@ async function processMetaWebhookPayload(
             detail: `שיחה חדשה נפתחה מהודעה נכנסת (${e164Phone})`,
             createdAt: fieldValue.serverTimestamp(),
           });
-        }
 
-        await batch.commit();
-        processedMessages += 1;
+          await batch.commit();
+          processedMessages += 1;
+        }
       }
 
       for (const statusItem of value.statuses || []) {
@@ -502,6 +577,7 @@ async function processMetaWebhookPayload(
     authMode,
     processedMessages,
     processedStatuses,
+    skippedDuplicates,
   };
 }
 
@@ -519,7 +595,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     const expectedToken = (
       process.env.WHATSAPP_VERIFY_TOKEN ||
       process.env.VERIFY_TOKEN ||
-      'kapso_verify_token'
+      'saban_wa_verify_2026_x9k'
     ).trim();
 
     if (mode === 'subscribe' && token && token === expectedToken && typeof challenge === 'string') {
@@ -533,10 +609,11 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   if (req.method === 'POST') {
     const requestOidcToken =
       getHeaderValue(req, 'x-vercel-oidc-token') || process.env.VERCEL_OIDC_TOKEN?.trim() || '';
+    const parsedBody = parseBodySafe(req.body);
 
     try {
       const result = await oidcTokenStorage.run(requestOidcToken, () =>
-        processMetaWebhookPayload(req, (req.body || {}) as MetaWebhookPayload),
+        processMetaWebhookPayload(req, parsedBody),
       );
       return res.status(200).json({
         received: true,
@@ -550,6 +627,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         persisted: false,
         processedMessages: 0,
         processedStatuses: 0,
+        skippedDuplicates: 0,
         reason,
       });
     }
