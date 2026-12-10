@@ -84,19 +84,80 @@ interface InboundProcessResult {
   processedStatuses: number;
   skippedDuplicates?: number;
   autoRepliesSent?: number;
+  cloudApiReady?: boolean;
+  autoReplySkippedReason?: string;
+  autoReplyErrors?: string[];
   reason?: string;
+}
+
+interface LiveRouteConfig {
+  key?: string;
+  emoji?: string;
+  label?: string;
+  stage?: string;
+  autoReply?: string;
+}
+
+interface LiveNoaConfig {
+  allMuted?: boolean;
+  brainModel?: string;
+  temperaturePercent?: number;
+  systemPrompt?: string;
+  runtimeRules?: string;
+  menuConfig?: {
+    title?: string;
+    greetingKnown?: string;
+    greetingGuest?: string;
+    subtitle?: string;
+    routes?: LiveRouteConfig[];
+  };
+  routingConfig?: {
+    harelPhones?: string[];
+  };
 }
 
 interface PendingCloudAction {
   to: string;
-  kind: 'button' | 'welcome';
+  e164Phone: string;
+  convId: string;
+  ownerId: string;
+  kind: 'button' | 'welcome' | 'ai_or_fallback';
   buttonId?: string;
   customerName?: string | null;
+  inboundText: string;
+  currentStage?: string;
 }
 
 const oidcTokenStorage = new AsyncLocalStorage<string>();
 let cachedOidcDb: CloudFirestore | null = null;
 let cachedOidcKey = '';
+
+const DEFAULT_ROUTES: LiveRouteConfig[] = [
+  {
+    key: '1',
+    emoji: '1️⃣',
+    label: 'הזמנת חומרים',
+    stage: 'NEW_ORDER',
+    autoReply:
+      'מצוין 🏗️ *מסלול 1: הזמנה חדשה*\n\nכתוב לי בבקשה:\n• שם לקוח / חברה\n• כתובת האתר\n• רשימת החומרים והכמויות',
+  },
+  {
+    key: '2',
+    emoji: '2️⃣',
+    label: 'עזרה בהזמנה',
+    stage: 'ASSISTED_ORDER',
+    autoReply:
+      'בשמחה 🛠️ *מסלול 2: עזרה בהקמת הזמנה*\n\nלאיזה שלב עבודה אתה צריך חומרים? (למשל: שלד, גבס, צבע, ריצוף...)',
+  },
+  {
+    key: '3',
+    emoji: '3️⃣',
+    label: 'פנייה לראמי',
+    stage: 'RAMI_PRIVATE',
+    autoReply:
+      '👨‍💼 *מסלול 3: פנייה פרטית לראמי*\n\nבמה אפשר לעזור? כתוב לי בקצרה את נושא הפנייה ואעביר לראמי.',
+  },
+];
 
 const BLOCKED_PHONES = new Set(
   (process.env.HAREL_PHONES || '972505227724,0505227724')
@@ -106,13 +167,22 @@ const BLOCKED_PHONES = new Set(
     .flatMap((d) => (d.startsWith('05') && d.length === 10 ? [d, '972' + d.slice(1)] : [d])),
 );
 
-function isBlockedPhone(raw: string): boolean {
+function isBlockedPhone(raw: string, extraBlocked: string[] = []): boolean {
   const digits = raw.replace(/\D/g, '');
   if (!digits) return false;
-  if (BLOCKED_PHONES.has(digits)) return true;
+  const combined = new Set(BLOCKED_PHONES);
+  for (const extra of extraBlocked) {
+    const clean = String(extra || '').replace(/\D/g, '');
+    if (!clean) continue;
+    combined.add(clean);
+    if (clean.startsWith('05') && clean.length === 10) {
+      combined.add('972' + clean.slice(1));
+    }
+  }
+  if (combined.has(digits)) return true;
   if (digits.length >= 9) {
     const tail9 = digits.slice(-9);
-    for (const blocked of BLOCKED_PHONES) {
+    for (const blocked of combined) {
       if (blocked.length >= 9 && blocked.endsWith(tail9)) return true;
     }
   }
@@ -326,8 +396,16 @@ function getFirestoreClient(req: ApiRequest): {
 }
 
 // ==============================================================================
-// WhatsApp Cloud API – שליחת הודעות, כפתורים וניתוב לחיצות
+// WhatsApp Cloud API – שליחת הודעות, כפתורים, AI וניתוב דינאמי
 // ==============================================================================
+interface CloudSendResult {
+  sent: boolean;
+  wamid?: string;
+  previewText: string;
+  messageType: 'text' | 'interactive';
+  nextStage?: string;
+}
+
 function getCloudApiConfig() {
   const version = (process.env.WHATSAPP_API_VERSION || 'v21.0').trim();
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
@@ -340,52 +418,83 @@ function getCloudApiConfig() {
   };
 }
 
-async function sendCloudText(to: string, text: string): Promise<boolean> {
-  if (isBlockedPhone(to)) return false;
+async function loadLiveNoaConfig(
+  db: CloudFirestore | ReturnType<typeof getAdminFirestoreSdk>,
+): Promise<LiveNoaConfig> {
+  try {
+    const snap = await db.collection('noaServerConfigs').doc('noa_server_main').get();
+    if (snap.exists) {
+      return (snap.data() || {}) as LiveNoaConfig;
+    }
+  } catch (err) {
+    console.warn('Could not load noaServerConfigs/noa_server_main:', err instanceof Error ? err.message : err);
+  }
+  return {};
+}
+
+async function sendCloudText(
+  to: string,
+  text: string,
+  extraBlocked: string[] = [],
+  nextStage?: string,
+): Promise<CloudSendResult> {
+  if (isBlockedPhone(to, extraBlocked)) {
+    return {sent: false, previewText: text, messageType: 'text', nextStage};
+  }
   const cfg = getCloudApiConfig();
   const cleanTo = to.replace(/\D/g, '');
   if (!cfg.ready || !cleanTo) {
     console.warn('Cloud API not configured (missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN)');
-    return false;
+    return {sent: false, previewText: text, messageType: 'text', nextStage};
   }
 
-  const res = await fetch(
-    `https://graph.facebook.com/${cfg.version}/${cfg.phoneNumberId}/messages`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${cfg.accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        messaging_product: 'whatsapp',
-        recipient_type: 'individual',
-        to: cleanTo,
-        type: 'text',
-        text: {body: text},
-      }),
+  const res = await fetch(`https://graph.facebook.com/${cfg.version}/${cfg.phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.accessToken}`,
+      'Content-Type': 'application/json',
     },
-  );
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: cleanTo,
+      type: 'text',
+      text: {body: text},
+    }),
+  });
 
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: {message?: string};
+    messages?: Array<{id?: string}>;
+  };
   if (!res.ok) {
     console.error('Cloud Text Error:', data);
     throw new Error(data?.error?.message || 'Cloud text send failed');
   }
-  return true;
+  return {
+    sent: true,
+    wamid: data?.messages?.[0]?.id,
+    previewText: text,
+    messageType: 'text',
+    nextStage,
+  };
 }
 
 async function sendInteractiveButtons(
   to: string,
   bodyText: string,
   buttons: Array<{id: string; title: string}> = [],
-): Promise<boolean> {
-  if (isBlockedPhone(to)) return false;
+  extraBlocked: string[] = [],
+  nextStage?: string,
+): Promise<CloudSendResult> {
+  if (isBlockedPhone(to, extraBlocked)) {
+    return {sent: false, previewText: bodyText, messageType: 'interactive', nextStage};
+  }
   const cfg = getCloudApiConfig();
   const cleanTo = to.replace(/\D/g, '');
   if (!cfg.ready || !cleanTo) {
     console.warn('Cloud API not configured (missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN)');
-    return false;
+    return {sent: false, previewText: bodyText, messageType: 'interactive', nextStage};
   }
 
   const payload = {
@@ -401,48 +510,127 @@ async function sendInteractiveButtons(
           type: 'reply',
           reply: {
             id: btn.id,
-            title: String(btn.title).slice(0, 20),
+            title: String(btn.title).trim().slice(0, 20) || btn.id.slice(0, 20),
           },
         })),
       },
     },
   };
 
-  const res = await fetch(
-    `https://graph.facebook.com/${cfg.version}/${cfg.phoneNumberId}/messages`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${cfg.accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
+  const res = await fetch(`https://graph.facebook.com/${cfg.version}/${cfg.phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.accessToken}`,
+      'Content-Type': 'application/json',
     },
-  );
+    body: JSON.stringify(payload),
+  });
 
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: {message?: string};
+    messages?: Array<{id?: string}>;
+  };
   if (!res.ok) {
     console.error('Cloud Buttons Error:', data);
     throw new Error(data?.error?.message || 'Cloud buttons send failed');
   }
-  return true;
+  return {
+    sent: true,
+    wamid: data?.messages?.[0]?.id,
+    previewText: bodyText,
+    messageType: 'interactive',
+    nextStage,
+  };
 }
 
-async function sendNoaWelcomeMenu(to: string, customerName?: string | null): Promise<boolean> {
-  const greeting = customerName ? `שלום ${customerName} 👋` : 'שלום רב 👋';
-  const bodyText = `${greeting}
-ברוך הבא ל-*ח. סבן חומרי בניין (1994)* 🏗️
-
-איך אוכל לעזור לך היום?`;
-
-  return sendInteractiveButtons(to, bodyText, [
-    {id: 'menu_order', title: '1️⃣ הזמנת חומרים'},
-    {id: 'menu_assist', title: '2️⃣ עזרה בהזמנה'},
-    {id: 'menu_rami', title: '3️⃣ פנייה לראמי'},
-  ]);
+function getEffectiveRoutes(liveConfig: LiveNoaConfig): LiveRouteConfig[] {
+  const routes = liveConfig.menuConfig?.routes;
+  if (Array.isArray(routes) && routes.length > 0) {
+    return routes;
+  }
+  return DEFAULT_ROUTES;
 }
 
-function stageForButtonId(buttonId: string): string {
+function buttonIdForRoute(route: LiveRouteConfig, index: number): string {
+  const k = String(route.key || index + 1).trim();
+  if (k === '1') return 'menu_order';
+  if (k === '2') return 'menu_assist';
+  if (k === '3') return 'menu_rami';
+  return `menu_route_${k}`;
+}
+
+async function sendNoaWelcomeMenu(
+  to: string,
+  customerName: string | null | undefined,
+  liveConfig: LiveNoaConfig,
+  extraBlocked: string[] = [],
+): Promise<CloudSendResult> {
+  const menu = liveConfig.menuConfig || {};
+  const greetingTemplate = customerName
+    ? menu.greetingKnown || 'שלום {{name}} 👋'
+    : menu.greetingGuest || 'שלום רב 👋';
+  const greeting = customerName
+    ? greetingTemplate.replace('{{name}}', customerName)
+    : greetingTemplate;
+  const title = menu.title || 'ברוך הבא ל-*ח. סבן חומרי בניין (1994)* 🏗️';
+  const subtitle = menu.subtitle || 'איך אוכל לעזור לך היום?';
+  const bodyText = `${greeting}\n${title}\n\n${subtitle}`;
+
+  const routes = getEffectiveRoutes(liveConfig);
+  const buttons = routes.slice(0, 3).map((route, idx) => {
+    const fallbackBtnTitles = ['1️⃣ הזמנת חומרים', '2️⃣ עזרה בהזמנה', '3️⃣ פנייה לראמי'];
+    const rawLabel = `${route.emoji || ''} ${route.label || ''}`
+      .replace(/^מסלול\s*\d+\s*:\s*/i, '')
+      .trim();
+    const titleText =
+      rawLabel && rawLabel.length <= 20
+        ? rawLabel
+        : fallbackBtnTitles[idx] || rawLabel.slice(0, 20) || `אפשרות ${idx + 1}`;
+    return {
+      id: buttonIdForRoute(route, idx),
+      title: titleText.slice(0, 20),
+    };
+  });
+
+  return sendInteractiveButtons(to, bodyText, buttons, extraBlocked, 'ROOT');
+}
+
+function resolveRouteMatch(
+  buttonOrKey: string,
+  liveConfig: LiveNoaConfig,
+): {buttonId: string; stage: string; replyText: string} | null {
+  const norm = buttonOrKey
+    .replace(/[1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣7️⃣8️⃣9️⃣0️⃣]/g, (m) => m[0])
+    .trim();
+  const routes = getEffectiveRoutes(liveConfig);
+
+  for (let i = 0; i < routes.length; i += 1) {
+    const r = routes[i];
+    const btnId = buttonIdForRoute(r, i);
+    const key = String(r.key || i + 1).trim();
+    if (
+      norm === btnId ||
+      norm === key ||
+      norm === `route_${key}` ||
+      (r.stage && norm === r.stage)
+    ) {
+      const defaultRoute = DEFAULT_ROUTES[i];
+      return {
+        buttonId: btnId,
+        stage: r.stage || defaultRoute?.stage || `STAGE_${key}`,
+        replyText:
+          r.autoReply ||
+          defaultRoute?.autoReply ||
+          `נבחר *${r.label || `מסלול ${key}`}*. במה נוכל לעזור?`,
+      };
+    }
+  }
+  return null;
+}
+
+function stageForButtonId(buttonId: string, liveConfig: LiveNoaConfig = {}): string {
+  const matched = resolveRouteMatch(buttonId, liveConfig);
+  if (matched) return matched.stage;
   switch (buttonId) {
     case 'menu_order':
       return 'NEW_ORDER';
@@ -455,29 +643,112 @@ function stageForButtonId(buttonId: string): string {
   }
 }
 
-async function handleButtonClick(from: string, buttonId: string): Promise<boolean> {
-  if (isBlockedPhone(from)) return false;
-
-  switch (buttonId) {
-    case 'menu_order':
-      return sendCloudText(
-        from,
-        'מצוין 🏗️ *מסלול 1: הזמנה חדשה*\n\nכתוב לי בבקשה:\n• שם לקוח / חברה\n• כתובת האתר\n• רשימת החומרים והכמויות',
-      );
-    case 'menu_assist':
-      return sendCloudText(
-        from,
-        'בשמחה 🛠️ *מסלול 2: עזרה בהקמת הזמנה*\n\nלאיזה שלב עבודה אתה צריך חומרים? (למשל: שלד, גבס, צבע, ריצוף...)',
-      );
-    case 'menu_rami':
-      return sendCloudText(
-        from,
-        '👨‍💼 *מסלול 3: פנייה פרטית לראמי*\n\nבמה אפשר לעזור? כתוב לי בקצרה את נושא הפנייה ואעביר לראמי.',
-      );
-    default:
-      await sendCloudText(from, 'לא זיהיתי את הבחירה. שלח "תפריט" כדי לחזור להתחלה.');
-      return sendNoaWelcomeMenu(from);
+async function handleButtonClick(
+  from: string,
+  buttonId: string,
+  customerName: string | null | undefined,
+  liveConfig: LiveNoaConfig,
+  extraBlocked: string[] = [],
+): Promise<CloudSendResult> {
+  if (isBlockedPhone(from, extraBlocked)) {
+    return {sent: false, previewText: '', messageType: 'text'};
   }
+
+  const matched = resolveRouteMatch(buttonId, liveConfig);
+  if (matched) {
+    return sendCloudText(from, matched.replyText, extraBlocked, matched.stage);
+  }
+
+  await sendCloudText(from, 'לא זיהיתי את הבחירה. מציג את התפריט הראשי:', extraBlocked, 'ROOT');
+  return sendNoaWelcomeMenu(from, customerName, liveConfig, extraBlocked);
+}
+
+async function generateNoaGeminiReply(
+  db: CloudFirestore | ReturnType<typeof getAdminFirestoreSdk>,
+  convId: string,
+  liveConfig: LiveNoaConfig,
+  customerName: string | null | undefined,
+  phone: string,
+  currentStage: string | undefined,
+  inboundText: string,
+): Promise<string | null> {
+  const keys = (process.env.GEMINI_API_KEY || '')
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean);
+  if (!keys.length) return null;
+
+  let historyTurns: Array<{role: 'user' | 'model'; parts: Array<{text: string}>}> = [];
+  try {
+    const snap = await db
+      .collection('conversations')
+      .doc(convId)
+      .collection('messages')
+      .orderBy('createdAt', 'desc')
+      .limit(8)
+      .get();
+    const docs = snap.docs
+      .map((d) => d.data() as {direction?: string; text?: string})
+      .reverse()
+      .filter((m) => m.text);
+    historyTurns = docs.map((m) => ({
+      role: m.direction === 'outbound' ? 'model' : 'user',
+      parts: [{text: String(m.text)}],
+    }));
+  } catch {
+    historyTurns = [];
+  }
+
+  const lastTurn = historyTurns[historyTurns.length - 1];
+  if (!lastTurn || lastTurn.role !== 'user' || lastTurn.parts[0]?.text !== inboundText) {
+    historyTurns.push({role: 'user', parts: [{text: inboundText}]});
+  }
+
+  const systemText = [
+    liveConfig.systemPrompt ||
+      'את נועה, הסדרנית הדיגיטלית של ח. סבן חומרי בניין (1994) בהוד השרון, בניהולו של ראמי מסארווה. עני בעברית ברורה, חמה, אדיבה ומקצועית.',
+    liveConfig.runtimeRules || '',
+    `--- פרטי שיחה ---\nטלפון: ${phone}\nשם פונה: ${customerName || 'לא ידוע'}\nמסלול נוכחי: ${currentStage || 'ROOT'}\nאם הלקוח שואל על הזמנת חומרים בקשי כתובת אתר ורשימת חומרים. אם הוא מבקש נציג/ראמי או מחיר מיוחד, אשרי שהפנייה מועברת לראמי.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const model = liveConfig.brainModel || 'gemini-2.5-flash';
+  const temperature = Math.max(0, Math.min(1, Number(liveConfig.temperaturePercent ?? 30) / 100));
+
+  for (const key of keys) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${key}`,
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          signal: AbortSignal.timeout(12000),
+          body: JSON.stringify({
+            systemInstruction: {parts: [{text: systemText}]},
+            contents: historyTurns,
+            generationConfig: {temperature, maxOutputTokens: 600},
+          }),
+        },
+      );
+      if (!res.ok) {
+        const errTxt = await res.text().catch(() => '');
+        console.warn(`Webhook Gemini HTTP ${res.status}:`, errTxt.slice(0, 200));
+        continue;
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{content?: {parts?: Array<{text?: string}>}}>;
+      };
+      const text = (data.candidates?.[0]?.content?.parts || [])
+        .map((p) => p.text || '')
+        .join('')
+        .trim();
+      if (text) return text;
+    } catch (err) {
+      console.warn('Webhook Gemini error:', err instanceof Error ? err.message : err);
+    }
+  }
+  return null;
 }
 
 function sanitizeId(raw: string): string {
@@ -577,6 +848,7 @@ async function processMetaWebhookPayload(
       processedStatuses: 0,
       skippedDuplicates: 0,
       autoRepliesSent: 0,
+      cloudApiReady: getCloudApiConfig().ready,
       reason: 'אירוע שאינו WhatsApp Business Webhook (דולג).',
     };
   }
@@ -589,11 +861,15 @@ async function processMetaWebhookPayload(
       processedStatuses: 0,
       skippedDuplicates: 0,
       autoRepliesSent: 0,
+      cloudApiReady: getCloudApiConfig().ready,
       reason: ctx.errorReason,
     };
   }
 
   const {db, fieldValue, authMode} = ctx;
+  const liveConfig = await loadLiveNoaConfig(db);
+  const extraBlocked = liveConfig.routingConfig?.harelPhones || [];
+  const cloudCfg = getCloudApiConfig();
 
   let defaultOwnerId: string | null = null;
   let processedMessages = 0;
@@ -614,7 +890,7 @@ async function processMetaWebhookPayload(
       }
 
       for (const msg of value.messages || []) {
-        if (!msg.from || isBlockedPhone(msg.from)) continue;
+        if (!msg.from || isBlockedPhone(msg.from, extraBlocked)) continue;
 
         const e164Phone = normalizePhoneE164(msg.from);
         const rawContactName = contactsByWaId.get(msg.from)?.trim() || '';
@@ -627,14 +903,34 @@ async function processMetaWebhookPayload(
         const msgId = sanitizeId(`in_${wamid}`);
 
         const isButtonReply =
-          messageType === 'interactive' && Boolean(interactiveMeta.actionId);
-        const nextStage = isButtonReply ? stageForButtonId(interactiveMeta.actionId!) : undefined;
+          (messageType === 'interactive' || messageType === 'button') &&
+          Boolean(interactiveMeta.actionId);
 
         const existingSnap = await db
           .collection('conversations')
           .where('phone', '==', e164Phone)
           .limit(1)
           .get();
+
+        let targetConvId = '';
+        let targetOwnerId = 'workspace_owner';
+        let currentStage: string | undefined;
+
+        const cleanBody =
+          messageType === 'text' && msg.text?.body
+            ? msg.text.body
+                .replace(/[!?.،,؛:״"'()\[\]{}👋🏗️✨🙏]+/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+            : '';
+        const isMenuGreeting = Boolean(
+          cleanBody &&
+            /^(?:0|תפריט|התחל|חזור|חזרה|ראשי|שלום|היי|הי|אהלן|בוקר טוב|צהריים טובים|ערב טוב|סבן|ח\.?\s*סבן)$/i.test(
+              cleanBody,
+            ),
+        );
+        const digitRouteMatch =
+          !isButtonReply && cleanBody ? resolveRouteMatch(cleanBody, liveConfig) : null;
 
         if (!existingSnap.empty) {
           const convDoc = existingSnap.docs[0];
@@ -644,8 +940,19 @@ async function processMetaWebhookPayload(
             continue;
           }
 
-          const convId = convDoc.id;
-          const ownerId = sanitizeId(String(convDoc.data()?.ownerId || 'workspace_owner'));
+          targetConvId = convDoc.id;
+          targetOwnerId = sanitizeId(String(convDoc.data()?.ownerId || 'workspace_owner'));
+          const existingStageRaw = convDoc.data()?.stage;
+          currentStage = typeof existingStageRaw === 'string' ? existingStageRaw : undefined;
+
+          const nextStage = isButtonReply
+            ? stageForButtonId(interactiveMeta.actionId!, liveConfig)
+            : isMenuGreeting
+              ? 'ROOT'
+              : digitRouteMatch && (!currentStage || currentStage === 'ROOT')
+                ? digitRouteMatch.stage
+                : undefined;
+
           const logId = sanitizeId(`log_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
           const batch = db.batch();
 
@@ -655,13 +962,13 @@ async function processMetaWebhookPayload(
             windowOpen: true,
             windowExpiresLabel: 'חלון 24ש׳ פתוח (הודעה נכנסת)',
             unreadCount: fieldValue.increment(1),
-            ...(nextStage ? {stage: nextStage, lastButtonId: interactiveMeta.actionId} : {}),
+            ...(nextStage ? {stage: nextStage, ...(interactiveMeta.actionId ? {lastButtonId: interactiveMeta.actionId} : {})} : {}),
             updatedAt: fieldValue.serverTimestamp(),
           });
 
           batch.set(convDoc.ref.collection('messages').doc(msgId), {
-            ownerId,
-            conversationId: convId,
+            ownerId: targetOwnerId,
+            conversationId: targetConvId,
             wamid,
             direction: 'inbound',
             type: messageType,
@@ -673,8 +980,8 @@ async function processMetaWebhookPayload(
           });
 
           batch.set(convDoc.ref.collection('logs').doc(logId), {
-            ownerId,
-            conversationId: convId,
+            ownerId: targetOwnerId,
+            conversationId: targetConvId,
             timestampLabel,
             event: isButtonReply ? 'webhook.button.reply' : 'webhook.messages.inbound',
             status: 'ok',
@@ -700,13 +1007,20 @@ async function processMetaWebhookPayload(
             }
           }
 
-          const convId = sanitizeId(`conv_${e164Phone.replace(/\D/g, '')}`);
-          const convRef = db.collection('conversations').doc(convId);
+          targetConvId = sanitizeId(`conv_${e164Phone.replace(/\D/g, '')}`);
+          targetOwnerId = defaultOwnerId;
+          const convRef = db.collection('conversations').doc(targetConvId);
           const existingMsgSnap = await convRef.collection('messages').doc(msgId).get();
           if (existingMsgSnap.exists) {
             skippedDuplicates += 1;
             continue;
           }
+
+          const nextStage = isButtonReply
+            ? stageForButtonId(interactiveMeta.actionId!, liveConfig)
+            : digitRouteMatch
+              ? digitRouteMatch.stage
+              : 'ROOT';
 
           const logId = sanitizeId(`log_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
           const batch = db.batch();
@@ -721,7 +1035,8 @@ async function processMetaWebhookPayload(
             windowExpiresLabel: 'חלון 24ש׳ פתוח (הודעה נכנסת)',
             lastMessagePreview: text.slice(0, 500),
             lastMessageAt: timestampLabel,
-            ...(nextStage ? {stage: nextStage, lastButtonId: interactiveMeta.actionId} : {}),
+            stage: nextStage,
+            ...(interactiveMeta.actionId ? {lastButtonId: interactiveMeta.actionId} : {}),
             notes: '',
             channelLabel: 'WhatsApp Cloud',
             createdAt: fieldValue.serverTimestamp(),
@@ -730,7 +1045,7 @@ async function processMetaWebhookPayload(
 
           batch.set(convRef.collection('messages').doc(msgId), {
             ownerId: defaultOwnerId,
-            conversationId: convId,
+            conversationId: targetConvId,
             wamid,
             direction: 'inbound',
             type: messageType,
@@ -743,7 +1058,7 @@ async function processMetaWebhookPayload(
 
           batch.set(convRef.collection('logs').doc(logId), {
             ownerId: defaultOwnerId,
-            conversationId: convId,
+            conversationId: targetConvId,
             timestampLabel,
             event: 'webhook.conversation.created',
             status: 'ok',
@@ -758,21 +1073,49 @@ async function processMetaWebhookPayload(
         if (isButtonReply && interactiveMeta.actionId) {
           pendingCloudActions.push({
             to: msg.from,
+            e164Phone,
+            convId: targetConvId,
+            ownerId: targetOwnerId,
             kind: 'button',
             buttonId: interactiveMeta.actionId,
+            customerName: rawContactName || null,
+            inboundText: text,
+            currentStage,
           });
-        } else if (messageType === 'text' && msg.text?.body) {
-          const cleanMenuTrigger = msg.text.body
-            .replace(/[!?.،,؛:״"'()\[\]{}👋🏗️✨🙏]+/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim();
-          if (/^(?:0|תפריט|התחל|חזור|ראשי|שלום|היי|הי|אהלן|סבן|ח\.?\s*סבן)$/i.test(cleanMenuTrigger)) {
-            pendingCloudActions.push({
-              to: msg.from,
-              kind: 'welcome',
-              customerName: rawContactName || null,
-            });
-          }
+        } else if (isMenuGreeting) {
+          pendingCloudActions.push({
+            to: msg.from,
+            e164Phone,
+            convId: targetConvId,
+            ownerId: targetOwnerId,
+            kind: 'welcome',
+            customerName: rawContactName || null,
+            inboundText: text,
+            currentStage: 'ROOT',
+          });
+        } else if (digitRouteMatch && (!currentStage || currentStage === 'ROOT')) {
+          pendingCloudActions.push({
+            to: msg.from,
+            e164Phone,
+            convId: targetConvId,
+            ownerId: targetOwnerId,
+            kind: 'button',
+            buttonId: digitRouteMatch.buttonId,
+            customerName: rawContactName || null,
+            inboundText: text,
+            currentStage,
+          });
+        } else {
+          pendingCloudActions.push({
+            to: msg.from,
+            e164Phone,
+            convId: targetConvId,
+            ownerId: targetOwnerId,
+            kind: 'ai_or_fallback',
+            customerName: rawContactName || null,
+            inboundText: text,
+            currentStage,
+          });
         }
       }
 
@@ -811,15 +1154,102 @@ async function processMetaWebhookPayload(
   }
 
   let autoRepliesSent = 0;
-  for (const act of pendingCloudActions) {
-    try {
-      const sent =
-        act.kind === 'button' && act.buttonId
-          ? await handleButtonClick(act.to, act.buttonId)
-          : await sendNoaWelcomeMenu(act.to, act.customerName);
-      if (sent) autoRepliesSent += 1;
-    } catch (err) {
-      console.error('Cloud auto-reply error:', err instanceof Error ? err.message : err);
+  let autoReplySkippedReason: string | undefined;
+  const autoReplyErrors: string[] = [];
+
+  if (liveConfig.allMuted) {
+    autoReplySkippedReason = 'נועה במצב השתקה (allMuted=true) בהגדרות הסטודיו.';
+  } else if (pendingCloudActions.length > 0 && !cloudCfg.ready) {
+    autoReplySkippedReason = 'חסרים WHATSAPP_PHONE_NUMBER_ID או WHATSAPP_ACCESS_TOKEN בסביבת השרת.';
+  } else {
+    for (const act of pendingCloudActions) {
+      try {
+        let sendResult: CloudSendResult;
+        if (act.kind === 'button' && act.buttonId) {
+          sendResult = await handleButtonClick(
+            act.to,
+            act.buttonId,
+            act.customerName,
+            liveConfig,
+            extraBlocked,
+          );
+        } else if (act.kind === 'welcome') {
+          sendResult = await sendNoaWelcomeMenu(
+            act.to,
+            act.customerName,
+            liveConfig,
+            extraBlocked,
+          );
+        } else {
+          const aiReply = await generateNoaGeminiReply(
+            db,
+            act.convId,
+            liveConfig,
+            act.customerName,
+            act.e164Phone,
+            act.currentStage,
+            act.inboundText,
+          );
+          if (aiReply) {
+            sendResult = await sendCloudText(act.to, aiReply, extraBlocked, act.currentStage);
+          } else if (act.currentStage && act.currentStage !== 'ROOT') {
+            sendResult = await sendCloudText(
+              act.to,
+              'קיבלתי את ההודעה שלך והפרטים נשמרו אצלנו ✅\nראמי / הצוות יטפלו בפנייה בהקדם. (למעבר לתפריט הראשי שלח *0*)',
+              extraBlocked,
+              act.currentStage,
+            );
+          } else {
+            sendResult = await sendNoaWelcomeMenu(
+              act.to,
+              act.customerName,
+              liveConfig,
+              extraBlocked,
+            );
+          }
+        }
+
+        if (sendResult.sent) {
+          autoRepliesSent += 1;
+          const outWamid = sendResult.wamid || `wamid_auto_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+          const outMsgId = sanitizeId(`out_${outWamid}`);
+          const outTime = formatIsraelTime();
+          const outLogId = sanitizeId(`log_auto_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
+          const convRef = db.collection('conversations').doc(act.convId);
+          const outBatch = db.batch();
+          outBatch.set(convRef.collection('messages').doc(outMsgId), {
+            ownerId: act.ownerId,
+            conversationId: act.convId,
+            wamid: outWamid,
+            direction: 'outbound',
+            type: sendResult.messageType,
+            text: sendResult.previewText.slice(0, 4096),
+            timestampLabel: outTime,
+            status: 'sent',
+            createdAt: fieldValue.serverTimestamp(),
+          });
+          outBatch.update(convRef, {
+            lastMessagePreview: sendResult.previewText.slice(0, 500),
+            lastMessageAt: outTime,
+            ...(sendResult.nextStage ? {stage: sendResult.nextStage} : {}),
+            updatedAt: fieldValue.serverTimestamp(),
+          });
+          outBatch.set(convRef.collection('logs').doc(outLogId), {
+            ownerId: act.ownerId,
+            conversationId: act.convId,
+            timestampLabel: outTime,
+            event: 'webhook.auto_reply',
+            status: 'ok',
+            detail: `מענה אוטומטי נשלח אל ${act.e164Phone} (${act.kind})`,
+            createdAt: fieldValue.serverTimestamp(),
+          });
+          await outBatch.commit();
+        }
+      } catch (err) {
+        const msgErr = err instanceof Error ? err.message : String(err);
+        console.error('Cloud auto-reply error:', msgErr);
+        autoReplyErrors.push(msgErr);
+      }
     }
   }
 
@@ -830,6 +1260,9 @@ async function processMetaWebhookPayload(
     processedStatuses,
     skippedDuplicates,
     autoRepliesSent,
+    cloudApiReady: cloudCfg.ready,
+    ...(autoReplySkippedReason ? {autoReplySkippedReason} : {}),
+    ...(autoReplyErrors.length ? {autoReplyErrors} : {}),
   };
 }
 

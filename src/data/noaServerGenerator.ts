@@ -258,7 +258,14 @@ async function loadMenuMedia() {
   if (src.type === 'file') {
     return MessageMedia.fromFilePath(src.value);
   }
-  return MessageMedia.fromUrl(src.value, { unsafeMime: true });
+  const media = await Promise.race([
+    MessageMedia.fromUrl(src.value, { unsafeMime: true }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('media_fetch_timeout_6s')), 6000))
+  ]);
+  if (!media || !media.mimetype || String(media.mimetype).startsWith('text/')) {
+    throw new Error('invalid_media_mimetype: ' + (media?.mimetype || 'empty'));
+  }
+  return media;
 }
 
 // ==============================================================================
@@ -292,7 +299,14 @@ function loadAgentState() {
     const dir = path.dirname(AGENT_DATA_FILE);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     if (fs.existsSync(AGENT_DATA_FILE)) {
-      agentState = { ...agentState, ...JSON.parse(fs.readFileSync(AGENT_DATA_FILE, 'utf8')) };
+      const saved = JSON.parse(fs.readFileSync(AGENT_DATA_FILE, 'utf8'));
+      agentState = { ...agentState, ...saved };
+      if (process.env.FORCE_UNMUTE === 'true' || (saved.allMuted && saved.commandMode !== 'manual_off' && !LIVE_CONFIG.allMuted)) {
+        agentState.allMuted = Boolean(LIVE_CONFIG.allMuted);
+      }
+    }
+    if (agentState.allMuted) {
+      console.warn('⚠️ [השתקה פעילה]: allMuted=true (מצב: ' + agentState.commandMode + ') — נועה לא תענה ללקוחות עד לביטול השתקה!');
     }
   } catch (err) {
     console.warn('⚠️ שגיאה בקריאת noa-agent.json:', err.message);
@@ -518,7 +532,7 @@ function registerNoaOutgoingMessage(text) {
   setTimeout(() => recentOutgoingTexts.delete(sig), 15000);
 }
 
-async function sendAsNoa(jid, text) {
+async function sendAsNoa(jid, text, originalMsg = null) {
   if (String(jid || '').includes('@g.us')) {
     console.log('🔇 [חסימת קבוצה הרמטית]: נמנע מענה בקבוצה ' + jid);
     return null;
@@ -529,10 +543,29 @@ async function sendAsNoa(jid, text) {
   }
   registerNoaOutgoingMessage(text);
   if (!clientNoa) throw new Error('אין מופע WhatsApp מחובר');
-  return clientNoa.sendMessage(jid, text, { sendSeen: false });
+
+  try {
+    const sent = await clientNoa.sendMessage(jid, text, { sendSeen: false });
+    console.log('✅ [נשלח מענה] אל ' + jid + ': "' + String(text).slice(0, 60).replace(/\\n/g, ' ') + '"');
+    return sent;
+  } catch (err1) {
+    console.warn('⚠️ sendMessage({sendSeen:false}) נכשל עבור ' + jid + ':', err1.message);
+    if (originalMsg && typeof originalMsg.reply === 'function') {
+      try {
+        const replied = await originalMsg.reply(text);
+        console.log('✅ [נשלח מענה דרך reply] אל ' + jid);
+        return replied;
+      } catch (err2) {
+        console.warn('⚠️ msg.reply נכשל עבור ' + jid + ':', err2.message);
+      }
+    }
+    const retried = await clientNoa.sendMessage(jid, text);
+    console.log('✅ [נשלח מענה בחלופה רגילה] אל ' + jid);
+    return retried;
+  }
 }
 
-async function sendMenuWithImage(jid, profile) {
+async function sendMenuWithImage(jid, profile, originalMsg = null) {
   const menuText = buildDesignedMenuText(profile);
   if (String(jid || '').includes('@g.us')) return null;
   if (isHarelBlocked(jid)) return null;
@@ -541,13 +574,15 @@ async function sendMenuWithImage(jid, profile) {
     const media = await loadMenuMedia();
     if (media && clientNoa) {
       registerNoaOutgoingMessage(menuText);
-      return await clientNoa.sendMessage(jid, media, { caption: menuText, sendSeen: false });
+      const sent = await clientNoa.sendMessage(jid, media, { caption: menuText, sendSeen: false });
+      console.log('✅ [נשלח תפריט עם תמונה] אל ' + jid);
+      return sent;
     }
   } catch (err) {
     console.warn('⚠️ שליחת תמונת תפריט נכשלה, שולח טקסט תפריט רגיל:', err.message);
   }
 
-  return sendAsNoa(jid, menuText);
+  return sendAsNoa(jid, menuText, originalMsg);
 }
 
 async function notifyRami(text) {
@@ -788,18 +823,20 @@ async function geminiLoop({ system, toolNames, history, userText, ctx }) {
         const res = await fetch(\`https://generativelanguage.googleapis.com/v1beta/models/\${encodeURIComponent(model)}:generateContent?key=\${key}\`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(15000),
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: system }] },
             contents,
             ...(decls.length ? { tools: [{ functionDeclarations: decls }] } : {}),
-            generationConfig: { temperature }
+            generationConfig: { temperature, maxOutputTokens: 900 }
           })
         });
         if (res.ok) {
           data = await res.json();
           break;
         }
-        console.warn('Gemini brain HTTP', res.status);
+        const errBody = await res.text().catch(() => '');
+        console.warn('❌ Gemini brain HTTP', res.status, errBody.slice(0, 240));
         if (res.status === 429 && retry === 0) {
           await new Promise((r) => setTimeout(r, 900));
           continue;
@@ -915,25 +952,55 @@ async function runNoaAutonomousBrain(text, profile, phone, chatId) {
 // ==============================================================================
 // טיפול בהודעות לקוחות ופקודות שליטה של ראמי
 // ==============================================================================
+async function resolveSenderPhone(msg) {
+  const rawFrom = String(msg?.from || '');
+  if (rawFrom.endsWith('@lid')) {
+    try {
+      const contact = await Promise.race([
+        msg.getContact(),
+        new Promise((resolve) => setTimeout(() => resolve(null), 2500))
+      ]);
+      if (contact?.number) {
+        return normPhoneForApi(contact.number);
+      }
+      if (contact?.id?.user && String(contact.id.server) === 'c.us') {
+        return normPhoneForApi(contact.id.user);
+      }
+    } catch (_) {}
+  }
+  return normPhoneForApi(rawFrom.replace(/@(c\\.us|lid|g\\.us)/g, ''));
+}
+
 async function handleCustomerAgentMessage(msg) {
-  if (String(msg.from || '').includes('@g.us')) return;
-  if (agentState.allMuted) return;
+  if (String(msg.from || '').includes('@g.us') || msg.from === 'status@broadcast') return;
+  if (agentState.allMuted) {
+    console.log('⏭️ [דולג - מושתק] allMuted=true | מאת: ' + msg.from);
+    return;
+  }
 
-  const phone = normPhoneForApi((msg.from || '').replace(/@(c\\.us|lid|g\\.us)/g, ''));
-  const text = String(msg.body || '').trim();
-  if (!text) return;
+  const phone = await resolveSenderPhone(msg);
+  const rawBody = String(msg.body || '').trim();
+  const text = rawBody || (msg.hasMedia || (msg.type && msg.type !== 'chat') ? \`[הודעת \${msg.type || 'מדיה'} מהלקוח]\` : '');
+  if (!text) {
+    console.log('⏭️ [דולג - תוכן ריק] מאת: ' + msg.from);
+    return;
+  }
 
-  if (isBotMenuOrSystemMessage(text)) return;
+  if (isBotMenuOrSystemMessage(text)) {
+    console.log('⏭️ [דולג - הודעת תפריט מערכת] מאת: ' + msg.from);
+    return;
+  }
 
   if (isChameleonSimulator(phone)) {
     const simReply = handleChameleonControl(phone, text);
     if (simReply) {
-      await sendAsNoa(msg.from, simReply);
+      await sendAsNoa(msg.from, simReply, msg);
       return;
     }
   }
 
   if (isHarelBlocked(phone) || isHarelBlocked(msg.from)) {
+    console.log('🛑 [דולג - חסימת הראל] ' + phone);
     notifyRami(\`👑 *הודעה מהראל [נחסם מענה אוטומטי]:*\\n"\${text}"\`).catch(() => {});
     return;
   }
@@ -942,36 +1009,47 @@ async function handleCustomerAgentMessage(msg) {
     notifyRami(\`❤️ *הודעה מאמא (\${phone}):*\\n"\${text}"\`).catch(() => {});
   }
 
-  let profile = await callSabanBackend('find_customer', { phone, sender_phone: phone }).catch(() => ({ found: false }));
+  let profile = await Promise.race([
+    callSabanBackend('find_customer', { phone, sender_phone: phone }).catch(() => ({ found: false })),
+    new Promise((resolve) => setTimeout(() => resolve({ found: false, timeout: true }), 5000))
+  ]);
   profile = applyChameleonProfile(phone, profile);
 
   if (isFriendContact(phone, profile)) {
     profile = { ...profile, found: true, tier: 'PERSONAL_FRIENDS', isFriend: true };
   }
 
-  if (String(profile.tier || '').toUpperCase() === 'HAREL') return;
+  if (String(profile.tier || '').toUpperCase() === 'HAREL') {
+    console.log('🛑 [דולג - פרופיל HAREL] ' + phone);
+    return;
+  }
 
   const prodCmd = text.match(/^(?:מוצר|מילון\\s*לוגסטי|פרטי\\s*מוצר)\\s+(.+)$/i);
   if (prodCmd && prodCmd[1]) {
     const rows = await fetchLogisticsCatalogRows(prodCmd[1].trim());
     const reply = rows.length ? formatLogisticsProductRowCanvas(rows[0]) : 'לא נמצא מוצר תואם במילון_לוגסטי.';
-    await sendAsNoa(msg.from, reply);
+    await sendAsNoa(msg.from, reply, msg);
     return;
   }
 
+  const cleanMenuText = text
+    .replace(/[!?.،,؛:״"'()\\[\\]{}👋🏗️✨🙏]+/g, ' ')
+    .replace(/\\s+/g, ' ')
+    .trim();
   const currentStage = getCustomerStage(msg.from);
-  if (/^(0|תפריט|התחל|חזור|שלום|היי|הי|בוקר טוב)$/i.test(text)) {
+  if (/^(0|תפריט|התחל|התחלה|חזור|חזרה|ראשי|שלום|היי|הי|אהלן|בוקר טוב|צהריים טובים|ערב טוב|סבן)$/i.test(cleanMenuText)) {
     setCustomerStage(msg.from, 'ROOT');
-    await sendMenuWithImage(msg.from, profile);
+    await sendMenuWithImage(msg.from, profile, msg);
     return;
   }
 
   if (!currentStage || currentStage === 'ROOT') {
+    const normalizedDigit = cleanMenuText.replace(/[1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣7️⃣8️⃣9️⃣0️⃣]/g, (m) => m[0]).trim();
     const routes = LIVE_CONFIG.menuConfig?.routes || [];
-    const matchedRoute = routes.find((r) => String(r.key || '').trim() === text.trim());
+    const matchedRoute = routes.find((r) => String(r.key || '').trim() === normalizedDigit);
     if (matchedRoute) {
       setCustomerStage(msg.from, matchedRoute.stage || \`STAGE_\${matchedRoute.key}\`);
-      await sendAsNoa(msg.from, matchedRoute.autoReply || matchedRoute.label);
+      await sendAsNoa(msg.from, matchedRoute.autoReply || matchedRoute.label, msg);
       return;
     }
   }
@@ -980,13 +1058,25 @@ async function handleCustomerAgentMessage(msg) {
     const stagePrefix = currentStage && currentStage !== 'ROOT' ? \`[מסלול פעיל: \${currentStage}] \` : '';
     const reply = await runNoaAutonomousBrain(stagePrefix + text, profile, phone, msg.from);
     if (reply) {
-      await sendAsNoa(msg.from, reply);
+      await sendAsNoa(msg.from, reply, msg);
       return;
     }
+    console.warn('⚠️ מוח AI לא החזיר תשובה עבור ' + phone + ' — שולח מענה חלופי');
+  } else {
+    console.warn('ℹ️ מוח AI לא זמין (חסר GEMINI_API_KEY / ANTHROPIC_API_KEY) — שולח תפריט ראשי');
+  }
+
+  if (currentStage && currentStage !== 'ROOT') {
+    await sendAsNoa(
+      msg.from,
+      'קיבלתי את הפנייה שלך ✅ הפרטים הועברו לטיפול הצוות.\\n(לפתיחת התפריט הראשי השב *0*)',
+      msg
+    );
+    return;
   }
 
   setCustomerStage(msg.from, 'ROOT');
-  await sendMenuWithImage(msg.from, profile);
+  await sendMenuWithImage(msg.from, profile, msg);
 }
 
 function isRamiSender(msg) {
@@ -1101,6 +1191,11 @@ app.get('/health', (_req, res) => {
     service: 'noa-server-2',
     configVersion: LIVE_CONFIG.version,
     isNoaReady,
+    allMuted: Boolean(agentState.allMuted),
+    commandMode: agentState.commandMode,
+    brainProvider: activeBrainProvider(),
+    brainModel: LIVE_CONFIG.brainModel,
+    brainAvailable: brainAvailable(),
     menuImageSource: resolveMenuImageSource(),
     mediaPoolCount: getMediaPool().length,
     toolsCount: Object.keys(tools).length,
@@ -1108,6 +1203,19 @@ app.get('/health', (_req, res) => {
     gasEndpoint: gasConnectorInfo.gasExecUrl,
     workerEndpoint: gasConnectorInfo.workerProxyUrl
   });
+});
+
+app.post('/api/mute', (req, res) => {
+  const nextMuted = Boolean(req.body?.allMuted);
+  agentState.allMuted = nextMuted;
+  if (req.body?.commandMode) {
+    agentState.commandMode = String(req.body.commandMode);
+  } else {
+    agentState.commandMode = nextMuted ? 'manual_off' : 'manual_on';
+  }
+  saveAgentState();
+  console.log(\`🔔 מצב השתקה עודכן ידנית: allMuted=\${agentState.allMuted} (\${agentState.commandMode})\`);
+  res.json({ ok: true, allMuted: agentState.allMuted, commandMode: agentState.commandMode });
 });
 
 app.post('/api/reload-config', async (_req, res) => {
@@ -1143,6 +1251,16 @@ app.get('/api/qr', (_req, res) => {
   res.json({ ok: true, ready: isNoaReady, qrDataUrl: latestQrDataUrl });
 });
 
+const IGNORED_WA_MSG_TYPES = new Set([
+  'e2e_notification',
+  'notification_template',
+  'protocol',
+  'revoked',
+  'call_log',
+  'gp2',
+  'ciphertext'
+]);
+
 function initWhatsAppClients() {
   clientNoa = new Client({
     authStrategy: new LocalAuth({ clientId: 'noa-saban-session' }),
@@ -1165,15 +1283,37 @@ function initWhatsAppClients() {
     startNoaTasksEngine();
   });
 
+  clientNoa.on('disconnected', (reason) => {
+    isNoaReady = false;
+    console.warn('⚠️ חיבור WhatsApp נותק:', reason);
+  });
+
+  clientNoa.on('auth_failure', (msg) => {
+    isNoaReady = false;
+    console.error('❌ אימות WhatsApp נכשל:', msg);
+  });
+
   clientNoa.on('message', async (msg) => {
     try {
-      if (!msg || !msg.body) return;
-      if (recentOutgoingTexts.has(String(msg.body).slice(0, 60))) return;
+      if (!msg) return;
+      if (msg.from === 'status@broadcast' || IGNORED_WA_MSG_TYPES.has(String(msg.type || ''))) return;
+      const bodyStr = String(msg.body || '').trim();
+      if (!bodyStr && !msg.hasMedia && String(msg.type || 'chat') === 'chat') return;
+      if (msg.fromMe && recentOutgoingTexts.has(bodyStr.slice(0, 60))) return;
       if (String(msg.from || '').includes('@g.us')) return;
-      if (isHarelBlocked(msg.from) || isHarelBlocked(msg.author)) return;
-      if (isBotMenuOrSystemMessage(msg.body)) return;
 
-      if (isRamiSender(msg) && isRamiCommand(msg.body)) {
+      console.log(\`📩 [נכנסת] מ-\${msg.from} | סוג: \${msg.type || 'chat'} | "\${(bodyStr || '[מדיה]').slice(0, 70)}"\`);
+
+      if (isHarelBlocked(msg.from) || isHarelBlocked(msg.author)) {
+        console.log('🛑 [דולג - חסימת הראל] ' + msg.from);
+        return;
+      }
+      if (bodyStr && isBotMenuOrSystemMessage(bodyStr)) {
+        console.log('⏭️ [דולג - הודעת תפריט בוט] ' + msg.from);
+        return;
+      }
+
+      if (isRamiSender(msg) && isRamiCommand(bodyStr)) {
         await handleRamiControlCommand(msg);
         return;
       }
