@@ -83,7 +83,15 @@ interface InboundProcessResult {
   processedMessages: number;
   processedStatuses: number;
   skippedDuplicates?: number;
+  autoRepliesSent?: number;
   reason?: string;
+}
+
+interface PendingCloudAction {
+  to: string;
+  kind: 'button' | 'welcome';
+  buttonId?: string;
+  customerName?: string | null;
 }
 
 const oidcTokenStorage = new AsyncLocalStorage<string>();
@@ -263,7 +271,7 @@ function getFirestoreClient(req: ApiRequest): {
       const authClient = ExternalAccountClient.fromJSON({
         type: 'external_account',
         audience: wif.audience,
-        subject_token_type: 'urn:ietf:params:oauth:token-type:jwt',
+        subject_token_type: 'urn:ietf:params:oauth:token:jwt',
         token_url: 'https://sts.googleapis.com/v1/token',
         service_account_impersonation_url: `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${wif.serviceAccountEmail}:generateAccessToken`,
         subject_token_supplier: {
@@ -315,6 +323,161 @@ function getFirestoreClient(req: ApiRequest): {
     fieldValue: AdminFieldValue,
     authMode: 'adc',
   };
+}
+
+// ==============================================================================
+// WhatsApp Cloud API – שליחת הודעות, כפתורים וניתוב לחיצות
+// ==============================================================================
+function getCloudApiConfig() {
+  const version = (process.env.WHATSAPP_API_VERSION || 'v21.0').trim();
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim();
+  return {
+    version,
+    phoneNumberId,
+    accessToken,
+    ready: Boolean(phoneNumberId && accessToken),
+  };
+}
+
+async function sendCloudText(to: string, text: string): Promise<boolean> {
+  if (isBlockedPhone(to)) return false;
+  const cfg = getCloudApiConfig();
+  const cleanTo = to.replace(/\D/g, '');
+  if (!cfg.ready || !cleanTo) {
+    console.warn('Cloud API not configured (missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN)');
+    return false;
+  }
+
+  const res = await fetch(
+    `https://graph.facebook.com/${cfg.version}/${cfg.phoneNumberId}/messages`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: cleanTo,
+        type: 'text',
+        text: {body: text},
+      }),
+    },
+  );
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    console.error('Cloud Text Error:', data);
+    throw new Error(data?.error?.message || 'Cloud text send failed');
+  }
+  return true;
+}
+
+async function sendInteractiveButtons(
+  to: string,
+  bodyText: string,
+  buttons: Array<{id: string; title: string}> = [],
+): Promise<boolean> {
+  if (isBlockedPhone(to)) return false;
+  const cfg = getCloudApiConfig();
+  const cleanTo = to.replace(/\D/g, '');
+  if (!cfg.ready || !cleanTo) {
+    console.warn('Cloud API not configured (missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN)');
+    return false;
+  }
+
+  const payload = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: cleanTo,
+    type: 'interactive',
+    interactive: {
+      type: 'button',
+      body: {text: bodyText},
+      action: {
+        buttons: buttons.slice(0, 3).map((btn) => ({
+          type: 'reply',
+          reply: {
+            id: btn.id,
+            title: String(btn.title).slice(0, 20),
+          },
+        })),
+      },
+    },
+  };
+
+  const res = await fetch(
+    `https://graph.facebook.com/${cfg.version}/${cfg.phoneNumberId}/messages`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    },
+  );
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    console.error('Cloud Buttons Error:', data);
+    throw new Error(data?.error?.message || 'Cloud buttons send failed');
+  }
+  return true;
+}
+
+async function sendNoaWelcomeMenu(to: string, customerName?: string | null): Promise<boolean> {
+  const greeting = customerName ? `שלום ${customerName} 👋` : 'שלום רב 👋';
+  const bodyText = `${greeting}
+ברוך הבא ל-*ח. סבן חומרי בניין (1994)* 🏗️
+
+איך אוכל לעזור לך היום?`;
+
+  return sendInteractiveButtons(to, bodyText, [
+    {id: 'menu_order', title: '1️⃣ הזמנת חומרים'},
+    {id: 'menu_assist', title: '2️⃣ עזרה בהזמנה'},
+    {id: 'menu_rami', title: '3️⃣ פנייה לראמי'},
+  ]);
+}
+
+function stageForButtonId(buttonId: string): string {
+  switch (buttonId) {
+    case 'menu_order':
+      return 'NEW_ORDER';
+    case 'menu_assist':
+      return 'ASSISTED_ORDER';
+    case 'menu_rami':
+      return 'RAMI_PRIVATE';
+    default:
+      return 'ROOT';
+  }
+}
+
+async function handleButtonClick(from: string, buttonId: string): Promise<boolean> {
+  if (isBlockedPhone(from)) return false;
+
+  switch (buttonId) {
+    case 'menu_order':
+      return sendCloudText(
+        from,
+        'מצוין 🏗️ *מסלול 1: הזמנה חדשה*\n\nכתוב לי בבקשה:\n• שם לקוח / חברה\n• כתובת האתר\n• רשימת החומרים והכמויות',
+      );
+    case 'menu_assist':
+      return sendCloudText(
+        from,
+        'בשמחה 🛠️ *מסלול 2: עזרה בהקמת הזמנה*\n\nלאיזה שלב עבודה אתה צריך חומרים? (למשל: שלד, גבס, צבע, ריצוף...)',
+      );
+    case 'menu_rami':
+      return sendCloudText(
+        from,
+        '👨‍💼 *מסלול 3: פנייה פרטית לראמי*\n\nבמה אפשר לעזור? כתוב לי בקצרה את נושא הפנייה ואעביר לראמי.',
+      );
+    default:
+      await sendCloudText(from, 'לא זיהיתי את הבחירה. שלח "תפריט" כדי לחזור להתחלה.');
+      return sendNoaWelcomeMenu(from);
+  }
 }
 
 function sanitizeId(raw: string): string {
@@ -413,6 +576,7 @@ async function processMetaWebhookPayload(
       processedMessages: 0,
       processedStatuses: 0,
       skippedDuplicates: 0,
+      autoRepliesSent: 0,
       reason: 'אירוע שאינו WhatsApp Business Webhook (דולג).',
     };
   }
@@ -424,6 +588,7 @@ async function processMetaWebhookPayload(
       processedMessages: 0,
       processedStatuses: 0,
       skippedDuplicates: 0,
+      autoRepliesSent: 0,
       reason: ctx.errorReason,
     };
   }
@@ -434,6 +599,7 @@ async function processMetaWebhookPayload(
   let processedMessages = 0;
   let processedStatuses = 0;
   let skippedDuplicates = 0;
+  const pendingCloudActions: PendingCloudAction[] = [];
 
   for (const entry of entries) {
     for (const change of entry.changes || []) {
@@ -451,13 +617,18 @@ async function processMetaWebhookPayload(
         if (!msg.from || isBlockedPhone(msg.from)) continue;
 
         const e164Phone = normalizePhoneE164(msg.from);
-        const contactName = (contactsByWaId.get(msg.from) || e164Phone).slice(0, 120);
+        const rawContactName = contactsByWaId.get(msg.from)?.trim() || '';
+        const contactName = (rawContactName || e164Phone).slice(0, 120);
         const text = extractInboundMessageText(msg).slice(0, 4096);
         const messageType = (msg.type || 'text').slice(0, 40);
         const interactiveMeta = extractInteractiveMeta(msg);
         const timestampLabel = formatIsraelTime(msg.timestamp);
         const wamid = (msg.id || `wamid_in_${Date.now()}_${Math.floor(Math.random() * 1000)}`).slice(0, 256);
         const msgId = sanitizeId(`in_${wamid}`);
+
+        const isButtonReply =
+          messageType === 'interactive' && Boolean(interactiveMeta.actionId);
+        const nextStage = isButtonReply ? stageForButtonId(interactiveMeta.actionId!) : undefined;
 
         const existingSnap = await db
           .collection('conversations')
@@ -484,6 +655,7 @@ async function processMetaWebhookPayload(
             windowOpen: true,
             windowExpiresLabel: 'חלון 24ש׳ פתוח (הודעה נכנסת)',
             unreadCount: fieldValue.increment(1),
+            ...(nextStage ? {stage: nextStage, lastButtonId: interactiveMeta.actionId} : {}),
             updatedAt: fieldValue.serverTimestamp(),
           });
 
@@ -504,9 +676,11 @@ async function processMetaWebhookPayload(
             ownerId,
             conversationId: convId,
             timestampLabel,
-            event: 'webhook.messages.inbound',
+            event: isButtonReply ? 'webhook.button.reply' : 'webhook.messages.inbound',
             status: 'ok',
-            detail: `הודעה נכנסת (${messageType}) נקלטה מ-${e164Phone}`,
+            detail: isButtonReply
+              ? `לחיצת כפתור (${interactiveMeta.actionId}) מ-${e164Phone}`
+              : `הודעה נכנסת (${messageType}) נקלטה מ-${e164Phone}`,
             createdAt: fieldValue.serverTimestamp(),
           });
 
@@ -547,6 +721,7 @@ async function processMetaWebhookPayload(
             windowExpiresLabel: 'חלון 24ש׳ פתוח (הודעה נכנסת)',
             lastMessagePreview: text.slice(0, 500),
             lastMessageAt: timestampLabel,
+            ...(nextStage ? {stage: nextStage, lastButtonId: interactiveMeta.actionId} : {}),
             notes: '',
             channelLabel: 'WhatsApp Cloud',
             createdAt: fieldValue.serverTimestamp(),
@@ -578,6 +753,26 @@ async function processMetaWebhookPayload(
 
           await batch.commit();
           processedMessages += 1;
+        }
+
+        if (isButtonReply && interactiveMeta.actionId) {
+          pendingCloudActions.push({
+            to: msg.from,
+            kind: 'button',
+            buttonId: interactiveMeta.actionId,
+          });
+        } else if (messageType === 'text' && msg.text?.body) {
+          const cleanMenuTrigger = msg.text.body
+            .replace(/[!?.،,؛:״"'()\[\]{}👋🏗️✨🙏]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (/^(?:0|תפריט|התחל|חזור|ראשי|שלום|היי|הי|אהלן|סבן|ח\.?\s*סבן)$/i.test(cleanMenuTrigger)) {
+            pendingCloudActions.push({
+              to: msg.from,
+              kind: 'welcome',
+              customerName: rawContactName || null,
+            });
+          }
         }
       }
 
@@ -615,12 +810,26 @@ async function processMetaWebhookPayload(
     }
   }
 
+  let autoRepliesSent = 0;
+  for (const act of pendingCloudActions) {
+    try {
+      const sent =
+        act.kind === 'button' && act.buttonId
+          ? await handleButtonClick(act.to, act.buttonId)
+          : await sendNoaWelcomeMenu(act.to, act.customerName);
+      if (sent) autoRepliesSent += 1;
+    } catch (err) {
+      console.error('Cloud auto-reply error:', err instanceof Error ? err.message : err);
+    }
+  }
+
   return {
     persisted: true,
     authMode,
     processedMessages,
     processedStatuses,
     skippedDuplicates,
+    autoRepliesSent,
   };
 }
 
@@ -671,6 +880,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         processedMessages: 0,
         processedStatuses: 0,
         skippedDuplicates: 0,
+        autoRepliesSent: 0,
         reason,
       });
     }
