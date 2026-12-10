@@ -2,7 +2,7 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import {FieldValue as CloudFieldValue, Firestore as CloudFirestore} from '@google-cloud/firestore';
-import {getApp, getApps, initializeApp} from 'firebase-admin/app';
+import {cert, getApp, getApps, initializeApp} from 'firebase-admin/app';
 import {FieldValue as AdminFieldValue, getFirestore as getAdminFirestoreSdk} from 'firebase-admin/firestore';
 import {ExternalAccountClient} from 'google-auth-library';
 
@@ -59,6 +59,12 @@ interface MetaWebhookStatus {
 
 interface MetaWebhookPayload {
   object?: string;
+  field?: string;
+  value?: {
+    contacts?: MetaWebhookContact[];
+    messages?: MetaWebhookMessage[];
+    statuses?: MetaWebhookStatus[];
+  };
   entry?: Array<{
     changes?: Array<{
       field?: string;
@@ -73,7 +79,7 @@ interface MetaWebhookPayload {
 
 interface InboundProcessResult {
   persisted: boolean;
-  authMode?: 'vercel-oidc' | 'adc';
+  authMode?: 'service-account' | 'vercel-oidc' | 'adc';
   processedMessages: number;
   processedStatuses: number;
   skippedDuplicates?: number;
@@ -193,10 +199,21 @@ function resolveWifConfig() {
   };
 }
 
+function normalizePrivateKey(raw: string): string {
+  let cleaned = raw.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1);
+  }
+  return cleaned.replace(/\\n/g, '\n');
+}
+
 function getFirestoreClient(req: ApiRequest): {
   db: CloudFirestore | ReturnType<typeof getAdminFirestoreSdk>;
   fieldValue: typeof CloudFieldValue | typeof AdminFieldValue;
-  authMode: 'vercel-oidc' | 'adc';
+  authMode: 'service-account' | 'vercel-oidc' | 'adc';
 } | {errorReason: string} {
   const config = loadFirebaseConfig();
   if (!config.projectId) {
@@ -207,6 +224,28 @@ function getFirestoreClient(req: ApiRequest): {
     config.firestoreDatabaseId && config.firestoreDatabaseId !== '(default)'
       ? config.firestoreDatabaseId
       : undefined;
+
+  const serviceAccountEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
+  const rawPrivateKey = process.env.FIREBASE_PRIVATE_KEY?.trim();
+
+  if (serviceAccountEmail && rawPrivateKey) {
+    const privateKey = normalizePrivateKey(rawPrivateKey);
+    const app = getApps().length
+      ? getApp()
+      : initializeApp({
+          credential: cert({
+            projectId: config.projectId,
+            clientEmail: serviceAccountEmail,
+            privateKey,
+          }),
+        });
+
+    return {
+      db: dbId ? getAdminFirestoreSdk(app, dbId) : getAdminFirestoreSdk(app),
+      fieldValue: AdminFieldValue,
+      authMode: 'service-account',
+    };
+  }
 
   const requestOidcToken = getHeaderValue(req, 'x-vercel-oidc-token') || process.env.VERCEL_OIDC_TOKEN?.trim();
   const wif = resolveWifConfig();
@@ -259,11 +298,9 @@ function getFirestoreClient(req: ApiRequest): {
   }
 
   if (process.env.VERCEL === '1' && !process.env.GOOGLE_APPLICATION_CREDENTIALS) {
-    const oidcHint = requestOidcToken
-      ? 'טוקן Vercel OIDC מזוהה, אך חסרים משתני GCP WIF ב-Vercel.'
-      : 'גם טוקן Vercel OIDC וגם משתני GCP WIF אינם מוגדרים ב-Vercel.';
     return {
-      errorReason: `${oidcHint} הגדר ב-Vercel: GCP_PROJECT_NUMBER, GCP_WORKLOAD_IDENTITY_POOL_ID, GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID, GCP_SERVICE_ACCOUNT_EMAIL (עם הרשאת roles/datastore.user).`,
+      errorReason:
+        'חסרים FIREBASE_CLIENT_EMAIL ו-FIREBASE_PRIVATE_KEY ב-Vercel (או משתני GCP WIF).',
     };
   }
 
@@ -364,7 +401,13 @@ async function processMetaWebhookPayload(
   req: ApiRequest,
   payload: MetaWebhookPayload,
 ): Promise<InboundProcessResult> {
-  if (payload.object !== 'whatsapp_business_account' || !Array.isArray(payload.entry)) {
+  const entries = Array.isArray(payload.entry)
+    ? payload.entry
+    : payload.field === 'messages' && payload.value
+      ? [{changes: [{field: payload.field, value: payload.value}]}]
+      : [];
+
+  if (!entries.length) {
     return {
       persisted: false,
       processedMessages: 0,
@@ -392,7 +435,7 @@ async function processMetaWebhookPayload(
   let processedStatuses = 0;
   let skippedDuplicates = 0;
 
-  for (const entry of payload.entry) {
+  for (const entry of entries) {
     for (const change of entry.changes || []) {
       const value = change.value;
       if (!value) continue;
