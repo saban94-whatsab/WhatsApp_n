@@ -155,7 +155,11 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
   };
 
   const configEndpointUrl = useMemo(() => {
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://wts-app-noa.vercel.app';
+    const rawOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+    const isNonApiPreviewHost =
+      !rawOrigin ||
+      /localhost|127\.0\.0\.1|\.run\.app$/i.test(new URL(rawOrigin, 'https://wts-app-noa.vercel.app').hostname);
+    const origin = isNonApiPreviewHost ? 'https://wts-app-noa.vercel.app' : rawOrigin;
     return `${origin}/api/noa/config?configId=${encodeURIComponent(docId)}`;
   }, [docId]);
 

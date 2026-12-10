@@ -364,6 +364,73 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "WhatsappContact": {
+      "title": "WhatsappContact",
+      "description": "Dedicated persistent contact memory document per normalized WhatsApp phoneKey with separated business and personal contexts and two-way identifier linking.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "phoneKey": {
+          "type": "string",
+          "description": "Normalized canonical phoneKey document identifier (e.g. 972523402355 or lid_...).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "rawIdentifiers": {
+          "type": "array",
+          "description": "All linked raw phone variants, @c.us JIDs, and @lid identifiers resolved to this phoneKey."
+        },
+        "identity": {
+          "type": "object",
+          "description": "Contact identity block: { phoneKey, rawIdentifiers, displayName, role, tier, isMom, isFriend, isHarel }."
+        },
+        "business_context": {
+          "type": "object",
+          "description": "Strictly isolated business context: { customerNo, companyName, sites, defaultUnloading, preferredBranch, openOrdersSummary, lastOrderAt }."
+        },
+        "personal_context": {
+          "type": "object",
+          "description": "Strictly isolated personal/family context: { relationshipNotes, preferences, toneRules, lastPersonalNoteAt }."
+        },
+        "conversation_state": {
+          "type": "object",
+          "description": "Active conversation state: { stage, lastIntent, sharedLocation, lastSeenAt, messageCount }."
+        },
+        "recent_turns": {
+          "type": "array",
+          "description": "Capped recent conversation turns: [{ role, text, mediaSummary, timestamp }]."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "phoneKey",
+        "rawIdentifiers",
+        "identity",
+        "business_context",
+        "personal_context",
+        "conversation_state",
+        "recent_turns",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -390,6 +457,12 @@
         "$ref": "#/entities/NoaServerConfig"
       },
       "description": "Live dynamic configuration documents for the Noa WhatsApp server."
+    },
+    "/whatsapp_contacts/{phoneKey}": {
+      "schema": {
+        "$ref": "#/entities/WhatsappContact"
+      },
+      "description": "Dedicated persistent contact memory documents keyed by normalized phoneKey."
     }
   }
 }

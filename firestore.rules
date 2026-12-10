@@ -345,5 +345,185 @@ service cloud.firestore {
 
       allow delete: if isValidId(configId) && (isOwner(existing().ownerId) || isAdmin());
     }
+
+    function isValidContactIdentity(identity, phoneKey) {
+      return identity is map
+        && identity.keys().hasAll([
+          'phoneKey',
+          'rawIdentifiers',
+          'displayName',
+          'role',
+          'tier',
+          'isMom',
+          'isFriend',
+          'isHarel'
+        ])
+        && identity.keys().hasOnly([
+          'phoneKey',
+          'rawIdentifiers',
+          'displayName',
+          'role',
+          'tier',
+          'isMom',
+          'isFriend',
+          'isHarel'
+        ])
+        && identity.phoneKey is string && identity.phoneKey == phoneKey
+        && identity.rawIdentifiers is list && identity.rawIdentifiers.size() <= 25
+        && (identity.rawIdentifiers.size() == 0 || identity.rawIdentifiers[0] is string)
+        && identity.displayName is string && identity.displayName.size() <= 120
+        && identity.role is string && identity.role in ['business', 'family', 'friend', 'owner', 'blocked', 'unknown']
+        && identity.tier is string && identity.tier.size() <= 64
+        && identity.isMom is bool
+        && identity.isFriend is bool
+        && identity.isHarel is bool;
+    }
+
+    function isValidContactBusinessContext(biz) {
+      return biz is map
+        && biz.keys().hasAll([
+          'customerNo',
+          'companyName',
+          'sites',
+          'defaultUnloading',
+          'preferredBranch',
+          'openOrdersSummary',
+          'lastOrderAt'
+        ])
+        && biz.keys().hasOnly([
+          'customerNo',
+          'companyName',
+          'sites',
+          'defaultUnloading',
+          'preferredBranch',
+          'openOrdersSummary',
+          'lastOrderAt'
+        ])
+        && biz.customerNo is string && biz.customerNo.size() <= 64
+        && biz.companyName is string && biz.companyName.size() <= 160
+        && biz.sites is list && biz.sites.size() <= 30
+        && (biz.sites.size() == 0 || biz.sites[0] is string)
+        && biz.defaultUnloading is string && biz.defaultUnloading.size() <= 64
+        && biz.preferredBranch is string && biz.preferredBranch.size() <= 120
+        && biz.openOrdersSummary is string && biz.openOrdersSummary.size() <= 1500
+        && biz.lastOrderAt is string && biz.lastOrderAt.size() <= 64;
+    }
+
+    function isValidContactPersonalContext(personal) {
+      return personal is map
+        && personal.keys().hasAll([
+          'relationshipNotes',
+          'preferences',
+          'toneRules',
+          'lastPersonalNoteAt'
+        ])
+        && personal.keys().hasOnly([
+          'relationshipNotes',
+          'preferences',
+          'toneRules',
+          'lastPersonalNoteAt'
+        ])
+        && personal.relationshipNotes is string && personal.relationshipNotes.size() <= 1500
+        && personal.preferences is string && personal.preferences.size() <= 1000
+        && personal.toneRules is string && personal.toneRules.size() <= 600
+        && personal.lastPersonalNoteAt is string && personal.lastPersonalNoteAt.size() <= 64;
+    }
+
+    function isValidContactConversationState(state) {
+      return state is map
+        && state.keys().hasAll([
+          'stage',
+          'lastIntent',
+          'sharedLocation',
+          'lastSeenAt',
+          'messageCount'
+        ])
+        && state.keys().hasOnly([
+          'stage',
+          'lastIntent',
+          'sharedLocation',
+          'lastSeenAt',
+          'messageCount'
+        ])
+        && state.stage is string && state.stage.size() <= 64
+        && state.lastIntent is string && state.lastIntent.size() <= 120
+        && (state.sharedLocation == null || state.sharedLocation is map)
+        && state.lastSeenAt is string && state.lastSeenAt.size() <= 64
+        && state.messageCount is int && state.messageCount >= 0 && state.messageCount <= 1000000;
+    }
+
+    function isValidWhatsappContact(data, phoneKey) {
+      return data.keys().hasAll([
+        'ownerId',
+        'phoneKey',
+        'rawIdentifiers',
+        'identity',
+        'business_context',
+        'personal_context',
+        'conversation_state',
+        'recent_turns',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'phoneKey',
+        'rawIdentifiers',
+        'identity',
+        'business_context',
+        'personal_context',
+        'conversation_state',
+        'recent_turns',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.phoneKey is string && data.phoneKey == phoneKey
+      && data.rawIdentifiers is list && data.rawIdentifiers.size() <= 25
+      && (data.rawIdentifiers.size() == 0 || data.rawIdentifiers[0] is string)
+      && isValidContactIdentity(data.identity, phoneKey)
+      && isValidContactBusinessContext(data.business_context)
+      && isValidContactPersonalContext(data.personal_context)
+      && isValidContactConversationState(data.conversation_state)
+      && data.recent_turns is list && data.recent_turns.size() <= 40
+      && (data.recent_turns.size() == 0 || data.recent_turns[0] is map)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    match /whatsapp_contacts/{phoneKey} {
+      allow get: if isValidId(phoneKey) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified()
+        && isValidId(phoneKey)
+        && isValidWhatsappContact(incoming(), phoneKey)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(phoneKey)
+        && isValidWhatsappContact(incoming(), phoneKey)
+        && (isOwner(existing().ownerId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().phoneKey == existing().phoneKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'rawIdentifiers',
+            'identity',
+            'business_context',
+            'personal_context',
+            'conversation_state',
+            'recent_turns',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isValidId(phoneKey) && (isOwner(existing().ownerId) || isAdmin());
+    }
   }
 }

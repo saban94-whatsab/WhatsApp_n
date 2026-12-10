@@ -2,7 +2,7 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import {Firestore as CloudFirestore} from '@google-cloud/firestore';
-import {getApp, getApps, initializeApp} from 'firebase-admin/app';
+import {cert, getApp, getApps, initializeApp} from 'firebase-admin/app';
 import {getFirestore as getAdminFirestoreSdk} from 'firebase-admin/firestore';
 import {ExternalAccountClient} from 'google-auth-library';
 
@@ -101,6 +101,17 @@ function resolveWifConfig() {
   };
 }
 
+function normalizePrivateKey(raw: string): string {
+  let cleaned = raw.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1);
+  }
+  return cleaned.replace(/\\n/g, '\n');
+}
+
 function getFirestoreDb(req: ApiRequest): CloudFirestore | ReturnType<typeof getAdminFirestoreSdk> | {error: string} {
   const config = loadFirebaseConfig();
   if (!config.projectId) return {error: 'Missing Firebase projectId'};
@@ -109,6 +120,23 @@ function getFirestoreDb(req: ApiRequest): CloudFirestore | ReturnType<typeof get
     config.firestoreDatabaseId && config.firestoreDatabaseId !== '(default)'
       ? config.firestoreDatabaseId
       : undefined;
+
+  const serviceAccountEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
+  const rawPrivateKey = process.env.FIREBASE_PRIVATE_KEY?.trim();
+
+  if (serviceAccountEmail && rawPrivateKey) {
+    const privateKey = normalizePrivateKey(rawPrivateKey);
+    const app = getApps().length
+      ? getApp()
+      : initializeApp({
+          credential: cert({
+            projectId: config.projectId,
+            clientEmail: serviceAccountEmail,
+            privateKey,
+          }),
+        });
+    return dbId ? getAdminFirestoreSdk(app, dbId) : getAdminFirestoreSdk(app);
+  }
 
   const requestOidcToken = getHeaderValue(req, 'x-vercel-oidc-token') || process.env.VERCEL_OIDC_TOKEN?.trim();
   const wif = resolveWifConfig();
@@ -164,6 +192,7 @@ function safeJsonParse(raw: unknown, fallback: unknown) {
 
 export default async function handler(req: ApiRequest, res: ApiResponse) {
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
 
   if (req.method !== 'GET') {
     return res.status(405).json({ok: false, error: 'Method Not Allowed'});

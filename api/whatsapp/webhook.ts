@@ -45,10 +45,11 @@ interface MetaWebhookMessage {
     button_reply?: {id?: string; title?: string};
     list_reply?: {id?: string; title?: string};
   };
-  image?: {caption?: string};
-  video?: {caption?: string};
-  audio?: {id?: string};
-  document?: {caption?: string; filename?: string};
+  image?: {id?: string; mime_type?: string; caption?: string};
+  video?: {id?: string; mime_type?: string; caption?: string};
+  audio?: {id?: string; mime_type?: string; voice?: boolean};
+  document?: {id?: string; mime_type?: string; caption?: string; filename?: string};
+  location?: {latitude?: number; longitude?: number; name?: string; address?: string};
 }
 
 interface MetaWebhookStatus {
@@ -102,6 +103,7 @@ interface LiveNoaConfig {
   allMuted?: boolean;
   brainModel?: string;
   temperaturePercent?: number;
+  maxHistory?: number;
   systemPrompt?: string;
   runtimeRules?: string;
   menuConfig?: {
@@ -113,7 +115,69 @@ interface LiveNoaConfig {
   };
   routingConfig?: {
     harelPhones?: string[];
+    ramiPhones?: string[];
+    momPhones?: string[];
+    friendsList?: Array<{phone?: string; name?: string}>;
+    chameleonSimPhones?: string[];
   };
+}
+
+interface SharedLocationData {
+  latitude: number;
+  longitude: number;
+  name: string;
+  address: string;
+  label: string;
+  mapsUrl: string;
+  summary: string;
+}
+
+interface ContactMemoryTurn {
+  role: 'user' | 'assistant';
+  text: string;
+  mediaSummary?: string;
+  timestamp: string;
+}
+
+interface CloudContactMemoryDoc {
+  ownerId: string;
+  phoneKey: string;
+  rawIdentifiers: string[];
+  identity: {
+    phoneKey: string;
+    rawIdentifiers: string[];
+    displayName: string;
+    role: 'business' | 'family' | 'friend' | 'owner' | 'blocked' | 'unknown';
+    tier: string;
+    isMom: boolean;
+    isFriend: boolean;
+    isHarel: boolean;
+  };
+  business_context: {
+    customerNo: string;
+    companyName: string;
+    sites: string[];
+    defaultUnloading: string;
+    preferredBranch: string;
+    openOrdersSummary: string;
+    lastOrderAt: string;
+  };
+  personal_context: {
+    relationshipNotes: string;
+    preferences: string;
+    toneRules: string;
+    lastPersonalNoteAt: string;
+  };
+  conversation_state: {
+    stage: string;
+    lastIntent: string;
+    sharedLocation: SharedLocationData | null;
+    lastSeenAt: string;
+    messageCount: number;
+  };
+  recent_turns: ContactMemoryTurn[];
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 interface PendingCloudAction {
@@ -126,6 +190,12 @@ interface PendingCloudAction {
   customerName?: string | null;
   inboundText: string;
   currentStage?: string;
+  sharedLocation?: SharedLocationData | null;
+  contactDoc?: CloudContactMemoryDoc | null;
+  personalOnly?: boolean;
+  mediaDecodeFailed?: 'audio' | 'image';
+  hasReadableMediaOrText?: boolean;
+  bypassDebounce?: boolean;
 }
 
 const oidcTokenStorage = new AsyncLocalStorage<string>();
@@ -187,6 +257,278 @@ function isBlockedPhone(raw: string, extraBlocked: string[] = []): boolean {
     }
   }
   return false;
+}
+
+function phoneMatchesList(raw: string, list: string[]): boolean {
+  const d = raw.replace(/\D/g, '');
+  if (d.length < 7) return false;
+  return list.some((entry) => {
+    const t = String(entry || '').replace(/\D/g, '');
+    return t && (d === t || (t.length >= 9 && d.length >= 9 && d.endsWith(t.slice(-9))));
+  });
+}
+
+function getEffectiveMomPhones(liveConfig: LiveNoaConfig): string[] {
+  const envPhones = (process.env.MOM_PHONES || '972523402355,0523402355')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return Array.from(new Set(['972523402355', '0523402355', ...envPhones, ...(liveConfig.routingConfig?.momPhones || [])]));
+}
+
+function normalizeContactPhoneKey(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.toLowerCase().startsWith('lid_')) {
+    const digits = s.slice(4).replace(/\D/g, '');
+    return digits ? `lid_${digits}` : '';
+  }
+  if (s.toLowerCase().endsWith('@lid')) {
+    const digits = s.replace(/@.*/, '').replace(/\D/g, '');
+    return digits ? `lid_${digits}` : '';
+  }
+  let digits = s.replace(/@.*/, '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('9720') && digits.length >= 12) {
+    digits = '972' + digits.slice(4);
+  } else if (digits.startsWith('05') && digits.length === 10) {
+    digits = '972' + digits.slice(1);
+  } else if (digits.startsWith('0') && digits.length >= 9 && digits.length <= 10) {
+    digits = '972' + digits.slice(1);
+  } else if (digits.length === 9 && digits.startsWith('5')) {
+    digits = '972' + digits;
+  }
+  return sanitizeId(digits);
+}
+
+function buildContactLookupCandidates(raw: string): string[] {
+  const out = new Set<string>();
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return [];
+  out.add(trimmed);
+  const stripped = trimmed.replace(/@.*/, '').trim();
+  if (stripped) out.add(stripped);
+  const norm = normalizeContactPhoneKey(trimmed);
+  if (norm) out.add(norm);
+  const digits = stripped.replace(/\D/g, '');
+  if (digits) {
+    out.add(digits);
+    if (digits.startsWith('972') && digits.length === 12) {
+      out.add('0' + digits.slice(3));
+    }
+    if (trimmed.toLowerCase().endsWith('@lid') || trimmed.toLowerCase().startsWith('lid_')) {
+      out.add(`lid_${digits}`);
+      out.add(`${digits}@lid`);
+    } else {
+      out.add(`${norm || digits}@c.us`);
+    }
+  }
+  return Array.from(out).filter(Boolean).slice(0, 25);
+}
+
+function isPersonalOnlyCloudContact(doc: CloudContactMemoryDoc | null | undefined): boolean {
+  if (!doc) return false;
+  const tier = String(doc.identity?.tier || '').toUpperCase();
+  const role = String(doc.identity?.role || '').toLowerCase();
+  return Boolean(
+    doc.identity?.isMom ||
+      doc.identity?.isFriend ||
+      role === 'family' ||
+      role === 'friend' ||
+      tier === 'FAMILY_CORE' ||
+      tier === 'PERSONAL_FRIENDS',
+  );
+}
+
+async function loadOrInitCloudContactMemory(
+  db: CloudFirestore | ReturnType<typeof getAdminFirestoreSdk>,
+  fieldValue: typeof CloudFieldValue | typeof AdminFieldValue,
+  rawSender: string,
+  displayName: string,
+  ownerId: string,
+  liveConfig: LiveNoaConfig,
+  sharedLocation?: SharedLocationData | null,
+): Promise<CloudContactMemoryDoc> {
+  const phoneKey = normalizeContactPhoneKey(rawSender) || sanitizeId(rawSender);
+  const candidates = buildContactLookupCandidates(rawSender);
+  const momPhones = getEffectiveMomPhones(liveConfig);
+  const friendPhones = (liveConfig.routingConfig?.friendsList || []).map((f) => String(f?.phone || '')).filter(Boolean);
+  const harelPhones = liveConfig.routingConfig?.harelPhones || [];
+
+  let existing: Partial<CloudContactMemoryDoc> | null = null;
+  let existingDocId = '';
+
+  try {
+    const directSnap = await db.collection('whatsapp_contacts').doc(phoneKey).get();
+    if (directSnap.exists) {
+      existing = directSnap.data() as Partial<CloudContactMemoryDoc>;
+      existingDocId = directSnap.id;
+    } else if (candidates.length > 0) {
+      const aliasSnap = await db
+        .collection('whatsapp_contacts')
+        .where('rawIdentifiers', 'array-contains-any', candidates.slice(0, 10))
+        .limit(1)
+        .get();
+      if (!aliasSnap.empty) {
+        existing = aliasSnap.docs[0].data() as Partial<CloudContactMemoryDoc>;
+        existingDocId = aliasSnap.docs[0].id;
+      }
+    }
+  } catch (err) {
+    console.warn('Contact memory lookup skipped:', err instanceof Error ? err.message : err);
+  }
+
+  const canonicalKey =
+    existingDocId && !existingDocId.startsWith('lid_')
+      ? existingDocId
+      : phoneKey;
+
+  const mergedIds = Array.from(
+    new Set([
+      ...(Array.isArray(existing?.rawIdentifiers) ? existing!.rawIdentifiers : []),
+      ...(Array.isArray(existing?.identity?.rawIdentifiers) ? existing!.identity!.rawIdentifiers : []),
+      ...candidates,
+      ...buildContactLookupCandidates(canonicalKey),
+    ]),
+  )
+    .filter(Boolean)
+    .slice(0, 25);
+
+  const isMom =
+    Boolean(existing?.identity?.isMom) || mergedIds.some((id) => phoneMatchesList(id, momPhones));
+  const isHarel =
+    Boolean(existing?.identity?.isHarel) || mergedIds.some((id) => isBlockedPhone(id, harelPhones));
+  const isFriend =
+    !isMom &&
+    !isHarel &&
+    (Boolean(existing?.identity?.isFriend) ||
+      String(existing?.identity?.tier || '').toUpperCase() === 'PERSONAL_FRIENDS' ||
+      mergedIds.some((id) => phoneMatchesList(id, friendPhones)));
+
+  const role: CloudContactMemoryDoc['identity']['role'] = isHarel
+    ? 'blocked'
+    : isMom
+      ? 'family'
+      : isFriend
+        ? 'friend'
+        : existing?.identity?.role && existing.identity.role !== 'unknown'
+          ? existing.identity.role
+          : 'business';
+
+  const nowIso = new Date().toISOString();
+  const doc: CloudContactMemoryDoc = {
+    ownerId: sanitizeId(String(existing?.ownerId || ownerId || 'workspace_owner')),
+    phoneKey: canonicalKey,
+    rawIdentifiers: mergedIds,
+    identity: {
+      phoneKey: canonicalKey,
+      rawIdentifiers: mergedIds,
+      displayName: String(existing?.identity?.displayName || displayName || '').slice(0, 120),
+      role,
+      tier: String(
+        isMom
+          ? 'FAMILY_CORE'
+          : isFriend
+            ? 'PERSONAL_FRIENDS'
+            : existing?.identity?.tier || 'STANDARD',
+      ).slice(0, 64),
+      isMom,
+      isFriend,
+      isHarel,
+    },
+    business_context: {
+      customerNo: String(existing?.business_context?.customerNo || '').slice(0, 64),
+      companyName: String(existing?.business_context?.companyName || '').slice(0, 160),
+      sites: Array.isArray(existing?.business_context?.sites) ? existing!.business_context!.sites.slice(0, 30) : [],
+      defaultUnloading: String(existing?.business_context?.defaultUnloading || '').slice(0, 64),
+      preferredBranch: String(existing?.business_context?.preferredBranch || '').slice(0, 120),
+      openOrdersSummary: String(existing?.business_context?.openOrdersSummary || '').slice(0, 1500),
+      lastOrderAt: String(existing?.business_context?.lastOrderAt || '').slice(0, 64),
+    },
+    personal_context: {
+      relationshipNotes: String(existing?.personal_context?.relationshipNotes || '').slice(0, 1500),
+      preferences: String(existing?.personal_context?.preferences || '').slice(0, 1000),
+      toneRules: String(
+        existing?.personal_context?.toneRules ||
+          (isMom
+            ? 'שיחה אישית ומשפחתית חמה ומכבדת עם אמא של ראמי — לעולם לא לשאול על שם חברה או להציג תפריט חומרי בניין.'
+            : isFriend
+              ? 'שיחה חברית פתוחה וישירה — בלי תפריט חומרי בניין או בקשת פרטי חברה.'
+              : ''),
+      ).slice(0, 600),
+      lastPersonalNoteAt: String(existing?.personal_context?.lastPersonalNoteAt || '').slice(0, 64),
+    },
+    conversation_state: {
+      stage: String(existing?.conversation_state?.stage || (isMom || isFriend ? 'PERSONAL' : 'ROOT')).slice(0, 64),
+      lastIntent: String(existing?.conversation_state?.lastIntent || '').slice(0, 120),
+      sharedLocation: sharedLocation || existing?.conversation_state?.sharedLocation || null,
+      lastSeenAt: nowIso,
+      messageCount: Number(existing?.conversation_state?.messageCount || 0),
+    },
+    recent_turns: Array.isArray(existing?.recent_turns) ? existing!.recent_turns.slice(-24) : [],
+    createdAt: existing?.createdAt || fieldValue.serverTimestamp(),
+    updatedAt: fieldValue.serverTimestamp(),
+  };
+
+  try {
+    await db.collection('whatsapp_contacts').doc(doc.phoneKey).set(doc);
+    if (existingDocId && existingDocId !== doc.phoneKey && existingDocId.startsWith('lid_')) {
+      await db.collection('whatsapp_contacts').doc(existingDocId).delete().catch(() => {});
+    }
+  } catch (err) {
+    console.warn('Contact memory init write error:', err instanceof Error ? err.message : err);
+  }
+
+  return doc;
+}
+
+async function saveCloudContactTurns(
+  db: CloudFirestore | ReturnType<typeof getAdminFirestoreSdk>,
+  fieldValue: typeof CloudFieldValue | typeof AdminFieldValue,
+  contactDoc: CloudContactMemoryDoc | null | undefined,
+  opts: {
+    userText?: string;
+    assistantText?: string;
+    stage?: string;
+    intent?: string;
+    sharedLocation?: SharedLocationData | null;
+  },
+): Promise<void> {
+  if (!contactDoc?.phoneKey) return;
+  const nowIso = new Date().toISOString();
+  const nextTurns = [...(contactDoc.recent_turns || [])];
+  if (opts.userText?.trim()) {
+    nextTurns.push({
+      role: 'user',
+      text: opts.userText.trim().slice(0, 2000),
+      mediaSummary: opts.sharedLocation ? 'מיקום שטח' : '',
+      timestamp: nowIso,
+    });
+  }
+  if (opts.assistantText?.trim()) {
+    nextTurns.push({
+      role: 'assistant',
+      text: opts.assistantText.trim().slice(0, 2000),
+      mediaSummary: '',
+      timestamp: nowIso,
+    });
+  }
+
+  contactDoc.recent_turns = nextTurns.slice(-24);
+  contactDoc.conversation_state = {
+    stage: String(opts.stage || contactDoc.conversation_state.stage || 'ROOT').slice(0, 64),
+    lastIntent: String(opts.intent || contactDoc.conversation_state.lastIntent || '').slice(0, 120),
+    sharedLocation: opts.sharedLocation || contactDoc.conversation_state.sharedLocation || null,
+    lastSeenAt: nowIso,
+    messageCount: contactDoc.conversation_state.messageCount + (opts.userText?.trim() ? 1 : 0),
+  };
+  contactDoc.updatedAt = fieldValue.serverTimestamp();
+
+  try {
+    await db.collection('whatsapp_contacts').doc(contactDoc.phoneKey).set(contactDoc);
+  } catch (err) {
+    console.warn('Contact memory turn save error:', err instanceof Error ? err.message : err);
+  }
 }
 
 function parseBodySafe(rawBody: unknown): MetaWebhookPayload {
@@ -671,6 +1013,8 @@ async function generateNoaGeminiReply(
   phone: string,
   currentStage: string | undefined,
   inboundText: string,
+  sharedLocation?: SharedLocationData | null,
+  contactDoc?: CloudContactMemoryDoc | null,
 ): Promise<string | null> {
   const keys = (process.env.GEMINI_API_KEY || '')
     .split(',')
@@ -678,25 +1022,48 @@ async function generateNoaGeminiReply(
     .filter(Boolean);
   if (!keys.length) return null;
 
+  const personalOnly = isPersonalOnlyCloudContact(contactDoc);
+  let storedSharedLocation: SharedLocationData | null =
+    !personalOnly ? sharedLocation || contactDoc?.conversation_state?.sharedLocation || null : null;
+
+  if (!personalOnly && !storedSharedLocation) {
+    try {
+      const convSnap = await db.collection('conversations').doc(convId).get();
+      const convLoc = convSnap.data()?.sharedLocation as SharedLocationData | undefined;
+      if (convLoc?.mapsUrl) {
+        storedSharedLocation = convLoc;
+      }
+    } catch {
+      // Ignore optional location fetch error
+    }
+  }
+
   let historyTurns: Array<{role: 'user' | 'model'; parts: Array<{text: string}>}> = [];
-  try {
-    const snap = await db
-      .collection('conversations')
-      .doc(convId)
-      .collection('messages')
-      .orderBy('createdAt', 'desc')
-      .limit(8)
-      .get();
-    const docs = snap.docs
-      .map((d) => d.data() as {direction?: string; text?: string})
-      .reverse()
-      .filter((m) => m.text);
-    historyTurns = docs.map((m) => ({
-      role: m.direction === 'outbound' ? 'model' : 'user',
-      parts: [{text: String(m.text)}],
+  if (contactDoc?.recent_turns?.length) {
+    historyTurns = contactDoc.recent_turns.slice(-12).map((t) => ({
+      role: t.role === 'assistant' ? 'model' : 'user',
+      parts: [{text: t.mediaSummary ? `${t.text} (${t.mediaSummary})` : t.text}],
     }));
-  } catch {
-    historyTurns = [];
+  } else {
+    try {
+      const snap = await db
+        .collection('conversations')
+        .doc(convId)
+        .collection('messages')
+        .orderBy('createdAt', 'desc')
+        .limit(8)
+        .get();
+      const docs = snap.docs
+        .map((d) => d.data() as {direction?: string; text?: string})
+        .reverse()
+        .filter((m) => m.text);
+      historyTurns = docs.map((m) => ({
+        role: m.direction === 'outbound' ? 'model' : 'user',
+        parts: [{text: String(m.text)}],
+      }));
+    } catch {
+      historyTurns = [];
+    }
   }
 
   const lastTurn = historyTurns[historyTurns.length - 1];
@@ -704,14 +1071,44 @@ async function generateNoaGeminiReply(
     historyTurns.push({role: 'user', parts: [{text: inboundText}]});
   }
 
-  const systemText = [
-    liveConfig.systemPrompt ||
-      'את נועה, הסדרנית הדיגיטלית של ח. סבן חומרי בניין (1994) בהוד השרון, בניהולו של ראמי מסארווה. עני בעברית ברורה, חמה, אדיבה ומקצועית.',
-    liveConfig.runtimeRules || '',
-    `--- פרטי שיחה ---\nטלפון: ${phone}\nשם פונה: ${customerName || 'לא ידוע'}\nמסלול נוכחי: ${currentStage || 'ROOT'}\nאם הלקוח שואל על הזמנת חומרים בקשי כתובת אתר ורשימת חומרים. אם הוא מבקש נציג/ראמי או מחיר מיוחד, אשרי שהפנייה מועברת לראמי.`,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  const systemText = personalOnly
+    ? [
+        'את נועה, העוזרת האישית של ראמי מסארווה. כרגע את משוחחת בהקשר אישי/משפחתי פרטי.',
+        contactDoc?.identity?.isMom
+          ? '- את משוחחת עם אמא של ראמי: עני בחום, בכבוד ובפשטות. לעולם אל תשאלי על חברה, אתר בנייה או חומרים, ואל תציגי תפריט הזמנות.'
+          : '- את משוחחת עם חבר אישי של ראמי: עני בחום, בגובה העיניים ובטבעיות, בלי תפריט חומרי בניין או בקשת פרטי חברה.',
+        '- מניעת זליגה: לעולם אל תאזכרי נתוני לקוחות, הזמנות סבן או מידע עסקי.',
+        '--- זיכרון אישי מתמשך ---',
+        JSON.stringify({
+          identity: {
+            phoneKey: contactDoc?.phoneKey,
+            displayName: contactDoc?.identity?.displayName || customerName || '',
+            role: contactDoc?.identity?.role,
+            tier: contactDoc?.identity?.tier,
+            isMom: Boolean(contactDoc?.identity?.isMom),
+            isFriend: Boolean(contactDoc?.identity?.isFriend),
+          },
+          personal_context: contactDoc?.personal_context || {},
+          conversation_state: {
+            stage: contactDoc?.conversation_state?.stage || 'PERSONAL',
+            lastIntent: contactDoc?.conversation_state?.lastIntent || '',
+            lastSeenAt: contactDoc?.conversation_state?.lastSeenAt || '',
+            messageCount: contactDoc?.conversation_state?.messageCount || 0,
+          },
+        }),
+      ].join('\n\n')
+    : [
+        liveConfig.systemPrompt ||
+          'את נועה, הסדרנית הדיגיטלית של ח. סבן חומרי בניין (1994) בהוד השרון, בניהולו של ראמי מסארווה. עני בעברית ברורה, חמה, אדיבה ומקצועית.',
+        liveConfig.runtimeRules || '',
+        `--- פרטי שיחה, קליטת שטח וכרטיס עסקי ---\nטלפון: ${phone}\nשם פונה: ${contactDoc?.identity?.displayName || customerName || 'לא ידוע'}\nמסלול נוכחי: ${currentStage || contactDoc?.conversation_state?.stage || 'ROOT'}\n${
+          storedSharedLocation
+            ? `מיקום שטח משותף (כתובת אתר מאומתת לשיגור): ${storedSharedLocation.summary}`
+            : 'מיקום שטח משותף: לא סופק עדיין'
+        }\nכרטיס עסקי מתמשך: ${JSON.stringify(contactDoc?.business_context || {})}\nאם התקבל פענוח הקלטה או תמונה (רשימת קבלן/מוצר), סכמי ללקוח את הפריטים והכמויות שזוהו ואשרי האם נדרש מנוף או פריקה ידנית. אם יש מיקום שטח משותף, השתמשי בו אוטומטית ככתובת האתר בלי לבקש שוב. אם הלקוח מבקש מחיר או נציג, אשרי שהפנייה מועברת לראמי.`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
   const model = liveConfig.brainModel || 'gemini-2.5-flash';
   const temperature = Math.max(0, Math.min(1, Number(liveConfig.temperaturePercent ?? 30) / 100));
@@ -727,7 +1124,7 @@ async function generateNoaGeminiReply(
           body: JSON.stringify({
             systemInstruction: {parts: [{text: systemText}]},
             contents: historyTurns,
-            generationConfig: {temperature, maxOutputTokens: 600},
+            generationConfig: {temperature, maxOutputTokens: 650},
           }),
         },
       );
@@ -749,6 +1146,269 @@ async function generateNoaGeminiReply(
     }
   }
   return null;
+}
+
+// ==============================================================================
+// חבילת קליטת השטח בענן: Debounce 2.5s, פענוח קול/תמונה מ-Graph API ומיקום
+// ==============================================================================
+const DEBOUNCE_WINDOW_MS = 2500;
+
+interface CloudDebounceItem {
+  action: PendingCloudAction;
+  resolve: (result: {coalesced: boolean; mergedAction?: PendingCloudAction; mergedText: string; mediaFailures: Array<'audio' | 'image'>; hasReadable: boolean}) => void;
+}
+
+interface CloudDebounceEntry {
+  timer: ReturnType<typeof setTimeout>;
+  items: CloudDebounceItem[];
+}
+
+const debounceQueues = new Map<string, CloudDebounceEntry>();
+
+function parse_shared_location(msg: MetaWebhookMessage): SharedLocationData | null {
+  const loc = msg.location;
+  if (!loc || loc.latitude == null || loc.longitude == null) return null;
+  const lat = Number(loc.latitude);
+  const lng = Number(loc.longitude);
+  if (Number.isNaN(lat) || Number.isNaN(lng)) return null;
+  const latitude = Number(lat.toFixed(6));
+  const longitude = Number(lng.toFixed(6));
+  const name = String(loc.name || '').trim();
+  const address = String(loc.address || '').trim();
+  const mapsUrl = `https://maps.google.com/?q=${latitude},${longitude}`;
+  const label = [name, address].filter(Boolean).join(' - ') || 'מיקום שטח משותף';
+  return {
+    latitude,
+    longitude,
+    name,
+    address,
+    label,
+    mapsUrl,
+    summary: `${label} | נ.צ.: ${latitude}, ${longitude} | מפה: ${mapsUrl}`,
+  };
+}
+
+async function downloadMetaCloudMedia(
+  mediaId: string,
+): Promise<{base64: string; mimeType: string} | null> {
+  const cfg = getCloudApiConfig();
+  if (!cfg.ready || !mediaId) return null;
+
+  try {
+    const metaRes = await fetch(`https://graph.facebook.com/${cfg.version}/${encodeURIComponent(mediaId)}`, {
+      headers: {Authorization: `Bearer ${cfg.accessToken}`},
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!metaRes.ok) {
+      console.warn('Meta media metadata error HTTP', metaRes.status);
+      return null;
+    }
+    const metaJson = (await metaRes.json()) as {url?: string; mime_type?: string};
+    if (!metaJson.url) return null;
+
+    const fileRes = await fetch(metaJson.url, {
+      headers: {Authorization: `Bearer ${cfg.accessToken}`},
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!fileRes.ok) {
+      console.warn('Meta media binary download HTTP', fileRes.status);
+      return null;
+    }
+    const arrayBuf = await fileRes.arrayBuffer();
+    const base64 = Buffer.from(arrayBuf).toString('base64');
+    const mimeType = String(metaJson.mime_type || fileRes.headers.get('content-type') || 'application/octet-stream')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    return {base64, mimeType};
+  } catch (err) {
+    console.warn('Meta media download exception:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+async function decodeCloudMediaWithGemini(
+  media: {base64: string; mimeType: string},
+  kind: 'audio' | 'image',
+  caption: string,
+  liveConfig: LiveNoaConfig,
+): Promise<string | null> {
+  const keys = (process.env.GEMINI_API_KEY || '')
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean);
+  if (!keys.length) return null;
+
+  const model = liveConfig.brainModel || 'gemini-2.5-flash';
+  const prompt =
+    kind === 'audio'
+      ? [
+          'תמלל במדויק את ההקלטה הקולית (עברית או ערבית — תרגם וסכם בעברית ברורה).',
+          'חלץ מתוך ההקלטה בצורה מסודרת: פריטים וכמויות, כתובת יעד/מיקום, ודרישת פריקה (מנוף / ידני) או מועד אספקה.',
+          'החזר: 1) תמלול מלא, 2) סיכום קצר של הפריטים והכתובת.',
+        ].join('\n')
+      : [
+          'נתח את התמונה עבור ח. סבן חומרי בניין (1994):',
+          '1. אם זו רשימת חומרים בכתב יד ממחברת קבלן או תעודת משלוח — תעתק כל שורה, שם חומר וכמות בצורה מדויקת.',
+          '2. אם זה צילום מוצר/בלה/שק/מק"ט — זהה את שם המוצר, האריזה או המק"ט להצלבה מול מילון_לוגסטי.',
+          caption ? `כיתוב מצורף: "${caption}"` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+  for (const key of keys) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${key}`,
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          signal: AbortSignal.timeout(15000),
+          body: JSON.stringify({
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {text: prompt},
+                  {inlineData: {mimeType: media.mimeType, data: media.base64}},
+                ],
+              },
+            ],
+            generationConfig: {temperature: 0.2, maxOutputTokens: 700},
+          }),
+        },
+      );
+      if (!res.ok) {
+        const errTxt = await res.text().catch(() => '');
+        console.warn(`Cloud Gemini media decode HTTP ${res.status}:`, errTxt.slice(0, 200));
+        continue;
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{content?: {parts?: Array<{text?: string}>}}>;
+      };
+      const text = (data.candidates?.[0]?.content?.parts || [])
+        .map((p) => p.text || '')
+        .join('')
+        .trim();
+      if (text) return text;
+    } catch (err) {
+      console.warn('Cloud Gemini media decode error:', err instanceof Error ? err.message : err);
+    }
+  }
+  return null;
+}
+
+function flushCloudDebounceQueue(chatId: string) {
+  const entry = debounceQueues.get(chatId);
+  if (!entry) return;
+  debounceQueues.delete(chatId);
+
+  const items = entry.items;
+  if (!items.length) return;
+
+  const textParts: string[] = [];
+  const mediaFailures: Array<'audio' | 'image'> = [];
+  let latestLocation: SharedLocationData | null = null;
+  let hasReadable = false;
+
+  for (const item of items) {
+    const a = item.action;
+    if (a.sharedLocation) {
+      latestLocation = a.sharedLocation;
+    }
+    if (a.mediaDecodeFailed) {
+      mediaFailures.push(a.mediaDecodeFailed);
+    }
+    if (a.hasReadableMediaOrText !== false) {
+      hasReadable = true;
+    }
+    if (a.inboundText) {
+      textParts.push(a.inboundText);
+    }
+  }
+
+  const lastIndex = items.length - 1;
+  for (let i = 0; i < lastIndex; i += 1) {
+    items[i].resolve({
+      coalesced: true,
+      mergedText: '',
+      mediaFailures: [],
+      hasReadable: false,
+    });
+  }
+
+  const winner = items[lastIndex];
+  const mergedAction: PendingCloudAction = {
+    ...winner.action,
+    inboundText: textParts.join('\n\n').trim() || winner.action.inboundText,
+    sharedLocation: latestLocation || winner.action.sharedLocation || null,
+  };
+
+  winner.resolve({
+    coalesced: false,
+    mergedAction,
+    mergedText: mergedAction.inboundText,
+    mediaFailures,
+    hasReadable,
+  });
+}
+
+function enqueueCloudDebounceAction(action: PendingCloudAction): Promise<{
+  coalesced: boolean;
+  mergedAction?: PendingCloudAction;
+  mergedText: string;
+  mediaFailures: Array<'audio' | 'image'>;
+  hasReadable: boolean;
+}> {
+  if (action.bypassDebounce) {
+    return Promise.resolve({
+      coalesced: false,
+      mergedAction: action,
+      mergedText: action.inboundText,
+      mediaFailures: action.mediaDecodeFailed ? [action.mediaDecodeFailed] : [],
+      hasReadable: action.hasReadableMediaOrText !== false,
+    });
+  }
+
+  const chatId = action.convId || action.to;
+  return new Promise((resolve) => {
+    const existing = debounceQueues.get(chatId);
+    if (existing?.timer) {
+      clearTimeout(existing.timer);
+    }
+    const items = existing ? existing.items : [];
+    items.push({action, resolve});
+    const timer = setTimeout(() => {
+      flushCloudDebounceQueue(chatId);
+    }, DEBOUNCE_WINDOW_MS);
+    debounceQueues.set(chatId, {timer, items});
+  });
+}
+
+function isImmediateControlText(text: string, e164Phone: string, liveConfig: LiveNoaConfig): boolean {
+  const clean = text.trim();
+  if (!clean) return false;
+  if (/^(?:זיקית|תפקיד)\s+\S+$|^(?:איפוס זיקית|זיקית איפוס|מצב זיקית)$/i.test(clean)) {
+    return true;
+  }
+  const norm = clean.toLowerCase().replace(/[,;?!.״"']+/g, ' ').replace(/\s+/g, ' ').trim();
+  const ramiPhones = liveConfig.routingConfig?.ramiPhones || [];
+  const phoneDigits = e164Phone.replace(/\D/g, '');
+  const isRami = ramiPhones.some((p) => {
+    const d = String(p || '').replace(/\D/g, '');
+    return d && (d === phoneDigits || (d.length >= 9 && phoneDigits.endsWith(d.slice(-9))));
+  });
+  if (!isRami) return false;
+  return (
+    norm.includes('השתקה') ||
+    norm.includes('ביטול השתקה') ||
+    norm.includes('שחרר השתקה') ||
+    norm.includes('חזרי לענות') ||
+    norm === 'unmute' ||
+    norm === 'מצב' ||
+    norm === 'סטטוס' ||
+    norm.startsWith('נועה')
+  );
 }
 
 function sanitizeId(raw: string): string {
@@ -798,36 +1458,118 @@ function extractInteractiveMeta(msg: MetaWebhookMessage): {actionId?: string; la
   return {};
 }
 
-function extractInboundMessageText(msg: MetaWebhookMessage): string {
+async function resolveInboundContent(
+  msg: MetaWebhookMessage,
+  liveConfig: LiveNoaConfig,
+): Promise<{
+  text: string;
+  sharedLocation: SharedLocationData | null;
+  mediaDecodeFailed?: 'audio' | 'image';
+  hasReadableMediaOrText: boolean;
+}> {
+  if (msg.type === 'location') {
+    const loc = parse_shared_location(msg);
+    if (loc) {
+      return {
+        text: `📍 [מיקום שטח משותף]: ${loc.summary}`,
+        sharedLocation: loc,
+        hasReadableMediaOrText: true,
+      };
+    }
+    return {
+      text: '[מיקום משותף]',
+      sharedLocation: null,
+      hasReadableMediaOrText: true,
+    };
+  }
+
+  if (msg.type === 'audio' && msg.audio?.id) {
+    const media = await downloadMetaCloudMedia(msg.audio.id);
+    if (media) {
+      const decoded = await decodeCloudMediaWithGemini(media, 'audio', '', liveConfig);
+      if (decoded) {
+        return {
+          text: `🎤 [תמלול ופירוש הקלטה קולית]:\n${decoded}`,
+          sharedLocation: null,
+          hasReadableMediaOrText: true,
+        };
+      }
+    }
+    return {
+      text: '[הודעה קולית - לא פוענחה אוטומטית]',
+      sharedLocation: null,
+      mediaDecodeFailed: 'audio',
+      hasReadableMediaOrText: false,
+    };
+  }
+
+  if (msg.type === 'image' && msg.image?.id) {
+    const caption = (msg.image?.caption || '').trim();
+    const media = await downloadMetaCloudMedia(msg.image.id);
+    if (media) {
+      const decoded = await decodeCloudMediaWithGemini(media, 'image', caption, liveConfig);
+      if (decoded) {
+        return {
+          text: `🖼️ [פענוח תמונת שטח/רשימה]:\n${decoded}${caption ? `\nכיתוב מצורף: ${caption}` : ''}`,
+          sharedLocation: null,
+          hasReadableMediaOrText: true,
+        };
+      }
+    }
+    return {
+      text: caption ? `[תמונה] ${caption}` : '[תמונה - לא פוענחה אוטומטית]',
+      sharedLocation: null,
+      mediaDecodeFailed: caption ? undefined : 'image',
+      hasReadableMediaOrText: Boolean(caption),
+    };
+  }
+
   switch (msg.type) {
     case 'text':
-      return (msg.text?.body || '').trim() || '[הודעת טקסט ריקה]';
+      return {
+        text: (msg.text?.body || '').trim() || '[הודעת טקסט ריקה]',
+        sharedLocation: null,
+        hasReadableMediaOrText: Boolean((msg.text?.body || '').trim()),
+      };
     case 'button':
-      return (msg.button?.text || '').trim() || '[לחיצה על כפתור]';
+      return {
+        text: (msg.button?.text || '').trim() || '[לחיצה על כפתור]',
+        sharedLocation: null,
+        hasReadableMediaOrText: true,
+      };
     case 'interactive':
-      return (
-        msg.interactive?.button_reply?.title ||
-        msg.interactive?.list_reply?.title ||
-        '[תגובה אינטראקטיבית]'
-      );
-    case 'image':
-      return msg.image?.caption ? `[תמונה] ${msg.image.caption}` : '[תמונה]';
+      return {
+        text:
+          msg.interactive?.button_reply?.title ||
+          msg.interactive?.list_reply?.title ||
+          '[תגובה אינטראקטיבית]',
+        sharedLocation: null,
+        hasReadableMediaOrText: true,
+      };
     case 'video':
-      return msg.video?.caption ? `[וידאו] ${msg.video.caption}` : '[וידאו]';
-    case 'audio':
-      return '[הודעה קולית]';
+      return {
+        text: msg.video?.caption ? `[וידאו] ${msg.video.caption}` : '[וידאו]',
+        sharedLocation: null,
+        hasReadableMediaOrText: Boolean(msg.video?.caption),
+      };
     case 'document':
-      return msg.document?.filename
-        ? `[קובץ: ${msg.document.filename}]`
-        : msg.document?.caption
-          ? `[קובץ] ${msg.document.caption}`
-          : '[קובץ מצורף]';
+      return {
+        text: msg.document?.filename
+          ? `[קובץ: ${msg.document.filename}]`
+          : msg.document?.caption
+            ? `[קובץ] ${msg.document.caption}`
+            : '[קובץ מצורף]',
+        sharedLocation: null,
+        hasReadableMediaOrText: true,
+      };
     case 'sticker':
-      return '[מדבקה]';
-    case 'location':
-      return '[מיקום משותף]';
+      return {text: '[מדבקה]', sharedLocation: null, hasReadableMediaOrText: true};
     default:
-      return `[הודעה מסוג ${msg.type || 'לא ידוע'}]`;
+      return {
+        text: `[הודעה מסוג ${msg.type || 'לא ידוע'}]`,
+        sharedLocation: null,
+        hasReadableMediaOrText: true,
+      };
   }
 }
 
@@ -895,7 +1637,8 @@ async function processMetaWebhookPayload(
         const e164Phone = normalizePhoneE164(msg.from);
         const rawContactName = contactsByWaId.get(msg.from)?.trim() || '';
         const contactName = (rawContactName || e164Phone).slice(0, 120);
-        const text = extractInboundMessageText(msg).slice(0, 4096);
+        const inboundResolved = await resolveInboundContent(msg, liveConfig);
+        const text = inboundResolved.text.slice(0, 4096);
         const messageType = (msg.type || 'text').slice(0, 40);
         const interactiveMeta = extractInteractiveMeta(msg);
         const timestampLabel = formatIsraelTime(msg.timestamp);
@@ -962,6 +1705,7 @@ async function processMetaWebhookPayload(
             windowOpen: true,
             windowExpiresLabel: 'חלון 24ש׳ פתוח (הודעה נכנסת)',
             unreadCount: fieldValue.increment(1),
+            ...(inboundResolved.sharedLocation ? {sharedLocation: inboundResolved.sharedLocation} : {}),
             ...(nextStage ? {stage: nextStage, ...(interactiveMeta.actionId ? {lastButtonId: interactiveMeta.actionId} : {})} : {}),
             updatedAt: fieldValue.serverTimestamp(),
           });
@@ -973,6 +1717,7 @@ async function processMetaWebhookPayload(
             direction: 'inbound',
             type: messageType,
             ...(interactiveMeta.actionId ? {actionId: interactiveMeta.actionId} : {}),
+            ...(inboundResolved.sharedLocation ? {sharedLocation: inboundResolved.sharedLocation} : {}),
             text,
             timestampLabel,
             status: 'read',
@@ -987,7 +1732,9 @@ async function processMetaWebhookPayload(
             status: 'ok',
             detail: isButtonReply
               ? `לחיצת כפתור (${interactiveMeta.actionId}) מ-${e164Phone}`
-              : `הודעה נכנסת (${messageType}) נקלטה מ-${e164Phone}`,
+              : inboundResolved.sharedLocation
+                ? `מיקום שטח (${inboundResolved.sharedLocation.mapsUrl}) מ-${e164Phone}`
+                : `הודעה נכנסת (${messageType}) נקלטה מ-${e164Phone}`,
             createdAt: fieldValue.serverTimestamp(),
           });
 
@@ -1036,6 +1783,7 @@ async function processMetaWebhookPayload(
             lastMessagePreview: text.slice(0, 500),
             lastMessageAt: timestampLabel,
             stage: nextStage,
+            ...(inboundResolved.sharedLocation ? {sharedLocation: inboundResolved.sharedLocation} : {}),
             ...(interactiveMeta.actionId ? {lastButtonId: interactiveMeta.actionId} : {}),
             notes: '',
             channelLabel: 'WhatsApp Cloud',
@@ -1050,6 +1798,7 @@ async function processMetaWebhookPayload(
             direction: 'inbound',
             type: messageType,
             ...(interactiveMeta.actionId ? {actionId: interactiveMeta.actionId} : {}),
+            ...(inboundResolved.sharedLocation ? {sharedLocation: inboundResolved.sharedLocation} : {}),
             text,
             timestampLabel,
             status: 'read',
@@ -1070,6 +1819,23 @@ async function processMetaWebhookPayload(
           processedMessages += 1;
         }
 
+        const contactDoc = await loadOrInitCloudContactMemory(
+          db,
+          fieldValue,
+          msg.from,
+          contactName,
+          targetOwnerId,
+          liveConfig,
+          inboundResolved.sharedLocation,
+        );
+        if (contactDoc.identity.isHarel) continue;
+
+        const personalOnly = isPersonalOnlyCloudContact(contactDoc);
+        const effectiveStage = currentStage || contactDoc.conversation_state?.stage;
+        const effectiveLoc =
+          inboundResolved.sharedLocation || contactDoc.conversation_state?.sharedLocation || null;
+        const immediateControl = isImmediateControlText(text, e164Phone, liveConfig);
+
         if (isButtonReply && interactiveMeta.actionId) {
           pendingCloudActions.push({
             to: msg.from,
@@ -1078,22 +1844,35 @@ async function processMetaWebhookPayload(
             ownerId: targetOwnerId,
             kind: 'button',
             buttonId: interactiveMeta.actionId,
-            customerName: rawContactName || null,
+            customerName: rawContactName || contactDoc.identity.displayName || null,
             inboundText: text,
-            currentStage,
+            currentStage: effectiveStage,
+            sharedLocation: effectiveLoc,
+            contactDoc,
+            personalOnly,
+            bypassDebounce: true,
           });
-        } else if (isMenuGreeting) {
+        } else if (!personalOnly && isMenuGreeting && !debounceQueues.has(targetConvId)) {
           pendingCloudActions.push({
             to: msg.from,
             e164Phone,
             convId: targetConvId,
             ownerId: targetOwnerId,
             kind: 'welcome',
-            customerName: rawContactName || null,
+            customerName: rawContactName || contactDoc.identity.displayName || null,
             inboundText: text,
             currentStage: 'ROOT',
+            sharedLocation: effectiveLoc,
+            contactDoc,
+            personalOnly: false,
+            bypassDebounce: true,
           });
-        } else if (digitRouteMatch && (!currentStage || currentStage === 'ROOT')) {
+        } else if (
+          !personalOnly &&
+          digitRouteMatch &&
+          (!effectiveStage || effectiveStage === 'ROOT') &&
+          !debounceQueues.has(targetConvId)
+        ) {
           pendingCloudActions.push({
             to: msg.from,
             e164Phone,
@@ -1101,9 +1880,13 @@ async function processMetaWebhookPayload(
             ownerId: targetOwnerId,
             kind: 'button',
             buttonId: digitRouteMatch.buttonId,
-            customerName: rawContactName || null,
+            customerName: rawContactName || contactDoc.identity.displayName || null,
             inboundText: text,
-            currentStage,
+            currentStage: effectiveStage,
+            sharedLocation: effectiveLoc,
+            contactDoc,
+            personalOnly: false,
+            bypassDebounce: true,
           });
         } else {
           pendingCloudActions.push({
@@ -1112,9 +1895,15 @@ async function processMetaWebhookPayload(
             convId: targetConvId,
             ownerId: targetOwnerId,
             kind: 'ai_or_fallback',
-            customerName: rawContactName || null,
+            customerName: rawContactName || contactDoc.identity.displayName || null,
             inboundText: text,
-            currentStage,
+            currentStage: effectiveStage,
+            sharedLocation: effectiveLoc,
+            contactDoc,
+            personalOnly,
+            mediaDecodeFailed: inboundResolved.mediaDecodeFailed,
+            hasReadableMediaOrText: inboundResolved.hasReadableMediaOrText,
+            bypassDebounce: immediateControl,
           });
         }
       }
@@ -1161,8 +1950,14 @@ async function processMetaWebhookPayload(
     autoReplySkippedReason = 'נועה במצב השתקה (allMuted=true) בהגדרות הסטודיו.';
   } else if (pendingCloudActions.length > 0 && !cloudCfg.ready) {
     autoReplySkippedReason = 'חסרים WHATSAPP_PHONE_NUMBER_ID או WHATSAPP_ACCESS_TOKEN בסביבת השרת.';
-  } else {
-    for (const act of pendingCloudActions) {
+  } else if (pendingCloudActions.length > 0) {
+    const debouncedResults = await Promise.all(
+      pendingCloudActions.map((act) => enqueueCloudDebounceAction(act)),
+    );
+
+    for (const itemRes of debouncedResults) {
+      if (itemRes.coalesced || !itemRes.mergedAction) continue;
+      const act = itemRes.mergedAction;
       try {
         let sendResult: CloudSendResult;
         if (act.kind === 'button' && act.buttonId) {
@@ -1180,6 +1975,16 @@ async function processMetaWebhookPayload(
             liveConfig,
             extraBlocked,
           );
+        } else if (!itemRes.hasReadable && itemRes.mediaFailures.length > 0) {
+          const isVoice = itemRes.mediaFailures.includes('audio');
+          sendResult = await sendCloudText(
+            act.to,
+            isVoice
+              ? '🎤 קיבלתי את ההודעה הקולית, אך לא הצלחתי לפענח אותה אוטומטית כרגע.\n👉 תוכל לכתוב לי במשפט קצר את החומרים, הכמויות והכתובת?'
+              : '🖼️ קיבלתי את התמונה, אך לא הצלחתי לקרוא את פרטיה אוטומטית כרגע.\n👉 תוכל לכתוב לי בקצרה את שם המוצר או רשימת החומרים?',
+            extraBlocked,
+            act.currentStage,
+          );
         } else {
           const aiReply = await generateNoaGeminiReply(
             db,
@@ -1188,10 +1993,24 @@ async function processMetaWebhookPayload(
             act.customerName,
             act.e164Phone,
             act.currentStage,
-            act.inboundText,
+            itemRes.mergedText || act.inboundText,
+            act.sharedLocation,
+            act.contactDoc,
           );
           if (aiReply) {
             sendResult = await sendCloudText(act.to, aiReply, extraBlocked, act.currentStage);
+          } else if (act.personalOnly) {
+            const personalFallback = act.contactDoc?.identity?.isMom
+              ? '❤️ שלום אמא היקרה! הודעתך התקבלה והועברה מיד לראמי, הוא יחזור אלייך בהקדם האפשרי.'
+              : `היי ${act.customerName || 'אחי'}! 👋 כאן נועה מהוואטסאפ של ראמי — העברתי לו את ההודעה שלך, במה אפשר לעזור?`;
+            sendResult = await sendCloudText(act.to, personalFallback, extraBlocked, 'PERSONAL');
+          } else if (act.sharedLocation) {
+            sendResult = await sendCloudText(
+              act.to,
+              `📍 קיבלתי את מיקום השטח שלך (${act.sharedLocation.mapsUrl}) והכתובת נשמרה לסידור ✅\nכתוב לי בבקשה את רשימת החומרים והכמויות.`,
+              extraBlocked,
+              act.currentStage,
+            );
           } else if (act.currentStage && act.currentStage !== 'ROOT') {
             sendResult = await sendCloudText(
               act.to,
@@ -1208,6 +2027,14 @@ async function processMetaWebhookPayload(
             );
           }
         }
+
+        await saveCloudContactTurns(db, fieldValue, act.contactDoc, {
+          userText: itemRes.mergedText || act.inboundText,
+          assistantText: sendResult.sent ? sendResult.previewText : undefined,
+          stage: sendResult.nextStage || act.currentStage || (act.personalOnly ? 'PERSONAL' : 'ROOT'),
+          intent: act.personalOnly ? 'PERSONAL_CHAT' : act.kind.toUpperCase(),
+          sharedLocation: act.sharedLocation,
+        });
 
         if (sendResult.sent) {
           autoRepliesSent += 1;

@@ -283,10 +283,20 @@ const NOA_SERVER_SECRET = process.env.NOA_SERVER_SECRET || '';
 export async function fetchDynamicNoaConfig() {
   if (!NOA_DYNAMIC_CONFIG_URL) return null;
   const res = await fetch(NOA_DYNAMIC_CONFIG_URL, {
-    headers: { Authorization: \`Bearer \${NOA_SERVER_SECRET}\` },
+    headers: {
+      Authorization: \`Bearer \${NOA_SERVER_SECRET}\`,
+      Accept: 'application/json',
+    },
   });
-  if (!res.ok) throw new Error(\`HTTP \${res.status}\`);
-  const payload = await res.json();
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  const rawBody = await res.text();
+  const preview = rawBody.replace(/\\s+/g, ' ').trim().slice(0, 140);
+  if (!contentType.includes('application/json') || /^</.test(rawBody.trim())) {
+    console.warn(\`⚠️ הצומת החזיר HTML/לא-JSON (HTTP \${res.status}, content-type="\${contentType}"): \${preview}\`);
+    return null;
+  }
+  const payload = JSON.parse(rawBody);
+  if (!res.ok) throw new Error(\`HTTP \${res.status}: \${payload?.error || preview}\`);
   return payload.config || null;
 }
 
