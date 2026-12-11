@@ -431,6 +431,197 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CalendarEvent": {
+      "title": "CalendarEvent",
+      "description": "Online meeting or scheduled event for Rami's live calendar linked to a WhatsApp contact.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "calendarEmail": {
+          "type": "string",
+          "description": "Target calendar email (e.g. rami.msarwa1@gmail.com).",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "title": {
+          "type": "string",
+          "description": "Meeting title.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "date": {
+          "type": "string",
+          "description": "Event date in YYYY-MM-DD format.",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "startTime": {
+          "type": "string",
+          "description": "Start time in HH:MM format.",
+          "pattern": "^[0-9]{2}:[0-9]{2}$"
+        },
+        "endTime": {
+          "type": "string",
+          "description": "End time in HH:MM format.",
+          "pattern": "^[0-9]{2}:[0-9]{2}$"
+        },
+        "contactName": {
+          "type": "string",
+          "description": "Participant or customer display name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "contactPhoneKey": {
+          "type": "string",
+          "description": "Normalized WhatsApp phoneKey for direct canvas jump.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "conversationId": {
+          "type": "string",
+          "description": "Optional linked Firestore conversation ID.",
+          "maxLength": 128
+        },
+        "location": {
+          "type": "string",
+          "description": "Meeting branch, site address, or online link.",
+          "maxLength": 240
+        },
+        "notes": {
+          "type": "string",
+          "description": "Meeting agenda or operational context.",
+          "maxLength": 1500
+        },
+        "scope": {
+          "type": "string",
+          "description": "Strict context isolation tag.",
+          "enum": ["business", "personal"]
+        },
+        "status": {
+          "type": "string",
+          "description": "Meeting lifecycle status.",
+          "enum": ["scheduled", "confirmed", "completed", "cancelled"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "calendarEmail",
+        "title",
+        "date",
+        "startTime",
+        "endTime",
+        "contactName",
+        "contactPhoneKey",
+        "conversationId",
+        "location",
+        "notes",
+        "scope",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "NoaInquiry": {
+      "title": "NoaInquiry",
+      "description": "Live customer inquiry, handoff to Rami, or operational callback synced with WhatsApp conversations.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "contactPhoneKey": {
+          "type": "string",
+          "description": "Normalized WhatsApp phoneKey.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "conversationId": {
+          "type": "string",
+          "description": "Optional linked Firestore conversation ID.",
+          "maxLength": 128
+        },
+        "contactName": {
+          "type": "string",
+          "description": "Caller display name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "scope": {
+          "type": "string",
+          "description": "Business or personal/family context separation.",
+          "enum": ["business", "personal"]
+        },
+        "category": {
+          "type": "string",
+          "description": "Inquiry type.",
+          "enum": ["handoff", "order", "task", "callback"]
+        },
+        "summary": {
+          "type": "string",
+          "description": "Short inquiry summary.",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "status": {
+          "type": "string",
+          "description": "Live handling status.",
+          "enum": ["open", "handed_off", "done", "muted"]
+        },
+        "assignee": {
+          "type": "string",
+          "description": "Assigned handler (e.g. ראמי / נועה).",
+          "maxLength": 80
+        },
+        "dueTime": {
+          "type": "string",
+          "description": "Optional target time or date label.",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "contactPhoneKey",
+        "conversationId",
+        "contactName",
+        "scope",
+        "category",
+        "summary",
+        "status",
+        "assignee",
+        "dueTime",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -463,6 +654,18 @@
         "$ref": "#/entities/WhatsappContact"
       },
       "description": "Dedicated persistent contact memory documents keyed by normalized phoneKey."
+    },
+    "/calendar_events/{eventId}": {
+      "schema": {
+        "$ref": "#/entities/CalendarEvent"
+      },
+      "description": "Live online calendar meetings for Rami linked to WhatsApp contacts."
+    },
+    "/noa_inquiries/{inquiryId}": {
+      "schema": {
+        "$ref": "#/entities/NoaInquiry"
+      },
+      "description": "Live inquiries, handoffs to Rami, and callbacks synced across devices."
     }
   }
 }

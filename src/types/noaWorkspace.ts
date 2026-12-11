@@ -1,0 +1,142 @@
+export type ContactRole = 'business' | 'family' | 'friend' | 'owner' | 'blocked' | 'unknown';
+export type ContextScope = 'business' | 'personal';
+export type UnifiedChatFilter = 'all' | 'business' | 'personal' | 'open_inquiries';
+export type CalendarEventStatus = 'scheduled' | 'confirmed' | 'completed' | 'cancelled';
+export type InquiryCategory = 'handoff' | 'order' | 'task' | 'callback';
+export type InquiryStatus = 'open' | 'handed_off' | 'done' | 'muted';
+
+export interface SharedLocationInfo {
+  lat?: number;
+  lng?: number;
+  address?: string;
+  mapsUrl?: string;
+  summary?: string;
+  updatedAt?: string;
+}
+
+export interface ContactMemoryTurn {
+  role: 'user' | 'assistant';
+  text: string;
+  mediaSummary?: string;
+  timestamp: string;
+}
+
+export interface WhatsappContactMemory {
+  phoneKey: string;
+  ownerId?: string;
+  rawIdentifiers: string[];
+  identity: {
+    phoneKey: string;
+    rawIdentifiers: string[];
+    displayName: string;
+    role: ContactRole;
+    tier: string;
+    isMom: boolean;
+    isFriend: boolean;
+    isHarel: boolean;
+  };
+  business_context: {
+    customerNo: string;
+    companyName: string;
+    sites: string[];
+    defaultUnloading: string;
+    preferredBranch: string;
+    openOrdersSummary: string;
+    lastOrderAt: string;
+  };
+  personal_context: {
+    relationshipNotes: string;
+    preferences: string;
+    toneRules: string;
+    lastPersonalNoteAt: string;
+  };
+  conversation_state: {
+    stage: string;
+    lastIntent: string;
+    sharedLocation: SharedLocationInfo | null;
+    lastSeenAt: string;
+    messageCount: number;
+    isMuted?: boolean;
+  };
+  recent_turns: ContactMemoryTurn[];
+  updatedAtMs?: number;
+  source?: 'firestore' | 'bridge';
+}
+
+export interface CalendarEventDoc {
+  id: string;
+  ownerId: string;
+  calendarEmail: string;
+  title: string;
+  date: string; // YYYY-MM-DD
+  startTime: string; // HH:MM
+  endTime: string; // HH:MM
+  contactName: string;
+  contactPhoneKey: string;
+  conversationId: string;
+  location: string;
+  notes: string;
+  scope: ContextScope;
+  status: CalendarEventStatus;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface NoaInquiryDoc {
+  id: string;
+  ownerId: string;
+  contactPhoneKey: string;
+  conversationId: string;
+  contactName: string;
+  scope: ContextScope;
+  category: InquiryCategory;
+  summary: string;
+  status: InquiryStatus;
+  assignee: string;
+  dueTime: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  source?: 'firestore' | 'bridge';
+}
+
+export interface BridgeLiveSnapshot {
+  reachable: boolean;
+  checkedAt: string;
+  error?: string;
+  isNoaReady: boolean;
+  allMuted: boolean;
+  commandMode: string;
+  contacts: WhatsappContactMemory[];
+  inquiries: NoaInquiryDoc[];
+  chatMutes: Record<string, boolean>;
+}
+
+export interface UnifiedChatSummary {
+  key: string; // canonical phoneKey or conversationId
+  phoneKey: string;
+  conversationId: string | null;
+  contactName: string;
+  displayPhone: string;
+  scope: ContextScope;
+  role: ContactRole;
+  isMom: boolean;
+  isFriend: boolean;
+  isHarel: boolean;
+  isGroupBlocked: boolean;
+  isMuted: boolean;
+  hasOpenInquiry: boolean;
+  inquiryStatus: InquiryStatus | null;
+  conversationStatus: 'open' | 'pending' | 'closed';
+  unreadCount: number;
+  windowOpen: boolean;
+  windowExpiresLabel: string;
+  lastMessagePreview: string;
+  lastMessageAt: string;
+  updatedAtMs: number;
+  hasLocation: boolean;
+  hasVoice: boolean;
+  hasImage: boolean;
+  sourceLabel: string;
+  contactMemory: WhatsappContactMemory | null;
+  upcomingMeetingsCount: number;
+}

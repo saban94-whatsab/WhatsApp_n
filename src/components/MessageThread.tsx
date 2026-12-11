@@ -1,33 +1,60 @@
 import {
   AlertCircle,
   ArrowRight,
+  BellOff,
+  Calendar,
   Check,
   CheckCheck,
   Clock,
+  ExternalLink,
   FileText,
+  Image as ImageIcon,
+  MapPin,
+  Mic,
   PanelLeftOpen,
   Send,
+  ShieldAlert,
+  UserCheck,
+  X,
 } from 'lucide-react';
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
+import {CalendarEventDoc, UnifiedChatSummary} from '../types/noaWorkspace';
 import {
   ConversationStatus,
   MessageDeliveryStatus,
-  WhatsAppConversation,
+  WhatsAppMessage,
   WhatsAppTemplate,
 } from '../types/whatsapp';
 
+export interface UnifiedTimelineMessage extends WhatsAppMessage {
+  mediaSummary?: string;
+  origin?: 'firestore' | 'memory';
+}
+
 interface MessageThreadProps {
-  conversation: WhatsAppConversation | null;
+  chat: UnifiedChatSummary | null;
+  messages: UnifiedTimelineMessage[];
   templates: WhatsAppTemplate[];
   isSending: boolean;
   sendError: string | null;
+  bridgeReachable: boolean;
+  deliveryChannel: 'meta' | 'bridge';
+  onDeliveryChannelChange: (channel: 'meta' | 'bridge') => void;
+  highlightedEvent: CalendarEventDoc | null;
+  linkedEvents: CalendarEventDoc[];
+  onClearHighlightedEvent: () => void;
+  onOpenCalendarTab: () => void;
   onClearError: () => void;
   onSendText: (text: string) => Promise<void>;
   onSendTemplate: (template: WhatsAppTemplate, params: string[]) => Promise<void>;
   onStatusChange: (status: ConversationStatus) => void;
+  onToggleMute: () => void;
+  onHandoffToRami: () => void;
   onBackToList: () => void;
   onOpenDetails: () => void;
 }
+
+const MAPS_URL_REGEX = /(https?:\/\/(?:www\.)?(?:maps\.google\.com|google\.com\/maps|maps\.app\.goo\.gl)[^\s)]*)/i;
 
 function renderStatusIcon(status: MessageDeliveryStatus) {
   switch (status) {
@@ -53,15 +80,52 @@ function formatTemplatePreview(template: WhatsAppTemplate, params: string[]): st
   return result;
 }
 
+function detectMessageKind(msg: UnifiedTimelineMessage): {
+  isVoice: boolean;
+  isImage: boolean;
+  mapsUrl: string | null;
+  isSystemMenu: boolean;
+} {
+  const t = msg.text || '';
+  const sum = msg.mediaSummary || '';
+  const isVoice = /🎤|\[תמלול|הקלטה קולית|ptt/i.test(`${t} ${sum}`);
+  const isImage = /🖼️|\[פענוח תמונה|תמונה שצורפה/i.test(`${t} ${sum}`);
+  const mapMatch = t.match(MAPS_URL_REGEX);
+  const isSystemMenu = /ח\. סבן חומרי בניין.*בחר מסלול|השב בספרה 1, 2 או 3/i.test(t);
+  return {
+    isVoice,
+    isImage,
+    mapsUrl: mapMatch ? mapMatch[1] : null,
+    isSystemMenu,
+  };
+}
+
+const EVENT_STATUS_LABELS: Record<CalendarEventDoc['status'], string> = {
+  scheduled: 'מתוכנן',
+  confirmed: 'מאושר',
+  completed: 'בוצע',
+  cancelled: 'בוטל',
+};
+
 export const MessageThread: React.FC<MessageThreadProps> = ({
-  conversation,
+  chat,
+  messages,
   templates,
   isSending,
   sendError,
+  bridgeReachable,
+  deliveryChannel,
+  onDeliveryChannelChange,
+  highlightedEvent,
+  linkedEvents,
+  onClearHighlightedEvent,
+  onOpenCalendarTab,
   onClearError,
   onSendText,
   onSendTemplate,
   onStatusChange,
+  onToggleMute,
+  onHandoffToRami,
   onBackToList,
   onOpenDetails,
 }) => {
@@ -102,17 +166,24 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
     }
   }, [templates, selectedTemplateName]);
 
+  const canSendFreeText = Boolean(chat && (chat.windowOpen || deliveryChannel === 'bridge'));
+
   useEffect(() => {
-    if (conversation && !conversation.windowOpen) {
+    if (chat && !chat.windowOpen && deliveryChannel !== 'bridge') {
       setComposerMode('template');
     } else {
       setComposerMode('text');
     }
-  }, [conversation?.id, conversation?.windowOpen]);
+  }, [chat?.key, chat?.windowOpen, deliveryChannel]);
 
   useEffect(() => {
     timelineEndRef.current?.scrollIntoView({behavior: 'smooth'});
-  }, [conversation?.messages.length]);
+  }, [messages.length, chat?.key]);
+
+  const bannerEvent = useMemo(() => {
+    if (highlightedEvent) return highlightedEvent;
+    return linkedEvents.find((e) => e.status === 'scheduled' || e.status === 'confirmed') || null;
+  }, [highlightedEvent, linkedEvents]);
 
   const handleTemplateSelect = (name: string) => {
     setSelectedTemplateName(name);
@@ -138,20 +209,24 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
     await onSendTemplate(selectedTemplate, templateParams);
   };
 
-  if (!conversation) {
+  if (!chat) {
     return (
       <section className="flex flex-1 flex-col items-center justify-center bg-slate-50 p-8 text-center">
-        <p className="text-base font-semibold text-slate-900">בחר שיחה לצפייה בזרימת ההודעות</p>
+        <p className="font-[family-name:var(--font-display)] text-base font-semibold text-slate-900">
+          בחר שיחה בקנבס של נועה AI
+        </p>
         <p className="mt-1.5 max-w-sm text-sm text-slate-500">
-          כל שיחה מחוברת ל-Meta WhatsApp Cloud API ומציגה סטטוס מסירה וחלון 24 שעות בזמן אמת.
+          כאן מוצגים תמלולי הקלטות קוליות, פענוחי תמונות, מיקומי שטח וזיכרון לקוח מבודד בין עסקי לאישי.
         </p>
       </section>
     );
   }
 
+  const safetyLocked = chat.isHarel || chat.isGroupBlocked;
+
   return (
-    <section className="flex h-full min-w-0 flex-1 flex-col bg-slate-50">
-      {/* Header */}
+    <section className="flex h-full min-w-0 flex-1 flex-col bg-[#F4F6F4]">
+      {/* Chat Header */}
       <div className="flex items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3">
         <div className="flex min-w-0 items-center gap-3">
           <button
@@ -165,80 +240,188 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
 
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h2 className="truncate text-sm font-semibold text-slate-900">
-                {conversation.contactName}
+              <h2 className="truncate font-[family-name:var(--font-display)] text-sm font-semibold text-slate-900">
+                {chat.contactName}
               </h2>
-              <span className="text-xs text-slate-400" aria-hidden="true">
+              <span className="text-xs text-slate-300" aria-hidden="true">
                 ·
               </span>
               <span dir="ltr" className="font-mono text-xs text-slate-500 tabular-nums truncate">
-                {conversation.phone}
+                {chat.displayPhone}
               </span>
             </div>
-            <div className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
-              <Clock
-                className={`h-3.5 w-3.5 shrink-0 ${
-                  conversation.windowOpen ? 'text-emerald-600' : 'text-amber-600'
-                }`}
-                aria-hidden="true"
-              />
-              <span className={conversation.windowOpen ? 'text-emerald-700' : 'text-amber-700'}>
-                {conversation.windowExpiresLabel}
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+              <span className={chat.scope === 'personal' ? 'font-medium text-amber-800' : 'text-slate-600'}>
+                {chat.isMom ? 'מעגל משפחה מבודד' : chat.scope === 'personal' ? 'מעגל אישי מבודד' : 'לקוח ח. סבן (עסקי)'}
               </span>
+              <span aria-hidden="true">·</span>
+              <span className={chat.isMuted ? 'font-medium text-slate-600' : chat.windowOpen ? 'text-emerald-700' : 'text-amber-700'}>
+                {chat.isMuted ? 'נועה מושתקת לשיחה זו' : chat.windowExpiresLabel}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="text-slate-400">{chat.sourceLabel}</span>
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <label htmlFor="conv-status-select" className="sr-only">
-            סטטוס שיחה
-          </label>
-          <select
-            id="conv-status-select"
-            value={conversation.status}
-            onChange={(e) => onStatusChange(e.target.value as ConversationStatus)}
-            className="h-10 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 focus:border-emerald-600 focus:outline-none"
-          >
-            <option value="open">סטטוס: פתוח</option>
-            <option value="pending">סטטוס: ממתין</option>
-            <option value="closed">סטטוס: סגור</option>
-          </select>
+          {!safetyLocked && (
+            <>
+              <button
+                type="button"
+                onClick={onToggleMute}
+                title={chat.isMuted ? 'בטל השתקה זמנית לשיחה' : 'השתקה זמנית לשיחה'}
+                className={`hidden sm:inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  chat.isMuted
+                    ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{chat.isMuted ? 'בטל השתקה' : 'השתק שיחה'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onHandoffToRami}
+                className="hidden md:inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <UserCheck className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                <span>העבר לראמי</span>
+              </button>
+            </>
+          )}
+
+          {chat.conversationId && (
+            <>
+              <label htmlFor="conv-status-select" className="sr-only">
+                סטטוס שיחה
+              </label>
+              <select
+                id="conv-status-select"
+                value={chat.conversationStatus}
+                onChange={(e) => onStatusChange(e.target.value as ConversationStatus)}
+                className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:border-emerald-600 focus:outline-none"
+              >
+                <option value="open">פתוח</option>
+                <option value="pending">בטיפול / ממתין</option>
+                <option value="closed">בוצע / סגור</option>
+              </select>
+            </>
+          )}
 
           <button
             type="button"
             onClick={onOpenDetails}
-            aria-label="פרטי שיחה וסטטוס שליחה"
-            className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 xl:hidden whitespace-nowrap shrink-0"
+            aria-label="זיכרון לקוח ופעולות מהירות"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 xl:hidden whitespace-nowrap shrink-0"
           >
             <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
-            <span>פרטים</span>
+            <span>זיכרון</span>
           </button>
         </div>
       </div>
 
+      {/* Highlighted Meeting Context Banner (from Rami's Calendar) */}
+      {bannerEvent && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 border-b px-4 py-2.5 text-xs ${
+            highlightedEvent
+              ? 'border-emerald-200 bg-emerald-50/90 text-emerald-950'
+              : 'border-slate-200 bg-white text-slate-800'
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Calendar className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-semibold text-slate-900">
+                  {highlightedEvent ? 'פגישה מיומן ראמי:' : 'פגישה קרובה ביומן:'} {bannerEvent.title}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums text-slate-700">
+                  {bannerEvent.date} · {bannerEvent.startTime}–{bannerEvent.endTime}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-medium text-emerald-800">
+                  {EVENT_STATUS_LABELS[bannerEvent.status]}
+                </span>
+              </div>
+              {(bannerEvent.location || bannerEvent.notes) && (
+                <p className="mt-0.5 truncate text-[11px] text-slate-600">
+                  {[bannerEvent.location, bannerEvent.notes].filter(Boolean).join(' · ')}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenCalendarTab}
+              className="text-xs font-medium text-emerald-800 underline-offset-2 hover:underline whitespace-nowrap"
+            >
+              פתח ביומן ראמי
+            </button>
+            {highlightedEvent && (
+              <button
+                type="button"
+                onClick={onClearHighlightedEvent}
+                aria-label="סגירת הדגשת פגישה"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-emerald-800 hover:bg-emerald-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Safety lock banner for Harel or blocked groups */}
+      {safetyLocked && (
+        <div
+          role="alert"
+          className="flex items-center gap-2.5 border-b border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-900"
+        >
+          <ShieldAlert className="h-4 w-4 text-red-600 shrink-0" aria-hidden="true" />
+          <span>
+            {chat.isGroupBlocked
+              ? 'חסימת קבוצה הרמטית פעילה (@g.us) — שליחה ומענה אוטומטי חסומים לחלוטין.'
+              : 'חסימת בטיחות פעילה עבור איש קשר זה (הראל) — נועה אינה עונה והשליחה מהקנבס נעולה.'}
+          </span>
+        </div>
+      )}
+
       {/* Message Timeline */}
       <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
         <div className="mx-auto flex max-w-2xl flex-col gap-3">
-          {conversation.messages.length === 0 ? (
+          {messages.length === 0 ? (
             <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
-              <p className="text-sm font-medium text-slate-900">אין עדיין הודעות בשיחה זו</p>
+              <p className="text-sm font-medium text-slate-900">אין עדיין היסטוריית הודעות לשיחה זו</p>
               <p className="mt-1 text-xs text-slate-500">
-                שלח הודעת תבנית מאושרת כדי לפתוח שיחה ראשונית מול הלקוח.
+                ניתן לשלוח הודעה דרך הערוץ הפעיל או תבנית Meta מאושרת, והתור יישמר מיד בזיכרון האישי/עסקי.
               </p>
             </div>
           ) : (
-            conversation.messages.map((msg) => {
+            messages.map((msg) => {
               const isOutbound = msg.direction === 'outbound';
+              const meta = detectMessageKind(msg);
+              const cleanedText = meta.mapsUrl
+                ? msg.text.replace(meta.mapsUrl, '').trim()
+                : msg.text;
+
               return (
                 <div
                   key={msg.id}
                   className={`flex flex-col ${isOutbound ? 'items-start' : 'items-end'}`}
                 >
                   <div
-                    className={`max-w-[85%] rounded-xl px-4 py-3 text-sm leading-relaxed sm:max-w-[75%] ${
-                      isOutbound
-                        ? 'border border-emerald-200/80 bg-emerald-50/70 text-slate-900'
-                        : 'border border-slate-200 bg-white text-slate-900'
+                    className={`max-w-[88%] rounded-xl px-4 py-3 text-sm leading-relaxed sm:max-w-[78%] ${
+                      meta.isSystemMenu
+                        ? 'border border-slate-200 bg-slate-100/90 text-slate-800'
+                        : isOutbound
+                          ? 'border border-emerald-200/90 bg-[#E7F6EC] text-slate-900'
+                          : 'border border-slate-200 bg-white text-slate-900'
                     }`}
                   >
                     {msg.type === 'template' && msg.templateName && (
@@ -248,11 +431,51 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                       </div>
                     )}
 
-                    <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                    {meta.isVoice && (
+                      <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-emerald-800">
+                        <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>תמלול הקלטה קולית (Gemini)</span>
+                      </div>
+                    )}
 
-                    <div className="mt-2 flex items-center justify-end gap-1.5 text-[11px] text-slate-500 tabular-nums">
-                      <span>{msg.timestamp}</span>
-                      {isOutbound && renderStatusIcon(msg.status)}
+                    {meta.isImage && (
+                      <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                        <ImageIcon className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                        <span>פענוח תמונה מהשטח (Gemini)</span>
+                      </div>
+                    )}
+
+                    {cleanedText && (
+                      <p className="whitespace-pre-wrap break-words">{cleanedText}</p>
+                    )}
+
+                    {meta.mapsUrl && (
+                      <a
+                        href={meta.mapsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-50"
+                      >
+                        <span className="inline-flex items-center gap-1.5 truncate">
+                          <MapPin className="h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
+                          <span className="truncate">פתיחת מיקום ב-Google Maps</span>
+                        </span>
+                        <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      </a>
+                    )}
+
+                    <div className="mt-2 flex items-center justify-between gap-3 text-[11px] text-slate-500 tabular-nums">
+                      <span className="text-[10px] text-slate-400">
+                        {msg.origin === 'memory'
+                          ? 'זיכרון נועה'
+                          : isOutbound
+                            ? 'נועה / צוות'
+                            : chat.contactName}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span>{msg.timestamp}</span>
+                        {isOutbound && renderStatusIcon(msg.status)}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -291,7 +514,7 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
               <button
                 type="button"
                 onClick={() => setComposerMode('text')}
-                disabled={!conversation.windowOpen}
+                disabled={!canSendFreeText || safetyLocked}
                 className={`min-h-8 rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   composerMode === 'text'
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -303,21 +526,50 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
               <button
                 type="button"
                 onClick={() => setComposerMode('template')}
+                disabled={safetyLocked}
                 className={`min-h-8 rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   composerMode === 'template'
                     ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    : 'text-slate-600 hover:text-slate-900 disabled:opacity-45'
                 }`}
               >
                 תבנית Meta מאושרת
               </button>
             </div>
 
-            {!conversation.windowOpen && (
-              <span className="text-xs text-amber-700">
-                חלון 24 השעות סגור — ניתן לשלוח תבנית מאושרת בלבד
-              </span>
-            )}
+            <div className="flex items-center gap-2 text-xs">
+              <span className="text-slate-500">ערוץ שליחה:</span>
+              <div className="inline-flex rounded-lg bg-slate-100 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => onDeliveryChannelChange('meta')}
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    deliveryChannel === 'meta'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Cloud API
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDeliveryChannelChange('bridge')}
+                  disabled={!bridgeReachable}
+                  title={
+                    bridgeReachable
+                      ? 'שליחה ישירה דרך שרת noa_server_2.mjs המקומי'
+                      : 'שרת מקומי לא מחובר כרגע'
+                  }
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    deliveryChannel === 'bridge'
+                      ? 'bg-white text-emerald-800 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 disabled:opacity-40'
+                  }`}
+                >
+                  שרת מקומי
+                </button>
+              </div>
+            </div>
           </div>
 
           {composerMode === 'text' ? (
@@ -325,6 +577,7 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
               <textarea
                 rows={2}
                 value={draftText}
+                disabled={safetyLocked}
                 onChange={(e) => setDraftText(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
@@ -332,13 +585,17 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                     void handleSubmitText(e);
                   }
                 }}
-                placeholder="כתוב הודעת WhatsApp... (Enter לשליחה, Shift+Enter לשורה חדשה)"
+                placeholder={
+                  safetyLocked
+                    ? 'השליחה חסומה מטעמי בטיחות'
+                    : 'כתוב הודעת WhatsApp... (Enter לשליחה, Shift+Enter לשורה חדשה)'
+                }
                 aria-label="תוכן הודעה לשליחה"
-                className="min-h-[44px] flex-1 resize-none rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:bg-white focus:outline-none"
+                className="min-h-[44px] flex-1 resize-none rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:bg-white focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
               />
               <button
                 type="submit"
-                disabled={!draftText.trim() || isSending}
+                disabled={!draftText.trim() || isSending || safetyLocked}
                 className="inline-flex h-11 items-center gap-2 rounded-lg bg-emerald-600 px-4 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 <Send className="h-4 w-4" aria-hidden="true" />
@@ -437,7 +694,7 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                   </p>
                   <button
                     type="submit"
-                    disabled={isSending}
+                    disabled={isSending || safetyLocked}
                     className="inline-flex h-10 items-center gap-2 rounded-lg bg-emerald-600 px-4 text-xs font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
                     <Send className="h-3.5 w-3.5" aria-hidden="true" />

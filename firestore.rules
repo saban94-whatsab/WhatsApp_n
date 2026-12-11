@@ -443,13 +443,15 @@ service cloud.firestore {
           'lastIntent',
           'sharedLocation',
           'lastSeenAt',
-          'messageCount'
+          'messageCount',
+          'isMuted'
         ])
         && state.stage is string && state.stage.size() <= 64
         && state.lastIntent is string && state.lastIntent.size() <= 120
         && (state.sharedLocation == null || state.sharedLocation is map)
         && state.lastSeenAt is string && state.lastSeenAt.size() <= 64
-        && state.messageCount is int && state.messageCount >= 0 && state.messageCount <= 1000000;
+        && state.messageCount is int && state.messageCount >= 0 && state.messageCount <= 1000000
+        && (!('isMuted' in state) || state.isMuted is bool);
     }
 
     function isValidWhatsappContact(data, phoneKey) {
@@ -524,6 +526,170 @@ service cloud.firestore {
         );
 
       allow delete: if isValidId(phoneKey) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    function isValidCalendarEvent(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'calendarEmail',
+        'title',
+        'date',
+        'startTime',
+        'endTime',
+        'contactName',
+        'contactPhoneKey',
+        'conversationId',
+        'location',
+        'notes',
+        'scope',
+        'status',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'calendarEmail',
+        'title',
+        'date',
+        'startTime',
+        'endTime',
+        'contactName',
+        'contactPhoneKey',
+        'conversationId',
+        'location',
+        'notes',
+        'scope',
+        'status',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.calendarEmail is string && data.calendarEmail.size() >= 3 && data.calendarEmail.size() <= 160
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+      && data.date is string && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+      && data.startTime is string && data.startTime.matches('^[0-9]{2}:[0-9]{2}$')
+      && data.endTime is string && data.endTime.matches('^[0-9]{2}:[0-9]{2}$')
+      && data.contactName is string && data.contactName.size() >= 1 && data.contactName.size() <= 120
+      && data.contactPhoneKey is string && data.contactPhoneKey.size() >= 1 && data.contactPhoneKey.size() <= 128
+      && data.conversationId is string && data.conversationId.size() <= 128
+      && data.location is string && data.location.size() <= 240
+      && data.notes is string && data.notes.size() <= 1500
+      && data.scope is string && data.scope in ['business', 'personal']
+      && data.status is string && data.status in ['scheduled', 'confirmed', 'completed', 'cancelled']
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    match /calendar_events/{eventId} {
+      allow get: if isValidId(eventId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified()
+        && isValidId(eventId)
+        && isValidCalendarEvent(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(eventId)
+        && isValidCalendarEvent(incoming())
+        && (isOwner(existing().ownerId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'date',
+            'startTime',
+            'endTime',
+            'location',
+            'notes',
+            'status',
+            'conversationId',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isValidId(eventId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    function isValidNoaInquiry(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'contactPhoneKey',
+        'conversationId',
+        'contactName',
+        'scope',
+        'category',
+        'summary',
+        'status',
+        'assignee',
+        'dueTime',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'contactPhoneKey',
+        'conversationId',
+        'contactName',
+        'scope',
+        'category',
+        'summary',
+        'status',
+        'assignee',
+        'dueTime',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.contactPhoneKey is string && data.contactPhoneKey.size() >= 1 && data.contactPhoneKey.size() <= 128
+      && data.conversationId is string && data.conversationId.size() <= 128
+      && data.contactName is string && data.contactName.size() >= 1 && data.contactName.size() <= 120
+      && data.scope is string && data.scope in ['business', 'personal']
+      && data.category is string && data.category in ['handoff', 'order', 'task', 'callback']
+      && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 1000
+      && data.status is string && data.status in ['open', 'handed_off', 'done', 'muted']
+      && data.assignee is string && data.assignee.size() <= 80
+      && data.dueTime is string && data.dueTime.size() <= 64
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    match /noa_inquiries/{inquiryId} {
+      allow get: if isValidId(inquiryId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified()
+        && isValidId(inquiryId)
+        && isValidNoaInquiry(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(inquiryId)
+        && isValidNoaInquiry(incoming())
+        && (isOwner(existing().ownerId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'summary',
+            'status',
+            'assignee',
+            'dueTime',
+            'conversationId',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isValidId(inquiryId) && (isOwner(existing().ownerId) || isAdmin());
     }
   }
 }

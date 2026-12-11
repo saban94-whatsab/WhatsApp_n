@@ -1,0 +1,811 @@
+import {
+  Timestamp,
+  collection,
+  doc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import {OperationType, db, handleFirestoreError} from '../firebase';
+import {NoaRoutingConfig} from '../types/noaServer';
+import {
+  BridgeLiveSnapshot,
+  CalendarEventDoc,
+  CalendarEventStatus,
+  ContactMemoryTurn,
+  ContextScope,
+  InquiryCategory,
+  InquiryStatus,
+  NoaInquiryDoc,
+  WhatsappContactMemory,
+} from '../types/noaWorkspace';
+
+export const RAMI_CALENDAR_EMAIL = 'rami.msarwa1@gmail.com';
+const HAREL_FALLBACK_SUFFIX = '505227724';
+
+function sanitizeId(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  return cleaned || `id_${Date.now()}`;
+}
+
+function toMillis(ts: unknown): number {
+  if (ts instanceof Timestamp) return ts.toMillis();
+  if (typeof ts === 'string') {
+    const parsed = Date.parse(ts);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  return 0;
+}
+
+export function normalizePhoneKey(raw: string): string {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  if (value.includes('@g.us')) return '';
+  if (value.startsWith('lid_') || value.includes('@lid')) {
+    const cleaned = value.replace(/@lid$/i, '').replace(/^lid_/i, '').replace(/[^a-zA-Z0-9_-]/g, '');
+    return cleaned ? `lid_${cleaned.slice(0, 96)}` : '';
+  }
+  let digits = value.replace(/[^\d]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('9720')) digits = `972${digits.slice(4)}`;
+  else if (digits.length === 10 && digits.startsWith('05')) digits = `972${digits.slice(1)}`;
+  else if (digits.length === 9 && digits.startsWith('5')) digits = `972${digits}`;
+  else if (digits.startsWith('0') && digits.length >= 9) digits = `972${digits.slice(1)}`;
+  return digits.slice(0, 24);
+}
+
+export function formatDisplayPhone(phoneKeyOrRaw: string): string {
+  const raw = String(phoneKeyOrRaw || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('lid_')) return `@lid:${raw.slice(4, 14)}`;
+  const digits = normalizePhoneKey(raw);
+  if (digits.startsWith('972') && digits.length === 12) {
+    return `0${digits.slice(3, 5)}-${digits.slice(5, 8)}-${digits.slice(8)}`;
+  }
+  return digits ? `+${digits}` : raw;
+}
+
+export function isGroupIdentifier(raw: string): boolean {
+  return String(raw || '').includes('@g.us');
+}
+
+export function isHarelContactKey(
+  raw: string,
+  routingConfig?: NoaRoutingConfig,
+): boolean {
+  const digits = normalizePhoneKey(raw);
+  if (!digits || digits.startsWith('lid_')) return false;
+  if (digits.endsWith(HAREL_FALLBACK_SUFFIX)) return true;
+  const harelList = routingConfig?.harelPhones || [];
+  return harelList.some((h) => {
+    const clean = normalizePhoneKey(h);
+    return clean && (digits === clean || (clean.length >= 9 && digits.endsWith(clean.slice(-9))));
+  });
+}
+
+export function isPersonalContactKey(
+  contact: Partial<WhatsappContactMemory> | null | undefined,
+  phoneKey: string,
+  routingConfig?: NoaRoutingConfig,
+): {isPersonal: boolean; isMom: boolean; isFriend: boolean} {
+  const digits = normalizePhoneKey(phoneKey);
+  const momPhones = routingConfig?.momPhones || [];
+  const friendPhones = (routingConfig?.friendsList || []).map((f) => f.phone);
+
+  const matchList = (list: string[]) =>
+    Boolean(
+      digits &&
+        !digits.startsWith('lid_') &&
+        list.some((item) => {
+          const t = normalizePhoneKey(item);
+          return t && (digits === t || (t.length >= 9 && digits.endsWith(t.slice(-9))));
+        }),
+    );
+
+  const isMom = Boolean(contact?.identity?.isMom || matchList(momPhones));
+  const isFriend = Boolean(contact?.identity?.isFriend || matchList(friendPhones));
+  const role = contact?.identity?.role;
+  const tier = String(contact?.identity?.tier || '').toUpperCase();
+  const isPersonal =
+    isMom ||
+    isFriend ||
+    role === 'family' ||
+    role === 'friend' ||
+    tier === 'FAMILY_CORE' ||
+    tier === 'PERSONAL_FRIENDS';
+
+  return {isPersonal, isMom, isFriend};
+}
+
+function normalizeContactDoc(
+  id: string,
+  data: Record<string, unknown>,
+  source: 'firestore' | 'bridge',
+): WhatsappContactMemory {
+  const identityRaw = (data.identity && typeof data.identity === 'object' ? data.identity : {}) as Record<string, unknown>;
+  const bizRaw = (data.business_context && typeof data.business_context === 'object' ? data.business_context : {}) as Record<string, unknown>;
+  const personalRaw = (data.personal_context && typeof data.personal_context === 'object' ? data.personal_context : {}) as Record<string, unknown>;
+  const stateRaw = (data.conversation_state && typeof data.conversation_state === 'object' ? data.conversation_state : {}) as Record<string, unknown>;
+
+  const phoneKey = String(data.phoneKey || identityRaw.phoneKey || id);
+  const rawIdentifiers = Array.isArray(data.rawIdentifiers)
+    ? data.rawIdentifiers.map((v) => String(v))
+    : Array.isArray(identityRaw.rawIdentifiers)
+      ? identityRaw.rawIdentifiers.map((v) => String(v))
+      : [];
+
+  const recentTurns: ContactMemoryTurn[] = Array.isArray(data.recent_turns)
+    ? data.recent_turns
+        .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+        .map((t) => ({
+          role: t.role === 'assistant' ? 'assistant' : 'user',
+          text: String(t.text || ''),
+          mediaSummary: typeof t.mediaSummary === 'string' ? t.mediaSummary : '',
+          timestamp: String(t.timestamp || ''),
+        }))
+    : [];
+
+  const sharedLocRaw = stateRaw.sharedLocation && typeof stateRaw.sharedLocation === 'object'
+    ? (stateRaw.sharedLocation as Record<string, unknown>)
+    : null;
+
+  return {
+    phoneKey,
+    ownerId: typeof data.ownerId === 'string' ? data.ownerId : undefined,
+    rawIdentifiers,
+    identity: {
+      phoneKey,
+      rawIdentifiers,
+      displayName: String(identityRaw.displayName || ''),
+      role: (['business', 'family', 'friend', 'owner', 'blocked', 'unknown'].includes(
+        String(identityRaw.role || ''),
+      )
+        ? String(identityRaw.role)
+        : 'unknown') as WhatsappContactMemory['identity']['role'],
+      tier: String(identityRaw.tier || ''),
+      isMom: Boolean(identityRaw.isMom),
+      isFriend: Boolean(identityRaw.isFriend),
+      isHarel: Boolean(identityRaw.isHarel),
+    },
+    business_context: {
+      customerNo: String(bizRaw.customerNo || ''),
+      companyName: String(bizRaw.companyName || ''),
+      sites: Array.isArray(bizRaw.sites) ? bizRaw.sites.map((s) => String(s)) : [],
+      defaultUnloading: String(bizRaw.defaultUnloading || ''),
+      preferredBranch: String(bizRaw.preferredBranch || ''),
+      openOrdersSummary: String(bizRaw.openOrdersSummary || ''),
+      lastOrderAt: String(bizRaw.lastOrderAt || ''),
+    },
+    personal_context: {
+      relationshipNotes: String(personalRaw.relationshipNotes || ''),
+      preferences: String(personalRaw.preferences || ''),
+      toneRules: String(personalRaw.toneRules || ''),
+      lastPersonalNoteAt: String(personalRaw.lastPersonalNoteAt || ''),
+    },
+    conversation_state: {
+      stage: String(stateRaw.stage || 'ROOT'),
+      lastIntent: String(stateRaw.lastIntent || ''),
+      sharedLocation: sharedLocRaw
+        ? {
+            lat: typeof sharedLocRaw.lat === 'number' ? sharedLocRaw.lat : undefined,
+            lng: typeof sharedLocRaw.lng === 'number' ? sharedLocRaw.lng : undefined,
+            address: typeof sharedLocRaw.address === 'string' ? sharedLocRaw.address : undefined,
+            mapsUrl: typeof sharedLocRaw.mapsUrl === 'string' ? sharedLocRaw.mapsUrl : undefined,
+            summary: typeof sharedLocRaw.summary === 'string' ? sharedLocRaw.summary : undefined,
+            updatedAt: typeof sharedLocRaw.updatedAt === 'string' ? sharedLocRaw.updatedAt : undefined,
+          }
+        : null,
+      lastSeenAt: String(stateRaw.lastSeenAt || ''),
+      messageCount: Number(stateRaw.messageCount || recentTurns.length || 0),
+      isMuted: Boolean(stateRaw.isMuted),
+    },
+    recent_turns: recentTurns,
+    updatedAtMs:
+      toMillis(data.updatedAt) ||
+      toMillis(stateRaw.lastSeenAt) ||
+      (recentTurns.length > 0 ? toMillis(recentTurns[recentTurns.length - 1].timestamp) : 0),
+    source,
+  };
+}
+
+export function subscribeWhatsappContacts(
+  uid: string,
+  isAdminUser: boolean,
+  onData: (contacts: WhatsappContactMemory[]) => void,
+  onError: (err: Error) => void,
+): () => void {
+  const path = 'whatsapp_contacts';
+  const q = isAdminUser
+    ? query(collection(db, path), limit(100))
+    : query(collection(db, path), where('ownerId', '==', uid), limit(100));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items = snapshot.docs
+        .map((d) => normalizeContactDoc(d.id, d.data() as Record<string, unknown>, 'firestore'))
+        .filter((c) => !isGroupIdentifier(c.phoneKey));
+      items.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    },
+  );
+}
+
+export async function upsertWhatsappContactState(params: {
+  uid: string;
+  phoneKey: string;
+  existing?: WhatsappContactMemory | null;
+  displayName?: string;
+  scope: ContextScope;
+  isMom?: boolean;
+  isFriend?: boolean;
+  isHarel?: boolean;
+  isMuted?: boolean;
+  appendTurn?: ContactMemoryTurn;
+  businessPatch?: Partial<WhatsappContactMemory['business_context']>;
+  personalPatch?: Partial<WhatsappContactMemory['personal_context']>;
+}): Promise<void> {
+  const safePhoneKey = sanitizeId(normalizePhoneKey(params.phoneKey) || params.phoneKey);
+  if (!safePhoneKey) return;
+  const path = `whatsapp_contacts/${safePhoneKey}`;
+  const nowIso = new Date().toISOString();
+  const base = params.existing;
+
+  const isPersonal = params.scope === 'personal' || Boolean(params.isMom || params.isFriend);
+  const role: WhatsappContactMemory['identity']['role'] = params.isHarel
+    ? 'blocked'
+    : params.isMom
+      ? 'family'
+      : params.isFriend
+        ? 'friend'
+        : isPersonal
+          ? 'family'
+          : 'business';
+
+  const nextRawIds = Array.from(
+    new Set([...(base?.rawIdentifiers || []), params.phoneKey, safePhoneKey].filter(Boolean)),
+  ).slice(0, 25);
+
+  const nextTurns = [...(base?.recent_turns || [])];
+  if (params.appendTurn && params.appendTurn.text.trim()) {
+    nextTurns.push({
+      role: params.appendTurn.role,
+      text: params.appendTurn.text.slice(0, 1200),
+      mediaSummary: (params.appendTurn.mediaSummary || '').slice(0, 240),
+      timestamp: params.appendTurn.timestamp || nowIso,
+    });
+  }
+  const cappedTurns = nextTurns.slice(-30);
+
+  // Strict isolation: never mutate business_context for personal contacts or vice versa
+  const businessContext = isPersonal
+    ? {
+        customerNo: '',
+        companyName: '',
+        sites: [],
+        defaultUnloading: '',
+        preferredBranch: '',
+        openOrdersSummary: '',
+        lastOrderAt: '',
+      }
+    : {
+        customerNo: (params.businessPatch?.customerNo ?? base?.business_context.customerNo ?? '').slice(0, 64),
+        companyName: (params.businessPatch?.companyName ?? base?.business_context.companyName ?? '').slice(0, 160),
+        sites: (params.businessPatch?.sites ?? base?.business_context.sites ?? []).slice(0, 30),
+        defaultUnloading: (params.businessPatch?.defaultUnloading ?? base?.business_context.defaultUnloading ?? '').slice(0, 64),
+        preferredBranch: (params.businessPatch?.preferredBranch ?? base?.business_context.preferredBranch ?? '').slice(0, 120),
+        openOrdersSummary: (params.businessPatch?.openOrdersSummary ?? base?.business_context.openOrdersSummary ?? '').slice(0, 1500),
+        lastOrderAt: (params.businessPatch?.lastOrderAt ?? base?.business_context.lastOrderAt ?? '').slice(0, 64),
+      };
+
+  const personalContext = isPersonal
+    ? {
+        relationshipNotes: (params.personalPatch?.relationshipNotes ?? base?.personal_context.relationshipNotes ?? '').slice(0, 1500),
+        preferences: (params.personalPatch?.preferences ?? base?.personal_context.preferences ?? '').slice(0, 1000),
+        toneRules: (params.personalPatch?.toneRules ?? base?.personal_context.toneRules ?? '').slice(0, 600),
+        lastPersonalNoteAt: (params.personalPatch?.lastPersonalNoteAt ?? (params.personalPatch ? nowIso : base?.personal_context.lastPersonalNoteAt ?? '')).slice(0, 64),
+      }
+    : {
+        relationshipNotes: '',
+        preferences: '',
+        toneRules: '',
+        lastPersonalNoteAt: '',
+      };
+
+  const nextPayload = {
+    rawIdentifiers: nextRawIds,
+    identity: {
+      phoneKey: safePhoneKey,
+      rawIdentifiers: nextRawIds,
+      displayName: (params.displayName || base?.identity.displayName || formatDisplayPhone(safePhoneKey)).slice(0, 120),
+      role,
+      tier: (
+        base?.identity.tier ||
+        (params.isMom ? 'FAMILY_CORE' : params.isFriend ? 'PERSONAL_FRIENDS' : 'BUSINESS')
+      ).slice(0, 64),
+      isMom: Boolean(params.isMom ?? base?.identity.isMom),
+      isFriend: Boolean(params.isFriend ?? base?.identity.isFriend),
+      isHarel: Boolean(params.isHarel ?? base?.identity.isHarel),
+    },
+    business_context: businessContext,
+    personal_context: personalContext,
+    conversation_state: {
+      stage: (base?.conversation_state.stage || (isPersonal ? 'PERSONAL' : 'ROOT')).slice(0, 64),
+      lastIntent: (base?.conversation_state.lastIntent || '').slice(0, 120),
+      sharedLocation: isPersonal ? null : base?.conversation_state.sharedLocation || null,
+      lastSeenAt: nowIso,
+      messageCount: Math.max(base?.conversation_state.messageCount || 0, cappedTurns.length),
+      isMuted: typeof params.isMuted === 'boolean' ? params.isMuted : Boolean(base?.conversation_state.isMuted),
+    },
+    recent_turns: cappedTurns,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const ref = doc(db, 'whatsapp_contacts', safePhoneKey);
+    if (base && base.source === 'firestore') {
+      await updateDoc(ref, nextPayload);
+    } else {
+      await setDoc(ref, {
+        ownerId: base?.ownerId || params.uid,
+        phoneKey: safePhoneKey,
+        ...nextPayload,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export function subscribeCalendarEvents(
+  uid: string,
+  isAdminUser: boolean,
+  onData: (events: CalendarEventDoc[]) => void,
+  onError: (err: Error) => void,
+): () => void {
+  const path = 'calendar_events';
+  const q = isAdminUser
+    ? query(collection(db, path), limit(100))
+    : query(collection(db, path), where('ownerId', '==', uid), limit(100));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: CalendarEventDoc[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          ownerId: String(data.ownerId || ''),
+          calendarEmail: String(data.calendarEmail || RAMI_CALENDAR_EMAIL),
+          title: String(data.title || ''),
+          date: String(data.date || ''),
+          startTime: String(data.startTime || '09:00'),
+          endTime: String(data.endTime || '09:30'),
+          contactName: String(data.contactName || ''),
+          contactPhoneKey: String(data.contactPhoneKey || ''),
+          conversationId: String(data.conversationId || ''),
+          location: String(data.location || ''),
+          notes: String(data.notes || ''),
+          scope: data.scope === 'personal' ? 'personal' : 'business',
+          status: (['scheduled', 'confirmed', 'completed', 'cancelled'].includes(String(data.status))
+            ? String(data.status)
+            : 'scheduled') as CalendarEventStatus,
+          createdAtMs: toMillis(data.createdAt),
+          updatedAtMs: toMillis(data.updatedAt),
+        };
+      });
+      items.sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`));
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    },
+  );
+}
+
+export async function createCalendarEventInFirestore(params: {
+  uid: string;
+  title: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  contactName: string;
+  contactPhoneKey: string;
+  conversationId?: string;
+  location?: string;
+  notes?: string;
+  scope: ContextScope;
+}): Promise<CalendarEventDoc> {
+  const id = sanitizeId(`cal_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
+  const path = `calendar_events/${id}`;
+  const cleanPhoneKey = normalizePhoneKey(params.contactPhoneKey) || params.contactPhoneKey.trim();
+
+  const docPayload = {
+    ownerId: params.uid,
+    calendarEmail: RAMI_CALENDAR_EMAIL,
+    title: params.title.trim().slice(0, 160),
+    date: params.date,
+    startTime: params.startTime,
+    endTime: params.endTime,
+    contactName: params.contactName.trim().slice(0, 120) || formatDisplayPhone(cleanPhoneKey),
+    contactPhoneKey: cleanPhoneKey.slice(0, 128),
+    conversationId: (params.conversationId || '').slice(0, 128),
+    location: (params.location || '').trim().slice(0, 240),
+    notes: (params.notes || '').trim().slice(0, 1500),
+    scope: params.scope,
+    status: 'scheduled' as CalendarEventStatus,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'calendar_events', id), docPayload);
+    const now = Date.now();
+    return {
+      id,
+      ownerId: params.uid,
+      calendarEmail: RAMI_CALENDAR_EMAIL,
+      title: docPayload.title,
+      date: docPayload.date,
+      startTime: docPayload.startTime,
+      endTime: docPayload.endTime,
+      contactName: docPayload.contactName,
+      contactPhoneKey: docPayload.contactPhoneKey,
+      conversationId: docPayload.conversationId,
+      location: docPayload.location,
+      notes: docPayload.notes,
+      scope: docPayload.scope,
+      status: 'scheduled',
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateCalendarEventStatusInFirestore(
+  eventId: string,
+  status: CalendarEventStatus,
+): Promise<void> {
+  const path = `calendar_events/${eventId}`;
+  try {
+    await updateDoc(doc(db, 'calendar_events', eventId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export function subscribeNoaInquiries(
+  uid: string,
+  isAdminUser: boolean,
+  onData: (inquiries: NoaInquiryDoc[]) => void,
+  onError: (err: Error) => void,
+): () => void {
+  const path = 'noa_inquiries';
+  const q = isAdminUser
+    ? query(collection(db, path), limit(100))
+    : query(collection(db, path), where('ownerId', '==', uid), limit(100));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: NoaInquiryDoc[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          ownerId: String(data.ownerId || ''),
+          contactPhoneKey: String(data.contactPhoneKey || ''),
+          conversationId: String(data.conversationId || ''),
+          contactName: String(data.contactName || ''),
+          scope: data.scope === 'personal' ? 'personal' : 'business',
+          category: (['handoff', 'order', 'task', 'callback'].includes(String(data.category))
+            ? String(data.category)
+            : 'handoff') as InquiryCategory,
+          summary: String(data.summary || ''),
+          status: (['open', 'handed_off', 'done', 'muted'].includes(String(data.status))
+            ? String(data.status)
+            : 'open') as InquiryStatus,
+          assignee: String(data.assignee || 'ראמי'),
+          dueTime: String(data.dueTime || ''),
+          createdAtMs: toMillis(data.createdAt),
+          updatedAtMs: toMillis(data.updatedAt),
+          source: 'firestore',
+        };
+      });
+      items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    },
+  );
+}
+
+export async function createNoaInquiryInFirestore(params: {
+  uid: string;
+  contactPhoneKey: string;
+  conversationId?: string;
+  contactName: string;
+  scope: ContextScope;
+  category: InquiryCategory;
+  summary: string;
+  status?: InquiryStatus;
+  assignee?: string;
+  dueTime?: string;
+}): Promise<string> {
+  const id = sanitizeId(`inq_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
+  const path = `noa_inquiries/${id}`;
+  const cleanPhoneKey = normalizePhoneKey(params.contactPhoneKey) || params.contactPhoneKey.trim();
+
+  try {
+    await setDoc(doc(db, 'noa_inquiries', id), {
+      ownerId: params.uid,
+      contactPhoneKey: cleanPhoneKey.slice(0, 128),
+      conversationId: (params.conversationId || '').slice(0, 128),
+      contactName: params.contactName.trim().slice(0, 120) || formatDisplayPhone(cleanPhoneKey),
+      scope: params.scope,
+      category: params.category,
+      summary: params.summary.trim().slice(0, 1000),
+      status: params.status || 'handed_off',
+      assignee: (params.assignee || 'ראמי').slice(0, 80),
+      dueTime: (params.dueTime || '').slice(0, 64),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateNoaInquiryStatusInFirestore(
+  inquiryId: string,
+  status: InquiryStatus,
+): Promise<void> {
+  const path = `noa_inquiries/${inquiryId}`;
+  try {
+    await updateDoc(doc(db, 'noa_inquiries', inquiryId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export function buildGoogleCalendarTemplateUrl(ev: CalendarEventDoc): string {
+  const ymd = ev.date.replace(/-/g, '');
+  const start = `${ev.startTime.replace(':', '')}00`;
+  const end = `${ev.endTime.replace(':', '')}00`;
+  const details = [
+    `איש קשר: ${ev.contactName} (${formatDisplayPhone(ev.contactPhoneKey)})`,
+    ev.notes ? `הקשר: ${ev.notes}` : '',
+    `יומן: ${ev.calendarEmail || RAMI_CALENDAR_EMAIL}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const qs = new URLSearchParams({
+    action: 'TEMPLATE',
+    text: ev.title,
+    dates: `${ymd}T${start}/${ymd}T${end}`,
+    details,
+    location: ev.location || '',
+    add: ev.calendarEmail || RAMI_CALENDAR_EMAIL,
+  });
+  return `https://calendar.google.com/calendar/render?${qs.toString()}`;
+}
+
+export async function fetchLocalBridgeSnapshot(bridgeUrl: string): Promise<BridgeLiveSnapshot> {
+  const checkedAt = new Date().toLocaleTimeString('he-IL', {hour: '2-digit', minute: '2-digit'});
+  const trimmed = String(bridgeUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    return {
+      reachable: false,
+      checkedAt,
+      error: 'לא הוגדרה כתובת שרת מקומי (Bridge URL)',
+      isNoaReady: false,
+      allMuted: false,
+      commandMode: 'unknown',
+      contacts: [],
+      inquiries: [],
+      chatMutes: {},
+    };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3500);
+
+  try {
+    const res = await fetch(`${trimmed}/api/live-snapshot?limit=80`, {
+      signal: controller.signal,
+      headers: {Accept: 'application/json'},
+    });
+
+    if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('השרת המקומי החזיר תשובה שאינה JSON');
+      }
+      const data = (await res.json()) as Record<string, unknown>;
+      const rawContacts = Array.isArray(data.contacts) ? data.contacts : [];
+      const contacts = rawContacts
+        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+        .map((c) => normalizeContactDoc(String(c.phoneKey || ''), c, 'bridge'))
+        .filter((c) => c.phoneKey && !isGroupIdentifier(c.phoneKey));
+
+      const rawInquiries = Array.isArray(data.inquiries) ? data.inquiries : [];
+      const inquiries: NoaInquiryDoc[] = rawInquiries
+        .filter((i): i is Record<string, unknown> => Boolean(i && typeof i === 'object'))
+        .map((i, idx) => ({
+          id: String(i.id || `bridge_inq_${idx}`),
+          ownerId: 'bridge',
+          contactPhoneKey: normalizePhoneKey(String(i.phone || i.phoneKey || '')),
+          conversationId: '',
+          contactName: String(i.contactName || i.name || i.phone || 'פונה'),
+          scope: i.scope === 'personal' ? 'personal' : 'business',
+          category: 'handoff',
+          summary: String(i.summary || i.text || 'פנייה מהשרת המקומי'),
+          status: i.status === 'done' ? 'done' : 'handed_off',
+          assignee: 'ראמי',
+          dueTime: String(i.timestamp || ''),
+          createdAtMs: toMillis(i.timestamp) || Date.now(),
+          updatedAtMs: toMillis(i.timestamp) || Date.now(),
+          source: 'bridge',
+        }));
+
+      return {
+        reachable: true,
+        checkedAt,
+        isNoaReady: Boolean(data.isNoaReady),
+        allMuted: Boolean(data.allMuted),
+        commandMode: String(data.commandMode || 'scheduled'),
+        contacts,
+        inquiries,
+        chatMutes:
+          data.chatMutes && typeof data.chatMutes === 'object'
+            ? (data.chatMutes as Record<string, boolean>)
+            : {},
+      };
+    }
+
+    // Fallback to older noa_server_2.mjs versions that only expose /health + /api/contacts
+    const [healthRes, contactsRes] = await Promise.all([
+      fetch(`${trimmed}/health`, {signal: controller.signal}),
+      fetch(`${trimmed}/api/contacts?limit=80`, {signal: controller.signal}),
+    ]);
+
+    if (!healthRes.ok) {
+      throw new Error(`HTTP ${healthRes.status}`);
+    }
+    const healthJson = (await healthRes.json()) as Record<string, unknown>;
+    let contacts: WhatsappContactMemory[] = [];
+    if (contactsRes.ok) {
+      const cJson = (await contactsRes.json()) as Record<string, unknown>;
+      const list = Array.isArray(cJson.contacts) ? cJson.contacts : [];
+      contacts = list
+        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+        .map((c) => normalizeContactDoc(String(c.phoneKey || ''), c, 'bridge'))
+        .filter((c) => c.phoneKey && !isGroupIdentifier(c.phoneKey));
+    }
+
+    return {
+      reachable: true,
+      checkedAt,
+      isNoaReady: Boolean(healthJson.isNoaReady),
+      allMuted: Boolean(healthJson.allMuted),
+      commandMode: String(healthJson.commandMode || 'scheduled'),
+      contacts,
+      inquiries: [],
+      chatMutes: {},
+    };
+  } catch (err) {
+    const msg =
+      err instanceof Error
+        ? err.name === 'AbortError'
+          ? 'השרת המקומי לא הגיב בזמן (Timeout)'
+          : err.message
+        : 'השרת המקומי לא זמין כעת';
+    return {
+      reachable: false,
+      checkedAt,
+      error: msg,
+      isNoaReady: false,
+      allMuted: false,
+      commandMode: 'offline',
+      contacts: [],
+      inquiries: [],
+      chatMutes: {},
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function sendViaLocalBridge(
+  bridgeUrl: string,
+  phoneKey: string,
+  text: string,
+): Promise<{ok: boolean; error?: string}> {
+  const trimmed = String(bridgeUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return {ok: false, error: 'לא הוגדרה כתובת שרת מקומי'};
+  if (isGroupIdentifier(phoneKey)) {
+    return {ok: false, error: 'חסימת בטיחות: שליחה לקבוצות חסומה הרמטית'};
+  }
+
+  const jid = phoneKey.startsWith('lid_')
+    ? `${phoneKey.slice(4)}@lid`
+    : `${normalizePhoneKey(phoneKey)}@c.us`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(`${trimmed}/api/send`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({jid, text}),
+      signal: controller.signal,
+    });
+    const data = (await res.json().catch(() => ({}))) as {ok?: boolean; error?: string};
+    if (!res.ok || !data.ok) {
+      return {ok: false, error: data.error || `HTTP ${res.status}`};
+    }
+    return {ok: true};
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'שגיאת חיבור לשרת המקומי',
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function toggleChatMuteOnLocalBridge(
+  bridgeUrl: string,
+  phoneKey: string,
+  muted: boolean,
+): Promise<boolean> {
+  const trimmed = String(bridgeUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return false;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4000);
+  try {
+    const res = await fetch(`${trimmed}/api/chat-mute`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({phoneKey, muted}),
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}

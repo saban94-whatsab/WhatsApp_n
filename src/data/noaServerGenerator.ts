@@ -2000,6 +2000,20 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
     notifyRami(\`❤️ *הודעה מאמא (\${phone}):*\\n"\${text}"\`).catch(() => {});
   }
 
+  const chatMutesMap = (agentState.chatMutes && typeof agentState.chatMutes === 'object') ? agentState.chatMutes : {};
+  if (chatMutesMap[contactDoc.phoneKey] || contactDoc?.conversation_state?.isMuted) {
+    console.log('🔇 [השתקה זמנית לשיחה] מדלג על מענה אוטומטי עבור ' + contactDoc.phoneKey);
+    recordContactTurn(contactDoc, {
+      role: 'user',
+      text,
+      mediaSummary: intakeMeta?.parsedLocations?.length ? 'מיקום שטח' : '',
+      stage: contactDoc?.conversation_state?.stage || 'MUTED',
+      intent: 'MUTED_INBOUND',
+      sharedLocation: effectiveLocation
+    });
+    return;
+  }
+
   let profile = isPersonalOnlyContact(contactDoc)
     ? {
         found: true,
@@ -2338,6 +2352,45 @@ app.get('/api/unmute', (_req, res) => {
   saveAgentState();
   console.log('🔊 בוטלה השתקה דרך /api/unmute — נועה פעילה.');
   res.json({ ok: true, allMuted: false, commandMode: agentState.commandMode });
+});
+
+app.post('/api/chat-mute', (req, res) => {
+  const rawKey = String(req.body?.phoneKey || req.body?.phone || '').trim();
+  const phoneKey = resolveCanonicalKeyFromAliases([rawKey]) || normalizeContactPhoneKey(rawKey);
+  if (!phoneKey) return res.status(400).json({ ok: false, error: 'invalid_phone_key' });
+  const muted = Boolean(req.body?.muted);
+  if (!agentState.chatMutes || typeof agentState.chatMutes !== 'object') {
+    agentState.chatMutes = {};
+  }
+  if (muted) {
+    agentState.chatMutes[phoneKey] = true;
+  } else {
+    delete agentState.chatMutes[phoneKey];
+  }
+  saveAgentState();
+  const existing = readContactMemoryDisk(phoneKey);
+  if (existing) {
+    existing.conversation_state = { ...(existing.conversation_state || {}), isMuted: muted };
+    saveContactMemory(existing, { syncCloud: true });
+  }
+  return res.json({ ok: true, phoneKey, muted, chatMutes: agentState.chatMutes });
+});
+
+app.get('/api/live-snapshot', (req, res) => {
+  const limit = Math.min(200, Math.max(1, Number(req.query?.limit || 80)));
+  const contacts = listAllLocalContacts(limit);
+  const chatMutes = (agentState.chatMutes && typeof agentState.chatMutes === 'object') ? agentState.chatMutes : {};
+  const inquiries = Array.isArray(agentState.customerInquiries) ? agentState.customerInquiries : [];
+  return res.json({
+    ok: true,
+    isNoaReady,
+    allMuted: Boolean(agentState.allMuted),
+    commandMode: agentState.commandMode,
+    chatMutes,
+    contacts,
+    inquiries,
+    tasks: Array.isArray(noaTasks) ? noaTasks : []
+  });
 });
 
 app.post('/api/reload-config', async (_req, res) => {

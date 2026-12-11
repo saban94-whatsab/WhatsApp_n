@@ -1,15 +1,17 @@
 import {User, onAuthStateChanged, signOut} from 'firebase/auth';
-import {LogOut, Plus} from 'lucide-react';
-import React, {useEffect, useMemo, useState} from 'react';
+import {AlertCircle, LogOut, Plus} from 'lucide-react';
+import React, {useCallback, useEffect, useMemo, useState} from 'react';
 import {AuthGate} from './components/AuthGate';
 import {CloudApiSettingsView} from './components/CloudApiSettingsView';
 import {ContactDetailsPanel} from './components/ContactDetailsPanel';
 import {ConversationList} from './components/ConversationList';
-import {MessageThread} from './components/MessageThread';
+import {LiveInquiriesTasksView} from './components/LiveInquiriesTasksView';
+import {MessageThread, UnifiedTimelineMessage} from './components/MessageThread';
 import {NewConversationModal} from './components/NewConversationModal';
 import {NoaServerStudioView} from './components/NoaServerStudioView';
 import {OfflineIndicator} from './components/OfflineIndicator';
 import {PWAInstallButton} from './components/PWAInstallButton';
+import {RamiCalendarView} from './components/RamiCalendarView';
 import {TemplatesView} from './components/TemplatesView';
 import {APPROVED_TEMPLATES} from './data/initialData';
 import {DEFAULT_NOA_SERVER_CONFIG} from './data/noaServerDefaults';
@@ -31,22 +33,59 @@ import {
   updateConversationNotesInFirestore,
   updateConversationStatusInFirestore,
 } from './services/firestoreWhatsApp';
+import {
+  createCalendarEventInFirestore,
+  createNoaInquiryInFirestore,
+  fetchLocalBridgeSnapshot,
+  formatDisplayPhone,
+  isGroupIdentifier,
+  isHarelContactKey,
+  isPersonalContactKey,
+  normalizePhoneKey,
+  sendViaLocalBridge,
+  subscribeCalendarEvents,
+  subscribeNoaInquiries,
+  subscribeWhatsappContacts,
+  toggleChatMuteOnLocalBridge,
+  updateCalendarEventStatusInFirestore,
+  updateNoaInquiryStatusInFirestore,
+  upsertWhatsappContactState,
+} from './services/firestoreWorkspace';
 import {fetchCloudApiHealth, fetchMetaTemplates, sendWhatsAppMessage} from './services/whatsappApi';
+import {NoaServerConfig, NoaTaskItem} from './types/noaServer';
+import {
+  BridgeLiveSnapshot,
+  CalendarEventDoc,
+  CalendarEventStatus,
+  ContextScope,
+  InquiryCategory,
+  InquiryStatus,
+  NoaInquiryDoc,
+  UnifiedChatFilter,
+  UnifiedChatSummary,
+  WhatsappContactMemory,
+} from './types/noaWorkspace';
 import {
   CloudApiHealth,
   ConversationStatus,
   DeliveryLogEntry,
-  WhatsAppConversation,
   WhatsAppMessage,
   WhatsAppTemplate,
 } from './types/whatsapp';
-import {NoaServerConfig} from './types/noaServer';
 
-type ActiveTab = 'inbox' | 'templates' | 'studio' | 'settings';
+type ActiveTab = 'inbox' | 'inquiries' | 'calendar' | 'studio' | 'settings';
 
 function formatNowTime(): string {
   const now = new Date();
   return now.toLocaleTimeString('he-IL', {hour: '2-digit', minute: '2-digit'});
+}
+
+function formatShortTime(isoOrLabel: string): string {
+  if (!isoOrLabel) return '';
+  if (/^\d{1,2}:\d{2}$/.test(isoOrLabel.trim())) return isoOrLabel.trim();
+  const parsed = new Date(isoOrLabel);
+  if (Number.isNaN(parsed.getTime())) return isoOrLabel.slice(0, 16);
+  return parsed.toLocaleTimeString('he-IL', {hour: '2-digit', minute: '2-digit'});
 }
 
 function interpolateTemplate(template: WhatsAppTemplate, params: string[]): string {
@@ -57,20 +96,43 @@ function interpolateTemplate(template: WhatsAppTemplate, params: string[]): stri
   return text;
 }
 
+const EMPTY_BRIDGE_SNAPSHOT: BridgeLiveSnapshot = {
+  reachable: false,
+  checkedAt: '',
+  isNoaReady: false,
+  allMuted: false,
+  commandMode: 'unknown',
+  contacts: [],
+  inquiries: [],
+  chatMutes: {},
+};
+
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
-  const [firestoreError, setFirestoreError] = useState<Error | null>(null);
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('inbox');
+  const [settingsSubTab, setSettingsSubTab] = useState<'api' | 'templates'>('api');
+
   const [conversations, setConversations] = useState<ConversationSummaryDoc[]>([]);
   const [loadingConversations, setLoadingConversations] = useState(true);
-  const [selectedId, setSelectedId] = useState<string>('');
+  const [whatsappContacts, setWhatsappContacts] = useState<WhatsappContactMemory[]>([]);
+  const [calendarEvents, setCalendarEvents] = useState<CalendarEventDoc[]>([]);
+  const [loadingCalendar, setLoadingCalendar] = useState(true);
+  const [noaInquiries, setNoaInquiries] = useState<NoaInquiryDoc[]>([]);
+
+  const [bridgeSnapshot, setBridgeSnapshot] = useState<BridgeLiveSnapshot>(EMPTY_BRIDGE_SNAPSHOT);
+  const [isRefreshingBridge, setIsRefreshingBridge] = useState(false);
+  const [deliveryChannel, setDeliveryChannel] = useState<'meta' | 'bridge'>('meta');
+
+  const [selectedChatKey, setSelectedChatKey] = useState<string>('');
+  const [highlightedEvent, setHighlightedEvent] = useState<CalendarEventDoc | null>(null);
   const [activeMessages, setActiveMessages] = useState<WhatsAppMessage[]>([]);
   const [activeLogs, setActiveLogs] = useState<DeliveryLogEntry[]>([]);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | ConversationStatus>('all');
+  const [chatFilter, setChatFilter] = useState<UnifiedChatFilter>('all');
   const [mobileShowThread, setMobileShowThread] = useState(false);
   const [mobileDetailsOpen, setMobileDetailsOpen] = useState(false);
   const [isSending, setIsSending] = useState(false);
@@ -100,7 +162,11 @@ export default function App() {
       setAuthReady(true);
       if (!currentUser) {
         setConversations([]);
-        setSelectedId('');
+        setWhatsappContacts([]);
+        setCalendarEvents([]);
+        setNoaInquiries([]);
+        setSelectedChatKey('');
+        setHighlightedEvent(null);
         setActiveMessages([]);
         setActiveLogs([]);
       }
@@ -133,32 +199,298 @@ export default function App() {
     user?.emailVerified && user?.email === 'saban94.ituran@gmail.com',
   );
 
-  // Real-time Firestore listener for conversations list
+  // Real-time Firestore listener: conversations
   useEffect(() => {
     if (!authReady || !uid) return;
     setLoadingConversations(true);
-    const unsubscribe = subscribeConversations(
+    return subscribeConversations(
       uid,
       isAdminUser,
       (items) => {
         setConversations(items);
         setLoadingConversations(false);
-        setSelectedId((prev) => {
-          if (prev && items.some((i) => i.id === prev)) return prev;
-          return items[0]?.id || '';
-        });
       },
-      (err) => {
+      () => {
         setLoadingConversations(false);
-        setFirestoreError(err);
+        setSyncWarning('שגיאה חלקית בסנכרון שיחות מ-Firestore — ניתן להמשיך לעבוד ולרענן.');
       },
     );
-    return unsubscribe;
   }, [authReady, uid, isAdminUser]);
 
-  // Real-time Firestore listeners for active conversation messages & logs
+  // Real-time Firestore listener: whatsapp_contacts (Contact Memory Engine)
   useEffect(() => {
-    if (!authReady || !uid || !selectedId) {
+    if (!authReady || !uid) return;
+    return subscribeWhatsappContacts(
+      uid,
+      isAdminUser,
+      (contacts) => setWhatsappContacts(contacts),
+      () => {
+        setSyncWarning('לא ניתן להאזין כעת ל-whatsapp_contacts ב-Firestore — מציג נתונים זמינים.');
+      },
+    );
+  }, [authReady, uid, isAdminUser]);
+
+  // Real-time Firestore listener: calendar_events (Rami online calendar)
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    setLoadingCalendar(true);
+    return subscribeCalendarEvents(
+      uid,
+      isAdminUser,
+      (events) => {
+        setCalendarEvents(events);
+        setLoadingCalendar(false);
+      },
+      () => {
+        setLoadingCalendar(false);
+        setSyncWarning('לא ניתן לסנכרן את יומן ראמי מ-Firestore כרגע — בדוק חיבור והרשאות.');
+      },
+    );
+  }, [authReady, uid, isAdminUser]);
+
+  // Real-time Firestore listener: noa_inquiries
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    return subscribeNoaInquiries(
+      uid,
+      isAdminUser,
+      (items) => setNoaInquiries(items),
+      () => {
+        setSyncWarning('סנכרון פניות חיות מ-Firestore הושהה זמנית.');
+      },
+    );
+  }, [authReady, uid, isAdminUser]);
+
+  // Real-time Firestore listener: dynamic Noa server config
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    return subscribeNoaServerConfig(
+      uid,
+      isAdminUser,
+      ({config, existsInDb, docId}) => {
+        setNoaConfig(config);
+        setNoaConfigExistsInDb(existsInDb);
+        setNoaConfigDocId(docId);
+      },
+      () => {
+        setSyncWarning('הגדרות שרת נועה נטענו מערכי ברירת מחדל זמנית.');
+      },
+    );
+  }, [authReady, uid, isAdminUser]);
+
+  // Safe local bridge polling fallback when bridgeUrl is configured
+  const refreshBridge = useCallback(async () => {
+    const url = noaConfig.bridgeUrl?.trim();
+    if (!url) {
+      setBridgeSnapshot(EMPTY_BRIDGE_SNAPSHOT);
+      return;
+    }
+    setIsRefreshingBridge(true);
+    const snap = await fetchLocalBridgeSnapshot(url);
+    setBridgeSnapshot(snap);
+    setIsRefreshingBridge(false);
+  }, [noaConfig.bridgeUrl]);
+
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    void refreshBridge();
+    if (!noaConfig.bridgeUrl?.trim()) return;
+    const timer = setInterval(() => {
+      void refreshBridge();
+    }, 20000);
+    return () => clearInterval(timer);
+  }, [authReady, uid, noaConfig.bridgeUrl, refreshBridge]);
+
+  // Merged live inquiries (Firestore + local bridge fallback)
+  const mergedInquiries = useMemo(() => {
+    const byKey = new Map<string, NoaInquiryDoc>();
+    for (const item of noaInquiries) {
+      byKey.set(item.id, item);
+    }
+    for (const bItem of bridgeSnapshot.inquiries) {
+      if (!byKey.has(bItem.id)) {
+        byKey.set(bItem.id, bItem);
+      }
+    }
+    return Array.from(byKey.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  }, [noaInquiries, bridgeSnapshot.inquiries]);
+
+  // Merged Contact Memory Map (Firestore takes precedence, bridge enriches)
+  const contactMemoryByPhoneKey = useMemo(() => {
+    const map = new Map<string, WhatsappContactMemory>();
+    for (const c of bridgeSnapshot.contacts) {
+      if (c.phoneKey && !isGroupIdentifier(c.phoneKey)) {
+        map.set(c.phoneKey, c);
+      }
+    }
+    for (const c of whatsappContacts) {
+      if (c.phoneKey && !isGroupIdentifier(c.phoneKey)) {
+        map.set(c.phoneKey, c);
+      }
+    }
+    return map;
+  }, [whatsappContacts, bridgeSnapshot.contacts]);
+
+  // Unified Chats combining Firestore conversations + whatsapp_contacts + bridge contacts
+  const unifiedChats: UnifiedChatSummary[] = useMemo(() => {
+    const convByPhoneKey = new Map<string, ConversationSummaryDoc>();
+    for (const conv of conversations) {
+      if (isGroupIdentifier(conv.phone)) continue;
+      const pk = normalizePhoneKey(conv.phone) || conv.id;
+      if (!convByPhoneKey.has(pk)) {
+        convByPhoneKey.set(pk, conv);
+      }
+    }
+
+    const allKeys = new Set<string>([
+      ...convByPhoneKey.keys(),
+      ...contactMemoryByPhoneKey.keys(),
+    ]);
+
+    const today = new Date().toISOString().slice(0, 10);
+    const list: UnifiedChatSummary[] = [];
+
+    for (const key of allKeys) {
+      if (!key || isGroupIdentifier(key)) continue;
+      const conv = convByPhoneKey.get(key) || null;
+      const mem = contactMemoryByPhoneKey.get(key) || null;
+      const phoneKey = mem?.phoneKey || normalizePhoneKey(conv?.phone || key) || key;
+
+      const isHarel = Boolean(
+        mem?.identity.isHarel || isHarelContactKey(phoneKey, noaConfig.routingConfig),
+      );
+      const personalInfo = isPersonalContactKey(mem, phoneKey, noaConfig.routingConfig);
+      const scope: ContextScope = personalInfo.isPersonal ? 'personal' : 'business';
+
+      const contactInquiries = mergedInquiries.filter(
+        (inq) =>
+          inq.contactPhoneKey === phoneKey ||
+          (conv && inq.conversationId && inq.conversationId === conv.id),
+      );
+      const openInq = contactInquiries.find(
+        (inq) => inq.status === 'handed_off' || inq.status === 'open',
+      );
+      const latestInq = openInq || contactInquiries[0] || null;
+
+      const isMuted = Boolean(
+        mem?.conversation_state.isMuted ||
+          bridgeSnapshot.chatMutes[phoneKey] ||
+          latestInq?.status === 'muted',
+      );
+
+      const lastTurn = mem?.recent_turns[mem.recent_turns.length - 1] || null;
+      const previewText =
+        conv?.lastMessagePreview || lastTurn?.text || '';
+      const lastAt =
+        conv?.lastMessageAt || (lastTurn?.timestamp ? formatShortTime(lastTurn.timestamp) : '');
+
+      const allTurnText = [
+        previewText,
+        ...(mem?.recent_turns || []).map((t) => `${t.text} ${t.mediaSummary || ''}`),
+      ].join(' ');
+
+      const hasVoice = /🎤|\[תמלול|הקלטה קולית/i.test(allTurnText);
+      const hasImage = /🖼️|\[פענוח תמונה/i.test(allTurnText);
+      const hasLocation = Boolean(
+        (!personalInfo.isPersonal && mem?.conversation_state.sharedLocation?.mapsUrl) ||
+          /maps\.google\.com|google\.com\/maps/i.test(allTurnText),
+      );
+
+      const upcomingMeetingsCount = calendarEvents.filter(
+        (ev) =>
+          (ev.contactPhoneKey === phoneKey || (conv && ev.conversationId === conv.id)) &&
+          (ev.status === 'scheduled' || ev.status === 'confirmed') &&
+          ev.date >= today,
+      ).length;
+
+      const displayName =
+        conv?.contactName ||
+        mem?.identity.displayName ||
+        (!personalInfo.isPersonal && mem?.business_context.companyName) ||
+        formatDisplayPhone(phoneKey);
+
+      const sourceLabel = conv && mem
+        ? 'Firestore + זיכרון'
+        : conv
+          ? 'WhatsApp Cloud'
+          : mem?.source === 'bridge'
+            ? 'שרת מקומי'
+            : 'זיכרון Firestore';
+
+      list.push({
+        key: phoneKey,
+        phoneKey,
+        conversationId: conv?.id || null,
+        contactName: displayName,
+        displayPhone: formatDisplayPhone(conv?.phone || phoneKey),
+        scope,
+        role: isHarel
+          ? 'blocked'
+          : personalInfo.isMom
+            ? 'family'
+            : personalInfo.isFriend
+              ? 'friend'
+              : mem?.identity.role || 'business',
+        isMom: personalInfo.isMom,
+        isFriend: personalInfo.isFriend,
+        isHarel,
+        isGroupBlocked: isGroupIdentifier(phoneKey),
+        isMuted,
+        hasOpenInquiry: Boolean(openInq),
+        inquiryStatus: latestInq?.status || null,
+        conversationStatus: conv?.status || 'open',
+        unreadCount: conv?.unreadCount || 0,
+        windowOpen: conv ? conv.windowOpen : true,
+        windowExpiresLabel: conv?.windowExpiresLabel || 'סנכרון זיכרון חי',
+        lastMessagePreview: previewText,
+        lastMessageAt: lastAt,
+        updatedAtMs: Math.max(conv?.updatedAtMs || 0, mem?.updatedAtMs || 0),
+        hasLocation,
+        hasVoice,
+        hasImage,
+        sourceLabel,
+        contactMemory: mem,
+        upcomingMeetingsCount,
+      });
+    }
+
+    list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    return list;
+  }, [
+    conversations,
+    contactMemoryByPhoneKey,
+    mergedInquiries,
+    bridgeSnapshot.chatMutes,
+    calendarEvents,
+    noaConfig.routingConfig,
+  ]);
+
+  // Keep a valid selected chat whenever list updates
+  useEffect(() => {
+    if (!unifiedChats.length) return;
+    setSelectedChatKey((prev) => {
+      if (prev && unifiedChats.some((c) => c.key === prev)) return prev;
+      return unifiedChats[0].key;
+    });
+  }, [unifiedChats]);
+
+  const activeChat = useMemo(
+    () => unifiedChats.find((c) => c.key === selectedChatKey) || null,
+    [unifiedChats, selectedChatKey],
+  );
+
+  const activeConversationSummary = useMemo(
+    () =>
+      activeChat?.conversationId
+        ? conversations.find((c) => c.id === activeChat.conversationId) || null
+        : null,
+    [activeChat?.conversationId, conversations],
+  );
+
+  // Real-time Firestore listeners for active conversation's messages & logs
+  useEffect(() => {
+    const convId = activeChat?.conversationId;
+    if (!authReady || !uid || !convId) {
       setActiveMessages([]);
       setActiveLogs([]);
       return;
@@ -167,71 +499,98 @@ export default function App() {
     const unsubMessages = subscribeConversationMessages(
       uid,
       isAdminUser,
-      selectedId,
+      convId,
       setActiveMessages,
-      (err) => setFirestoreError(err),
+      () => setSyncWarning('טעינת הודעות שיחה נתקלה בעיכוב זמני.'),
     );
     const unsubLogs = subscribeConversationLogs(
       uid,
       isAdminUser,
-      selectedId,
+      convId,
       setActiveLogs,
-      (err) => setFirestoreError(err),
+      () => {},
     );
 
     return () => {
       unsubMessages();
       unsubLogs();
     };
-  }, [authReady, uid, isAdminUser, selectedId]);
+  }, [authReady, uid, isAdminUser, activeChat?.conversationId]);
 
-  // Real-time Firestore listener for dynamic Noa server config
-  useEffect(() => {
-    if (!authReady || !uid) return;
-    const unsubscribe = subscribeNoaServerConfig(
-      uid,
-      isAdminUser,
-      ({config, existsInDb, docId}) => {
-        setNoaConfig(config);
-        setNoaConfigExistsInDb(existsInDb);
-        setNoaConfigDocId(docId);
-      },
-      (err) => setFirestoreError(err),
+  // Merge Firestore messages + Contact Memory recent_turns for the active chat
+  const mergedTimelineMessages: UnifiedTimelineMessage[] = useMemo(() => {
+    const base: UnifiedTimelineMessage[] = activeMessages.map((m) => ({
+      ...m,
+      origin: 'firestore',
+    }));
+
+    const turns = activeChat?.contactMemory?.recent_turns || [];
+    const seen = new Set(base.map((m) => `${m.direction}|${m.text.trim().slice(0, 80)}`));
+
+    const memoryExtras: UnifiedTimelineMessage[] = [];
+    turns.forEach((turn, idx) => {
+      const direction: 'inbound' | 'outbound' =
+        turn.role === 'assistant' ? 'outbound' : 'inbound';
+      const sig = `${direction}|${turn.text.trim().slice(0, 80)}`;
+      if (seen.has(sig)) return;
+      seen.add(sig);
+      memoryExtras.push({
+        id: `mem_turn_${idx}_${turn.timestamp || idx}`,
+        direction,
+        type: 'text',
+        text: turn.text,
+        mediaSummary: turn.mediaSummary,
+        timestamp: formatShortTime(turn.timestamp),
+        status: direction === 'outbound' ? 'delivered' : 'read',
+        origin: 'memory',
+      });
+    });
+
+    return [...base, ...memoryExtras];
+  }, [activeMessages, activeChat?.contactMemory?.recent_turns]);
+
+  const activeLinkedEvents = useMemo(() => {
+    if (!activeChat) return [];
+    return calendarEvents.filter(
+      (ev) =>
+        ev.contactPhoneKey === activeChat.phoneKey ||
+        (activeChat.conversationId && ev.conversationId === activeChat.conversationId),
     );
-    return unsubscribe;
-  }, [authReady, uid, isAdminUser]);
+  }, [activeChat, calendarEvents]);
 
-  const filteredConversations: WhatsAppConversation[] = useMemo(() => {
+  const chatCounts = useMemo(
+    () => ({
+      all: unifiedChats.length,
+      business: unifiedChats.filter((c) => c.scope === 'business').length,
+      personal: unifiedChats.filter((c) => c.scope === 'personal').length,
+      openInquiries: unifiedChats.filter((c) => c.hasOpenInquiry).length,
+    }),
+    [unifiedChats],
+  );
+
+  const filteredChats = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return conversations
-      .filter((conv) => {
-        const matchesStatus = statusFilter === 'all' || conv.status === statusFilter;
-        const matchesQuery =
-          !q ||
-          conv.contactName.toLowerCase().includes(q) ||
-          conv.phone.toLowerCase().includes(q);
-        return matchesStatus && matchesQuery;
-      })
-      .map((c) => ({
-        ...c,
-        messages: c.id === selectedId ? activeMessages : [],
-        logs: c.id === selectedId ? activeLogs : [],
-      }));
-  }, [conversations, searchQuery, statusFilter, selectedId, activeMessages, activeLogs]);
-
-  const activeConversation: WhatsAppConversation | null = useMemo(() => {
-    const found = conversations.find((c) => c.id === selectedId);
-    if (!found) return null;
-    return {
-      ...found,
-      messages: activeMessages,
-      logs: activeLogs,
-    };
-  }, [conversations, selectedId, activeMessages, activeLogs]);
-
-  if (firestoreError) {
-    throw firestoreError;
-  }
+    return unifiedChats.filter((chat) => {
+      if (chatFilter === 'business' && chat.scope !== 'business') return false;
+      if (chatFilter === 'personal' && chat.scope !== 'personal') return false;
+      if (chatFilter === 'open_inquiries' && !chat.hasOpenInquiry) return false;
+      if (!q) return true;
+      const bizCompany =
+        chat.scope === 'business' ? chat.contactMemory?.business_context.companyName || '' : '';
+      const bizSites =
+        chat.scope === 'business'
+          ? (chat.contactMemory?.business_context.sites || []).join(' ')
+          : '';
+      return (
+        chat.contactName.toLowerCase().includes(q) ||
+        chat.displayPhone.toLowerCase().includes(q) ||
+        chat.phoneKey.toLowerCase().includes(q) ||
+        chat.lastMessagePreview.toLowerCase().includes(q) ||
+        bizCompany.toLowerCase().includes(q) ||
+        bizSites.toLowerCase().includes(q)
+      );
+    });
+  }, [unifiedChats, searchQuery, chatFilter]);
 
   if (!authReady) {
     return (
@@ -245,74 +604,184 @@ export default function App() {
     return <AuthGate />;
   }
 
-  const handleSelectConversation = (id: string) => {
-    setSelectedId(id);
+  const handleSelectChat = (key: string) => {
+    setSelectedChatKey(key);
     setMobileShowThread(true);
     setSendError(null);
-    const target = conversations.find((c) => c.id === id);
-    if (target && target.unreadCount > 0) {
-      void markConversationReadInFirestore(id).catch((err) =>
-        setFirestoreError(err instanceof Error ? err : new Error(String(err))),
-      );
+    if (highlightedEvent && highlightedEvent.contactPhoneKey !== key) {
+      setHighlightedEvent(null);
+    }
+    const target = unifiedChats.find((c) => c.key === key);
+    if (target?.conversationId && target.unreadCount > 0) {
+      void markConversationReadInFirestore(target.conversationId).catch(() => {});
     }
   };
 
+  const openChatByPhoneKey = async (
+    rawPhoneKey: string,
+    conversationId?: string,
+    eventToHighlight?: CalendarEventDoc | null,
+    fallbackContactName?: string,
+    fallbackScope?: ContextScope,
+  ) => {
+    const pk = normalizePhoneKey(rawPhoneKey) || rawPhoneKey;
+    const match = unifiedChats.find(
+      (c) =>
+        (conversationId && c.conversationId === conversationId) ||
+        c.phoneKey === pk ||
+        c.key === pk,
+    );
+
+    if (match) {
+      setSelectedChatKey(match.key);
+    } else if (uid && pk && !isGroupIdentifier(pk)) {
+      // Ensure contact memory doc exists so canvas opens immediately on the linked contact
+      await upsertWhatsappContactState({
+        uid,
+        phoneKey: pk,
+        displayName: fallbackContactName || formatDisplayPhone(pk),
+        scope: fallbackScope || 'business',
+      }).catch(() => {});
+      setSelectedChatKey(pk);
+    }
+
+    setHighlightedEvent(eventToHighlight || null);
+    setChatFilter('all');
+    setSearchQuery('');
+    setActiveTab('inbox');
+    setMobileShowThread(true);
+    setSendError(null);
+  };
+
   const handleSendText = async (text: string) => {
-    if (!activeConversation || !uid) return;
+    if (!activeChat || !uid) return;
+    if (activeChat.isHarel || activeChat.isGroupBlocked) {
+      setSendError('שליחה חסומה מטעמי בטיחות (הראל / קבוצה).');
+      return;
+    }
+
     setIsSending(true);
     setSendError(null);
-
-    const res = await sendWhatsAppMessage({
-      to: activeConversation.phone,
-      type: 'text',
-      text,
-    });
-
     const timestamp = formatNowTime();
+    const nowIso = new Date().toISOString();
 
-    if (!res.ok) {
-      setSendError(res.error || 'שליחת ההודעה נכשלה');
+    let sendOk = false;
+    let wamid: string | undefined;
+    let modeLabel: 'live' | 'preview' = 'preview';
+    let errorMsg: string | undefined;
+
+    if (deliveryChannel === 'bridge' && bridgeSnapshot.reachable && noaConfig.bridgeUrl) {
+      const bridgeRes = await sendViaLocalBridge(noaConfig.bridgeUrl, activeChat.phoneKey, text);
+      sendOk = bridgeRes.ok;
+      modeLabel = bridgeRes.ok ? 'live' : 'preview';
+      errorMsg = bridgeRes.error;
+    } else {
+      const targetPhone = activeChat.phoneKey.startsWith('lid_')
+        ? activeChat.displayPhone
+        : `+${activeChat.phoneKey}`;
+      const res = await sendWhatsAppMessage({
+        to: targetPhone,
+        type: 'text',
+        text,
+      });
+      sendOk = res.ok;
+      wamid = res.wamid;
+      modeLabel = res.mode;
+      errorMsg = res.error;
+    }
+
+    if (!sendOk) {
+      setSendError(errorMsg || 'שליחת ההודעה נכשלה');
     }
 
     try {
-      await appendMessageInFirestore({
+      if (activeChat.conversationId) {
+        await appendMessageInFirestore({
+          uid,
+          conversationId: activeChat.conversationId,
+          direction: 'outbound',
+          messageType: 'text',
+          text,
+          wamid,
+          status: sendOk ? (modeLabel === 'live' ? 'sent' : 'queued') : 'failed',
+          timestampLabel: timestamp,
+          windowOpen: activeChat.windowOpen,
+          windowExpiresLabel: activeChat.windowExpiresLabel,
+          unreadCount: activeChat.unreadCount,
+          logEvent:
+            deliveryChannel === 'bridge'
+              ? sendOk
+                ? 'bridge.send.live'
+                : 'bridge.send.error'
+              : sendOk
+                ? modeLabel === 'live'
+                  ? 'messages.send.live'
+                  : 'messages.send.preview'
+                : 'messages.send.error',
+          logStatus: sendOk ? (modeLabel === 'live' ? 'ok' : 'pending') : 'error',
+          logDetail: sendOk
+            ? deliveryChannel === 'bridge'
+              ? 'נשלח ישירות דרך שרת noa_server_2.mjs המקומי'
+              : modeLabel === 'live'
+                ? `נשלח דרך Meta Graph API (${wamid})`
+                : 'נשמר ב-Firestore במצב תצוגה'
+            : errorMsg || 'שגיאה בשליחת ההודעה',
+        });
+      } else if (!activeChat.phoneKey.startsWith('lid_')) {
+        await createConversationInFirestore({
+          uid,
+          contactName: activeChat.contactName,
+          phone: `+${activeChat.phoneKey}`,
+          messageText: text,
+          messageType: 'text',
+          wamid,
+          status: sendOk ? (modeLabel === 'live' ? 'sent' : 'queued') : 'failed',
+          timestampLabel: timestamp,
+          windowOpen: true,
+          windowExpiresLabel: 'חלון 24ש׳ פעיל',
+          logEvent: deliveryChannel === 'bridge' ? 'bridge.send.live' : 'messages.send.live',
+          logStatus: sendOk ? 'ok' : 'error',
+          logDetail: sendOk ? 'נשלח מהקנבס של נועה' : errorMsg || 'שגיאת שליחה',
+        });
+      }
+
+      await upsertWhatsappContactState({
         uid,
-        conversationId: activeConversation.id,
-        direction: 'outbound',
-        messageType: 'text',
-        text,
-        wamid: res.wamid,
-        status: res.ok ? (res.mode === 'live' ? 'sent' : 'queued') : 'failed',
-        timestampLabel: timestamp,
-        windowOpen: activeConversation.windowOpen,
-        windowExpiresLabel: activeConversation.windowExpiresLabel,
-        unreadCount: activeConversation.unreadCount,
-        logEvent: res.ok
-          ? res.mode === 'live'
-            ? 'messages.send.live'
-            : 'messages.send.preview'
-          : 'messages.send.error',
-        logStatus: res.ok ? (res.mode === 'live' ? 'ok' : 'pending') : 'error',
-        logDetail: res.ok
-          ? res.mode === 'live'
-            ? `נשלח דרך Meta Graph API (${res.wamid})`
-            : 'נשמר ב-Firestore במצב תצוגה מקומית'
-          : res.error || 'שגיאה בשליחה ל-Meta Cloud API',
+        phoneKey: activeChat.phoneKey,
+        existing: activeChat.contactMemory,
+        displayName: activeChat.contactName,
+        scope: activeChat.scope,
+        isMom: activeChat.isMom,
+        isFriend: activeChat.isFriend,
+        isHarel: activeChat.isHarel,
+        appendTurn: {
+          role: 'assistant',
+          text,
+          timestamp: nowIso,
+        },
       });
-    } catch (err) {
-      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    } catch {
+      setSyncWarning('ההודעה טופלה אך שמירת ההיסטוריה ב-Firestore נתקלה בשגיאה זמנית.');
     } finally {
       setIsSending(false);
     }
   };
 
   const handleSendTemplate = async (template: WhatsAppTemplate, params: string[]) => {
-    if (!activeConversation || !uid) return;
+    if (!activeChat || !uid) return;
+    if (activeChat.isHarel || activeChat.isGroupBlocked) {
+      setSendError('שליחה חסומה מטעמי בטיחות.');
+      return;
+    }
+
     setIsSending(true);
     setSendError(null);
+    const targetPhone = activeChat.phoneKey.startsWith('lid_')
+      ? activeChat.displayPhone
+      : `+${activeChat.phoneKey}`;
 
     const res = await sendWhatsAppMessage({
-      to: activeConversation.phone,
+      to: targetPhone,
       type: 'template',
       templateName: template.name,
       languageCode: template.language,
@@ -329,40 +798,58 @@ export default function App() {
     }
 
     try {
-      await appendMessageInFirestore({
+      if (activeChat.conversationId) {
+        await appendMessageInFirestore({
+          uid,
+          conversationId: activeChat.conversationId,
+          direction: 'outbound',
+          messageType: 'template',
+          templateName: template.name,
+          text: renderedBody,
+          wamid: res.wamid,
+          status: res.mode === 'live' ? 'sent' : 'queued',
+          timestampLabel: timestamp,
+          windowOpen: activeChat.windowOpen,
+          windowExpiresLabel: activeChat.windowExpiresLabel,
+          unreadCount: activeChat.unreadCount,
+          logEvent: `template.${template.name}`,
+          logStatus: res.mode === 'live' ? 'ok' : 'pending',
+          logDetail:
+            res.mode === 'live'
+              ? `תבנית נשלחה בהצלחה (${res.wamid})`
+              : 'תבנית נשמרה ב-Firestore במצב תצוגה',
+        });
+      }
+
+      await upsertWhatsappContactState({
         uid,
-        conversationId: activeConversation.id,
-        direction: 'outbound',
-        messageType: 'template',
-        templateName: template.name,
-        text: renderedBody,
-        wamid: res.wamid,
-        status: res.mode === 'live' ? 'sent' : 'queued',
-        timestampLabel: timestamp,
-        windowOpen: activeConversation.windowOpen,
-        windowExpiresLabel: activeConversation.windowExpiresLabel,
-        unreadCount: activeConversation.unreadCount,
-        logEvent: `template.${template.name}`,
-        logStatus: res.mode === 'live' ? 'ok' : 'pending',
-        logDetail:
-          res.mode === 'live'
-            ? `תבנית נשלחה בהצלחה (${res.wamid})`
-            : 'תבנית נשמרה ב-Firestore במצב תצוגה',
+        phoneKey: activeChat.phoneKey,
+        existing: activeChat.contactMemory,
+        displayName: activeChat.contactName,
+        scope: activeChat.scope,
+        isMom: activeChat.isMom,
+        isFriend: activeChat.isFriend,
+        isHarel: activeChat.isHarel,
+        appendTurn: {
+          role: 'assistant',
+          text: renderedBody,
+          timestamp: new Date().toISOString(),
+        },
       });
-    } catch (err) {
-      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    } catch {
+      setSyncWarning('שגיאה חלקית בעדכון היסטוריית תבנית.');
     } finally {
       setIsSending(false);
     }
   };
 
   const handleSimulateInbound = async (text: string) => {
-    if (!activeConversation || !uid) return;
+    if (!activeChat?.conversationId || !uid) return;
     const timestamp = formatNowTime();
     try {
       await appendMessageInFirestore({
         uid,
-        conversationId: activeConversation.id,
+        conversationId: activeChat.conversationId,
         direction: 'inbound',
         messageType: 'text',
         text,
@@ -371,13 +858,96 @@ export default function App() {
         timestampLabel: timestamp,
         windowOpen: true,
         windowExpiresLabel: 'חלון 24ש׳ פתוח (עודכן כעת)',
-        unreadCount: activeConversation.unreadCount + 1,
+        unreadCount: activeChat.unreadCount + 1,
         logEvent: 'webhook.messages.inbound',
         logStatus: 'ok',
         logDetail: 'התקבלה הודעה נכנסת בזמן אמת ל-Firestore',
       });
-    } catch (err) {
-      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+      await upsertWhatsappContactState({
+        uid,
+        phoneKey: activeChat.phoneKey,
+        existing: activeChat.contactMemory,
+        displayName: activeChat.contactName,
+        scope: activeChat.scope,
+        isMom: activeChat.isMom,
+        isFriend: activeChat.isFriend,
+        isHarel: activeChat.isHarel,
+        appendTurn: {
+          role: 'user',
+          text,
+          timestamp: new Date().toISOString(),
+        },
+      });
+    } catch {
+      setSyncWarning('קליטת הודעת בדיקה נכשלה זמנית.');
+    }
+  };
+
+  const handleToggleActiveChatMute = async () => {
+    if (!activeChat || !uid) return;
+    const nextMuted = !activeChat.isMuted;
+    try {
+      await upsertWhatsappContactState({
+        uid,
+        phoneKey: activeChat.phoneKey,
+        existing: activeChat.contactMemory,
+        displayName: activeChat.contactName,
+        scope: activeChat.scope,
+        isMom: activeChat.isMom,
+        isFriend: activeChat.isFriend,
+        isHarel: activeChat.isHarel,
+        isMuted: nextMuted,
+      });
+      if (bridgeSnapshot.reachable && noaConfig.bridgeUrl) {
+        await toggleChatMuteOnLocalBridge(noaConfig.bridgeUrl, activeChat.phoneKey, nextMuted);
+        void refreshBridge();
+      }
+    } catch {
+      setSyncWarning('עדכון השתקה לשיחה נתקל בשגיאה זמנית.');
+    }
+  };
+
+  const handleHandoffActiveChatToRami = async () => {
+    if (!activeChat || !uid) return;
+    try {
+      await createNoaInquiryInFirestore({
+        uid,
+        contactPhoneKey: activeChat.phoneKey,
+        conversationId: activeChat.conversationId || '',
+        contactName: activeChat.contactName,
+        scope: activeChat.scope,
+        category: 'handoff',
+        summary:
+          activeChat.lastMessagePreview ||
+          `פנייה הועברה לטיפול ראמי (${activeChat.contactName})`,
+        status: 'handed_off',
+        assignee: 'ראמי',
+      });
+      if (activeChat.conversationId) {
+        await updateConversationStatusInFirestore(activeChat.conversationId, 'pending');
+      }
+    } catch {
+      setSyncWarning('העברה לראמי נתקלה בשגיאה זמנית.');
+    }
+  };
+
+  const handleMarkActiveChatHandled = async () => {
+    if (!activeChat || !uid) return;
+    try {
+      const relatedOpen = noaInquiries.filter(
+        (inq) =>
+          (inq.contactPhoneKey === activeChat.phoneKey ||
+            (activeChat.conversationId && inq.conversationId === activeChat.conversationId)) &&
+          inq.status !== 'done',
+      );
+      await Promise.all(
+        relatedOpen.map((inq) => updateNoaInquiryStatusInFirestore(inq.id, 'done')),
+      );
+      if (activeChat.conversationId) {
+        await updateConversationStatusInFirestore(activeChat.conversationId, 'closed');
+      }
+    } catch {
+      setSyncWarning('סימון השיחה כטופלה נתקל בשגיאה זמנית.');
     }
   };
 
@@ -388,6 +958,12 @@ export default function App() {
     params: string[];
   }) => {
     if (!uid) return;
+    const pk = normalizePhoneKey(payload.phone);
+    if (isGroupIdentifier(payload.phone) || isHarelContactKey(pk, noaConfig.routingConfig)) {
+      setSendError('חסימת בטיחות: לא ניתן לפתוח שיחה אל קבוצה או אל מספר חסום.');
+      return;
+    }
+
     const timestamp = formatNowTime();
     const res = await sendWhatsAppMessage({
       to: payload.phone,
@@ -398,7 +974,7 @@ export default function App() {
     });
 
     try {
-      const newId = await createConversationInFirestore({
+      await createConversationInFirestore({
         uid,
         contactName: payload.contactName,
         phone: payload.phone,
@@ -419,40 +995,102 @@ export default function App() {
           : res.error || 'שגיאה בשליחת תבנית פתיחה',
       });
 
-      setSelectedId(newId);
+      if (pk) {
+        const personalCheck = isPersonalContactKey(null, pk, noaConfig.routingConfig);
+        await upsertWhatsappContactState({
+          uid,
+          phoneKey: pk,
+          displayName: payload.contactName,
+          scope: personalCheck.isPersonal ? 'personal' : 'business',
+          isMom: personalCheck.isMom,
+          isFriend: personalCheck.isFriend,
+          appendTurn: {
+            role: 'assistant',
+            text: interpolateTemplate(payload.template, payload.params),
+            timestamp: new Date().toISOString(),
+          },
+        });
+        setSelectedChatKey(pk);
+      }
+
       setActiveTab('inbox');
       setMobileShowThread(true);
       setSendError(res.ok ? null : res.error || 'שגיאה בשליחת תבנית פתיחה');
-    } catch (err) {
-      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    } catch {
+      setSyncWarning('פתיחת שיחה חדשה ב-Firestore נכשלה זמנית.');
     }
   };
 
   const handleSeedDemo = async () => {
     if (!uid) return;
     try {
-      const firstId = await seedStarterConversations(uid);
-      setSelectedId(firstId);
-    } catch (err) {
-      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+      await seedStarterConversations(uid);
+    } catch {
+      setSyncWarning('טעינת שיחות הפתיחה נכשלה זמנית.');
     }
   };
 
+  const handleSaveNoaConfigSafe = async (next: NoaServerConfig) => {
+    if (!uid) return;
+    setIsSavingNoaConfig(true);
+    try {
+      await saveNoaServerConfig({
+        docId: noaConfigDocId,
+        uid,
+        userEmail: user.email || '',
+        existsInDb: noaConfigExistsInDb,
+        config: next,
+      });
+    } catch {
+      setSyncWarning('שמירת הגדרות השרת נתקלה בשגיאה זמנית.');
+    } finally {
+      setIsSavingNoaConfig(false);
+    }
+  };
+
+  const handleToggleTaskDone = async (taskId: string) => {
+    const nextTasks: NoaTaskItem[] = noaConfig.tasks.map((t) =>
+      t.id === taskId ? {...t, status: t.status === 'done' ? 'active' : 'done'} : t,
+    );
+    await handleSaveNoaConfigSafe({...noaConfig, tasks: nextTasks});
+  };
+
+  const handleAddTask = async (task: {
+    title: string;
+    kind: 'work' | 'private';
+    dueTime?: string;
+  }) => {
+    const nextTask: NoaTaskItem = {
+      id: `task_${Date.now()}`,
+      kind: task.kind,
+      title: task.title,
+      dueTime: task.dueTime,
+      status: 'active',
+    };
+    await handleSaveNoaConfigSafe({...noaConfig, tasks: [nextTask, ...noaConfig.tasks]});
+  };
+
+  const openInquiriesBadge = mergedInquiries.filter(
+    (i) => i.status === 'handed_off' || i.status === 'open',
+  ).length;
+
   return (
     <div className="flex h-dvh flex-col bg-slate-50 text-slate-900">
-      {/* Top Navigation Bar */}
-      <header className="flex h-16 shrink-0 items-center justify-between gap-8 border-b border-slate-200 bg-white px-4 sm:px-6">
+      {/* Top Navigation Bar — 3-Zone Contract */}
+      <header className="flex h-16 shrink-0 items-center justify-between gap-6 border-b border-slate-200 bg-white px-4 sm:px-6">
         <div className="flex items-center gap-2.5 shrink-0">
           <img
             src="/icon.svg"
-            alt="לוגו Kapso WA"
+            alt="לוגו נועה AI"
             className="h-8 w-8 rounded-lg shrink-0"
             width={32}
             height={32}
           />
-          <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-            Kapso WA
-          </span>
+          <div className="leading-tight">
+            <span className="block font-[family-name:var(--font-display)] text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+              נועה AI · ח. סבן
+            </span>
+          </div>
         </div>
 
         <nav
@@ -461,10 +1099,14 @@ export default function App() {
         >
           {(
             [
-              {id: 'inbox', label: 'שיחות'},
-              {id: 'templates', label: 'תבניות Meta'},
-              {id: 'studio', label: 'עיצוב ושרת נועה'},
-              {id: 'settings', label: 'חיבור Vercel ו-Cloud API'},
+              {id: 'inbox', label: 'ווטסאפ נועה'},
+              {
+                id: 'inquiries',
+                label: openInquiriesBadge > 0 ? `פניות ומשימות (${openInquiriesBadge})` : 'פניות ומשימות',
+              },
+              {id: 'calendar', label: 'יומן ראמי'},
+              {id: 'studio', label: 'שרת נועה'},
+              {id: 'settings', label: 'הגדרות'},
             ] as const
           ).map((item) => {
             const active = activeTab === item.id;
@@ -511,11 +1153,12 @@ export default function App() {
       </header>
 
       {/* Mobile Tab Strip */}
-      <div className="flex border-b border-slate-200 bg-white px-4 md:hidden">
+      <div className="flex border-b border-slate-200 bg-white px-2 md:hidden overflow-x-auto">
         {(
           [
-            {id: 'inbox', label: 'שיחות'},
-            {id: 'templates', label: 'תבניות'},
+            {id: 'inbox', label: 'ווטסאפ'},
+            {id: 'inquiries', label: 'פניות'},
+            {id: 'calendar', label: 'יומן ראמי'},
             {id: 'studio', label: 'שרת נועה'},
             {id: 'settings', label: 'הגדרות'},
           ] as const
@@ -524,7 +1167,7 @@ export default function App() {
             key={item.id}
             type="button"
             onClick={() => setActiveTab(item.id)}
-            className={`flex-1 border-b-2 py-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`flex-1 border-b-2 px-2 py-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
               activeTab === item.id
                 ? 'border-emerald-600 text-slate-900'
                 : 'border-transparent text-slate-500'
@@ -535,6 +1178,26 @@ export default function App() {
         ))}
       </div>
 
+      {/* Global non-crashing sync warning strip */}
+      {syncWarning && activeTab === 'inbox' && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 text-amber-600 shrink-0" aria-hidden="true" />
+            <span>{syncWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSyncWarning(null)}
+            className="font-medium underline whitespace-nowrap"
+          >
+            סגור
+          </button>
+        </div>
+      )}
+
       {/* Main Workspace */}
       {activeTab === 'inbox' ? (
         <main className="flex min-h-0 flex-1 overflow-hidden">
@@ -544,14 +1207,15 @@ export default function App() {
             } h-full w-full lg:w-auto shrink-0`}
           >
             <ConversationList
-              conversations={filteredConversations}
-              selectedId={selectedId}
-              onSelect={handleSelectConversation}
+              chats={filteredChats}
+              selectedKey={selectedChatKey}
+              onSelect={handleSelectChat}
               searchQuery={searchQuery}
               onSearchChange={setSearchQuery}
-              statusFilter={statusFilter}
-              onStatusFilterChange={setStatusFilter}
-              isLoading={loadingConversations}
+              filter={chatFilter}
+              onFilterChange={setChatFilter}
+              isLoading={loadingConversations && unifiedChats.length === 0}
+              counts={chatCounts}
               onSeedDemo={() => void handleSeedDemo()}
             />
           </div>
@@ -562,46 +1226,135 @@ export default function App() {
             } min-w-0 flex-1`}
           >
             <MessageThread
-              conversation={activeConversation}
+              chat={activeChat}
+              messages={mergedTimelineMessages}
               templates={templates}
               isSending={isSending}
               sendError={sendError}
+              bridgeReachable={bridgeSnapshot.reachable}
+              deliveryChannel={deliveryChannel}
+              onDeliveryChannelChange={setDeliveryChannel}
+              highlightedEvent={
+                highlightedEvent && activeChat?.phoneKey === highlightedEvent.contactPhoneKey
+                  ? highlightedEvent
+                  : null
+              }
+              linkedEvents={activeLinkedEvents}
+              onClearHighlightedEvent={() => setHighlightedEvent(null)}
+              onOpenCalendarTab={() => setActiveTab('calendar')}
               onClearError={() => setSendError(null)}
               onSendText={handleSendText}
               onSendTemplate={handleSendTemplate}
-              onStatusChange={(status) => {
-                if (!activeConversation) return;
-                void updateConversationStatusInFirestore(activeConversation.id, status).catch(
-                  (err) => setFirestoreError(err instanceof Error ? err : new Error(String(err))),
+              onStatusChange={(status: ConversationStatus) => {
+                if (!activeChat?.conversationId) return;
+                void updateConversationStatusInFirestore(activeChat.conversationId, status).catch(
+                  () => setSyncWarning('עדכון סטטוס השיחה נכשל זמנית.'),
                 );
               }}
+              onToggleMute={() => void handleToggleActiveChatMute()}
+              onHandoffToRami={() => void handleHandoffActiveChatToRami()}
               onBackToList={() => setMobileShowThread(false)}
               onOpenDetails={() => setMobileDetailsOpen(true)}
             />
           </div>
 
           <ContactDetailsPanel
-            conversation={activeConversation}
+            chat={activeChat}
+            logs={activeLogs}
+            notes={activeConversationSummary?.notes || ''}
             health={health}
+            linkedEvents={activeLinkedEvents}
             onUpdateNotes={(notes) => {
-              if (!activeConversation) return;
-              void updateConversationNotesInFirestore(activeConversation.id, notes).catch((err) =>
-                setFirestoreError(err instanceof Error ? err : new Error(String(err))),
+              if (!activeChat?.conversationId) return;
+              void updateConversationNotesInFirestore(activeChat.conversationId, notes).catch(
+                () => setSyncWarning('שמירת הערות נכשלה זמנית.'),
               );
             }}
-            onSimulateInbound={handleSimulateInbound}
+            onSaveMemory={async (patch) => {
+              if (!activeChat || !uid) return;
+              await upsertWhatsappContactState({
+                uid,
+                phoneKey: activeChat.phoneKey,
+                existing: activeChat.contactMemory,
+                displayName: activeChat.contactName,
+                scope: activeChat.scope,
+                isMom: activeChat.isMom,
+                isFriend: activeChat.isFriend,
+                isHarel: activeChat.isHarel,
+                businessPatch: activeChat.scope === 'business' ? patch.businessPatch : undefined,
+                personalPatch: activeChat.scope === 'personal' ? patch.personalPatch : undefined,
+              });
+            }}
+            onToggleMute={handleToggleActiveChatMute}
+            onHandoffToRami={handleHandoffActiveChatToRami}
+            onMarkHandled={handleMarkActiveChatHandled}
+            onQuickScheduleMeeting={async (payload) => {
+              if (!activeChat || !uid) return;
+              const created = await createCalendarEventInFirestore({
+                uid,
+                title: payload.title,
+                date: payload.date,
+                startTime: payload.startTime,
+                endTime: payload.endTime,
+                contactName: activeChat.contactName,
+                contactPhoneKey: activeChat.phoneKey,
+                conversationId: activeChat.conversationId || '',
+                location: payload.location,
+                notes: payload.notes,
+                scope: activeChat.scope,
+              });
+              setHighlightedEvent(created);
+            }}
+            onSelectEvent={(ev) => setHighlightedEvent(ev)}
+            onSimulateInbound={activeChat?.conversationId ? handleSimulateInbound : undefined}
             mobileOpen={mobileDetailsOpen}
             onCloseMobile={() => setMobileDetailsOpen(false)}
           />
         </main>
-      ) : activeTab === 'templates' ? (
-        <TemplatesView
-          templates={templates}
-          source={templateSource}
-          onRefresh={() => void refreshTemplates()}
-          onUseTemplate={(tpl) => {
-            setPresetTemplate(tpl);
-            setNewConvOpen(true);
+      ) : activeTab === 'inquiries' ? (
+        <LiveInquiriesTasksView
+          inquiries={mergedInquiries}
+          tasks={noaConfig.tasks}
+          chats={unifiedChats}
+          bridgeSnapshot={bridgeSnapshot}
+          bridgeUrl={noaConfig.bridgeUrl}
+          isRefreshingBridge={isRefreshingBridge}
+          syncWarning={syncWarning}
+          onRefreshBridge={refreshBridge}
+          onCreateInquiry={async (payload) => {
+            if (!uid) return;
+            await createNoaInquiryInFirestore({uid, ...payload});
+          }}
+          onUpdateInquiryStatus={async (id, status: InquiryStatus) => {
+            await updateNoaInquiryStatusInFirestore(id, status);
+          }}
+          onToggleTaskDone={handleToggleTaskDone}
+          onAddTask={handleAddTask}
+          onOpenChatByPhoneKey={(pk, convId) => {
+            void openChatByPhoneKey(pk, convId, null);
+          }}
+        />
+      ) : activeTab === 'calendar' ? (
+        <RamiCalendarView
+          events={calendarEvents}
+          chats={unifiedChats}
+          isLoading={loadingCalendar}
+          syncWarning={syncWarning}
+          onCreateEvent={async (payload) => {
+            if (!uid) return null;
+            return createCalendarEventInFirestore({uid, ...payload});
+          }}
+          onUpdateStatus={async (id, status: CalendarEventStatus) => {
+            await updateCalendarEventStatusInFirestore(id, status);
+          }}
+          onJumpToChat={(ev) => {
+            void openChatByPhoneKey(
+              ev.contactPhoneKey,
+              ev.conversationId || undefined,
+              ev,
+              ev.contactName,
+              ev.scope,
+            );
           }}
         />
       ) : activeTab === 'studio' ? (
@@ -610,30 +1363,56 @@ export default function App() {
           existsInDb={noaConfigExistsInDb}
           docId={noaConfigDocId}
           isSaving={isSavingNoaConfig}
-          onSaveConfig={async (next) => {
-            if (!uid) return;
-            setIsSavingNoaConfig(true);
-            try {
-              await saveNoaServerConfig({
-                docId: noaConfigDocId,
-                uid,
-                userEmail: user.email || '',
-                existsInDb: noaConfigExistsInDb,
-                config: next,
-              });
-            } catch (err) {
-              setFirestoreError(err instanceof Error ? err : new Error(String(err)));
-            } finally {
-              setIsSavingNoaConfig(false);
-            }
-          }}
+          onSaveConfig={handleSaveNoaConfigSafe}
         />
       ) : (
-        <CloudApiSettingsView
-          health={health}
-          isChecking={isCheckingHealth}
-          onRefreshHealth={() => void refreshHealth()}
-        />
+        <div className="flex flex-1 flex-col overflow-hidden">
+          <div className="border-b border-slate-200 bg-white px-4 py-2.5 sm:px-6">
+            <div className="mx-auto flex max-w-5xl items-center gap-2">
+              <div className="inline-flex rounded-lg bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => setSettingsSubTab('api')}
+                  className={`min-h-8 rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                    settingsSubTab === 'api'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  חיבור Vercel ו-Cloud API
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSettingsSubTab('templates')}
+                  className={`min-h-8 rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                    settingsSubTab === 'templates'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  תבניות Meta ({templates.length})
+                </button>
+              </div>
+            </div>
+          </div>
+          {settingsSubTab === 'api' ? (
+            <CloudApiSettingsView
+              health={health}
+              isChecking={isCheckingHealth}
+              onRefreshHealth={() => void refreshHealth()}
+            />
+          ) : (
+            <TemplatesView
+              templates={templates}
+              source={templateSource}
+              onRefresh={() => void refreshTemplates()}
+              onUseTemplate={(tpl) => {
+                setPresetTemplate(tpl);
+                setNewConvOpen(true);
+              }}
+            />
+          )}
+        </div>
       )}
 
       <NewConversationModal
