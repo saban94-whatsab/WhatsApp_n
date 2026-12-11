@@ -2,16 +2,22 @@ import {
   AlertCircle,
   BellOff,
   Briefcase,
+  Calendar,
   CheckCircle2,
+  FlaskConical,
   Heart,
+  MapPin,
   MessageSquare,
   Plus,
   RefreshCw,
+  Send,
   Server,
   UserCheck,
+  XCircle,
 } from 'lucide-react';
 import React, {useMemo, useState} from 'react';
 import {formatDisplayPhone, normalizePhoneKey} from '../services/firestoreWorkspace';
+import {TaskChannelMode, TaskWhatsAppDispatchResult} from '../services/taskSyncService';
 import {NoaTaskItem} from '../types/noaServer';
 import {
   BridgeLiveSnapshot,
@@ -22,6 +28,12 @@ import {
   UnifiedChatSummary,
 } from '../types/noaWorkspace';
 
+export interface SyncedTaskFeedback {
+  ok: boolean;
+  title: string;
+  detail: string;
+}
+
 interface LiveInquiriesTasksViewProps {
   inquiries: NoaInquiryDoc[];
   tasks: NoaTaskItem[];
@@ -30,6 +42,8 @@ interface LiveInquiriesTasksViewProps {
   bridgeUrl: string;
   isRefreshingBridge: boolean;
   syncWarning: string | null;
+  taskChannelMode: TaskChannelMode;
+  onTaskChannelModeChange: (mode: TaskChannelMode) => void;
   onRefreshBridge: () => Promise<void>;
   onCreateInquiry: (payload: {
     contactPhoneKey: string;
@@ -42,7 +56,20 @@ interface LiveInquiriesTasksViewProps {
   }) => Promise<void>;
   onUpdateInquiryStatus: (inquiryId: string, status: InquiryStatus) => Promise<void>;
   onToggleTaskDone: (taskId: string) => Promise<void>;
-  onAddTask: (task: {title: string; kind: 'work' | 'private'; dueTime?: string}) => Promise<void>;
+  onCreateSyncedTask: (task: {
+    title: string;
+    kind: 'work' | 'private';
+    dueDate?: string;
+    dueTime?: string;
+    place?: string;
+  }) => Promise<{task: NoaTaskItem; dispatch: TaskWhatsAppDispatchResult; savedToCalendar: boolean}>;
+  onCheckTask: (task: NoaTaskItem) => Promise<TaskWhatsAppDispatchResult>;
+  onRunTaskWhatsAppTest: () => Promise<{
+    task: NoaTaskItem;
+    dispatch: TaskWhatsAppDispatchResult;
+    savedToCalendar: boolean;
+  }>;
+  onOpenCalendarTab: () => void;
   onOpenChatByPhoneKey: (phoneKey: string, conversationId?: string) => void;
 }
 
@@ -60,6 +87,49 @@ const CATEGORY_LABELS: Record<InquiryCategory, string> = {
   callback: 'חזרה ללקוח',
 };
 
+const CHANNEL_LABELS: Record<TaskChannelMode, string> = {
+  auto: 'אוטומטי',
+  local: 'שרת מקומי',
+  cloud: 'Cloud API',
+};
+
+function todayYmd(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+function summarizeDispatchFeedback(
+  prefix: string,
+  dispatch: TaskWhatsAppDispatchResult,
+  savedToCalendar?: boolean,
+): SyncedTaskFeedback {
+  const channelText =
+    dispatch.channelUsed === 'local'
+      ? 'שרת מקומי (sendAsNoa)'
+      : dispatch.channelUsed === 'cloud'
+        ? 'Meta Cloud API'
+        : dispatch.channelUsed === 'preview'
+          ? 'מצב תצוגה (Cloud API לא מוגדר)'
+          : 'ללא ערוץ פעיל';
+
+  const syncParts = ['Firestore'];
+  if (savedToCalendar) syncParts.push('יומן ראמי');
+  if (dispatch.savedToBridge) syncParts.push('tasks.json');
+
+  if (dispatch.ok) {
+    return {
+      ok: true,
+      title: `${prefix} · נשלח לוואטסאפ של ראמי`,
+      detail: `ערוץ שליחה: ${channelText} · סונכרן אל: ${syncParts.join(' + ')}`,
+    };
+  }
+  return {
+    ok: false,
+    title: `${prefix} · נשמר בממשק אך שליחת הווטסאפ נכשלה`,
+    detail: `${dispatch.error || 'ערוץ הווטסאפ אינו זמין כרגע'} · סונכרן אל: ${syncParts.join(' + ')}`,
+  };
+}
+
 export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
   inquiries,
   tasks,
@@ -68,11 +138,16 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
   bridgeUrl,
   isRefreshingBridge,
   syncWarning,
+  taskChannelMode,
+  onTaskChannelModeChange,
   onRefreshBridge,
   onCreateInquiry,
   onUpdateInquiryStatus,
   onToggleTaskDone,
-  onAddTask,
+  onCreateSyncedTask,
+  onCheckTask,
+  onRunTaskWhatsAppTest,
+  onOpenCalendarTab,
   onOpenChatByPhoneKey,
 }) => {
   const [scopeFilter, setScopeFilter] = useState<'all' | ContextScope>('all');
@@ -89,8 +164,13 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
 
   const [taskTitle, setTaskTitle] = useState('');
   const [taskKind, setTaskKind] = useState<'work' | 'private'>('work');
+  const [taskDate, setTaskDate] = useState(todayYmd());
   const [taskTime, setTaskTime] = useState('');
+  const [taskPlace, setTaskPlace] = useState('');
   const [savingTask, setSavingTask] = useState(false);
+  const [runningTest, setRunningTest] = useState(false);
+  const [checkingTaskId, setCheckingTaskId] = useState<string | null>(null);
+  const [taskFeedback, setTaskFeedback] = useState<SyncedTaskFeedback | null>(null);
 
   const selectableChats = useMemo(
     () => chats.filter((c) => !c.isHarel && !c.isGroupBlocked),
@@ -152,16 +232,67 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
     e.preventDefault();
     if (!taskTitle.trim() || savingTask) return;
     setSavingTask(true);
+    setTaskFeedback(null);
     try {
-      await onAddTask({
+      const res = await onCreateSyncedTask({
         title: taskTitle.trim(),
         kind: taskKind,
+        dueDate: taskDate || undefined,
         dueTime: taskTime.trim() || undefined,
+        place: taskPlace.trim() || undefined,
       });
       setTaskTitle('');
       setTaskTime('');
+      setTaskPlace('');
+      setTaskFeedback(
+        summarizeDispatchFeedback(`משימה "${res.task.title}" נוצרה`, res.dispatch, res.savedToCalendar),
+      );
+    } catch (err) {
+      setTaskFeedback({
+        ok: false,
+        title: 'יצירת המשימה נכשלה',
+        detail: err instanceof Error ? err.message : 'שגיאה לא צפויה בשמירת המשימה',
+      });
     } finally {
       setSavingTask(false);
+    }
+  };
+
+  const handleRunQuickTest = async () => {
+    if (runningTest) return;
+    setRunningTest(true);
+    setTaskFeedback(null);
+    try {
+      const res = await onRunTaskWhatsAppTest();
+      setTaskFeedback(
+        summarizeDispatchFeedback(`בדיקת משימה (${res.task.id})`, res.dispatch, res.savedToCalendar),
+      );
+    } catch (err) {
+      setTaskFeedback({
+        ok: false,
+        title: 'הרצת בדיקת המשימה נכשלה',
+        detail: err instanceof Error ? err.message : 'שגיאה לא צפויה',
+      });
+    } finally {
+      setRunningTest(false);
+    }
+  };
+
+  const handleCheckSingleTask = async (task: NoaTaskItem) => {
+    if (checkingTaskId) return;
+    setCheckingTaskId(task.id);
+    setTaskFeedback(null);
+    try {
+      const dispatch = await onCheckTask(task);
+      setTaskFeedback(summarizeDispatchFeedback(`בדיקת משימה "${task.title}"`, dispatch));
+    } catch (err) {
+      setTaskFeedback({
+        ok: false,
+        title: `בדיקת משימה "${task.title}" נכשלה`,
+        detail: err instanceof Error ? err.message : 'שגיאה בשליחת הודעת הבדיקה',
+      });
+    } finally {
+      setCheckingTaskId(null);
     }
   };
 
@@ -178,7 +309,7 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
               פניות פתוחות, משימות וזיכרון חי
             </h1>
             <p className="mt-1 text-sm text-slate-600">
-              סנכרון משולב בזמן אמת מ-Firestore ומהשרת המקומי של נועה, עם הפרדה מוחלטת בין עסקי לאישי.
+              כל משימה חדשה נשמרת מיד ל-Firestore, ליומן ול-tasks.json ושולחת כרטיס מעוצב לוואטסאפ של ראמי.
             </p>
             <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs text-slate-500 tabular-nums">
               <span>
@@ -205,12 +336,22 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleRunQuickTest()}
+              disabled={runningTest}
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 px-3.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap"
+            >
+              <FlaskConical className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+              <span>{runningTest ? 'מריץ בדיקה ושולח...' : 'הרץ בדיקת משימה וווטסאפ'}</span>
+            </button>
+
             <button
               type="button"
               onClick={() => void onRefreshBridge()}
               disabled={isRefreshingBridge}
-              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${isRefreshingBridge ? 'animate-spin' : ''}`}
@@ -222,13 +363,44 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
             <button
               type="button"
               onClick={() => setNewInqOpen((v) => !v)}
-              className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-medium text-white hover:bg-emerald-700"
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-medium text-white hover:bg-emerald-700 whitespace-nowrap"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
               <span>פנייה חדשה לראמי</span>
             </button>
           </div>
         </div>
+
+        {/* Live Task Sync & WhatsApp Verification Result Banner */}
+        {taskFeedback && (
+          <div
+            role="status"
+            className={`flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
+              taskFeedback.ok
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                : 'border-red-200 bg-red-50 text-red-900'
+            }`}
+          >
+            <div className="flex items-start gap-2.5">
+              {taskFeedback.ok ? (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 text-emerald-600 shrink-0" aria-hidden="true" />
+              ) : (
+                <XCircle className="mt-0.5 h-4 w-4 text-red-600 shrink-0" aria-hidden="true" />
+              )}
+              <div>
+                <p className="font-semibold">{taskFeedback.title}</p>
+                <p className="mt-0.5 opacity-90">{taskFeedback.detail}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTaskFeedback(null)}
+              className="font-medium underline whitespace-nowrap shrink-0"
+            >
+              סגור
+            </button>
+          </div>
+        )}
 
         {syncWarning && (
           <div
@@ -402,10 +574,10 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
           </div>
         </div>
 
-        {/* Two-Column Operational Split: Inquiries (Primary) + Tasks (Secondary) */}
-        <div className="grid gap-6 lg:grid-cols-3">
+        {/* Two-Column Operational Split: Inquiries + Synced Tasks Engine */}
+        <div className="grid gap-6 lg:grid-cols-12">
           {/* Live Inquiries & Handoffs */}
-          <section className="lg:col-span-2 overflow-hidden rounded-xl border border-slate-200 bg-white">
+          <section className="lg:col-span-7 overflow-hidden rounded-xl border border-slate-200 bg-white">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
               <h2 className="font-[family-name:var(--font-display)] text-sm font-semibold text-slate-900">
                 פניות והעברות לראמי
@@ -499,54 +671,89 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
             )}
           </section>
 
-          {/* Synced Operational & Personal Tasks */}
-          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white flex flex-col">
-            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
-              <h2 className="font-[family-name:var(--font-display)] text-sm font-semibold text-slate-900">
-                משימות מנוע נועה
-              </h2>
-              <span className="font-mono text-xs text-slate-500 tabular-nums">
-                {filteredTasks.length}
-              </span>
+          {/* Synced Operational & Personal Tasks with Immediate WhatsApp Dispatch */}
+          <section className="lg:col-span-5 overflow-hidden rounded-xl border border-slate-200 bg-white flex flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5">
+              <div>
+                <h2 className="font-[family-name:var(--font-display)] text-sm font-semibold text-slate-900">
+                  משימות מנוע נועה · התראה לראמי
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  שליחה מיידית לווטסאפ + שמירה ליומן ול-tasks.json
+                </p>
+              </div>
+              <div className="inline-flex rounded-lg bg-slate-100 p-0.5">
+                {(['auto', 'local', 'cloud'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => onTaskChannelModeChange(mode)}
+                    className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      taskChannelMode === mode
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {CHANNEL_LABELS[mode]}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <form onSubmit={handleAddTaskSubmit} className="border-b border-slate-100 p-4 space-y-2.5">
               <input
                 type="text"
+                required
                 value={taskTitle}
                 onChange={(e) => setTaskTitle(e.target.value)}
-                placeholder="הוסף משימה חדשה לראמי..."
+                placeholder="כותרת משימה חדשה לראמי..."
                 className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
               />
-              <div className="flex items-center gap-2">
+              <div className="grid grid-cols-3 gap-2">
                 <select
                   value={taskKind}
                   onChange={(e) => setTaskKind(e.target.value as 'work' | 'private')}
                   aria-label="סוג משימה"
                   className="h-8 rounded-lg border border-slate-200 bg-slate-50 px-2 text-xs text-slate-800"
                 >
-                  <option value="work">עסקי</option>
-                  <option value="private">אישי</option>
+                  <option value="work">עבודה</option>
+                  <option value="private">פרטי</option>
                 </select>
+                <input
+                  type="date"
+                  value={taskDate}
+                  onChange={(e) => setTaskDate(e.target.value)}
+                  aria-label="תאריך יעד"
+                  className="h-8 rounded-lg border border-slate-200 bg-slate-50 px-2 font-mono text-[11px] text-slate-800 tabular-nums"
+                />
                 <input
                   type="time"
                   value={taskTime}
                   onChange={(e) => setTaskTime(e.target.value)}
                   aria-label="שעת יעד"
-                  className="h-8 rounded-lg border border-slate-200 bg-slate-50 px-2 font-mono text-xs text-slate-800 tabular-nums"
+                  className="h-8 rounded-lg border border-slate-200 bg-slate-50 px-2 font-mono text-[11px] text-slate-800 tabular-nums"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={taskPlace}
+                  onChange={(e) => setTaskPlace(e.target.value)}
+                  placeholder="מיקום / סניף (אופציונלי)"
+                  className="h-9 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
                 />
                 <button
                   type="submit"
                   disabled={!taskTitle.trim() || savingTask}
-                  className="mr-auto inline-flex h-8 items-center gap-1 rounded-lg bg-slate-900 px-3 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>הוסף</span>
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{savingTask ? 'שולח...' : 'משימה חדשה'}</span>
                 </button>
               </div>
             </form>
 
-            <div className="divide-y divide-slate-100 flex-1 overflow-y-auto max-h-[480px]">
+            <div className="divide-y divide-slate-100 flex-1 overflow-y-auto max-h-[520px]">
               {filteredTasks.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500">
                   אין משימות פתוחות תחת הסינון הנבחר.
@@ -554,42 +761,85 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
               ) : (
                 filteredTasks.map((t) => {
                   const isDone = t.status === 'done';
+                  const isChecking = checkingTaskId === t.id;
                   return (
-                    <button
+                    <div
                       key={t.id}
-                      type="button"
-                      onClick={() => void onToggleTaskDone(t.id)}
-                      className="flex w-full items-start gap-3 px-4 py-3 text-right transition-colors hover:bg-slate-50"
+                      className="flex flex-col gap-2.5 px-4 py-3 transition-colors hover:bg-slate-50/70"
                     >
-                      <CheckCircle2
-                        className={`mt-0.5 h-4 w-4 shrink-0 ${
-                          isDone ? 'text-emerald-600' : 'text-slate-300'
-                        }`}
-                        aria-hidden="true"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <p
-                          className={`text-xs font-medium ${
-                            isDone ? 'text-slate-400 line-through' : 'text-slate-900'
-                          }`}
+                      <div className="flex items-start gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => void onToggleTaskDone(t.id)}
+                          aria-label={isDone ? 'סמן משימה כפעילה' : 'סמן משימה כבוצעה'}
+                          className="mt-0.5 shrink-0"
                         >
-                          {t.title}
-                        </p>
-                        <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500 tabular-nums">
-                          <span>{t.kind === 'private' ? 'אישי' : 'עסקי'}</span>
-                          {t.dueTime && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono">{t.dueTime}</span>
-                            </>
-                          )}
-                          <span aria-hidden="true">·</span>
-                          <span className={isDone ? 'text-emerald-700' : 'text-amber-700'}>
-                            {isDone ? 'בוצע' : 'פתוח'}
-                          </span>
+                          <CheckCircle2
+                            className={`h-4 w-4 ${
+                              isDone ? 'text-emerald-600' : 'text-slate-300 hover:text-emerald-500'
+                            }`}
+                            aria-hidden="true"
+                          />
+                        </button>
+                        <div className="min-w-0 flex-1">
+                          <p
+                            className={`text-xs font-semibold ${
+                              isDone ? 'text-slate-400 line-through' : 'text-slate-900'
+                            }`}
+                          >
+                            {t.title}
+                          </p>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 tabular-nums">
+                            <span>{t.kind === 'private' ? 'פרטי' : 'עבודה'}</span>
+                            {t.dueDate && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono">{t.dueDate}</span>
+                              </>
+                            )}
+                            {t.dueTime && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono">{t.dueTime}</span>
+                              </>
+                            )}
+                            {t.place && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="inline-flex items-center gap-0.5">
+                                  <MapPin className="h-3 w-3" aria-hidden="true" />
+                                  <span>{t.place}</span>
+                                </span>
+                              </>
+                            )}
+                            <span aria-hidden="true">·</span>
+                            <span className={isDone ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
+                              {isDone ? 'בוצע' : 'פעיל'}
+                            </span>
+                          </div>
                         </div>
                       </div>
-                    </button>
+
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={onOpenCalendarTab}
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                        >
+                          <Calendar className="h-3 w-3" aria-hidden="true" />
+                          <span>ביומן</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isChecking}
+                          onClick={() => void handleCheckSingleTask(t)}
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50/70 px-2.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100/70 disabled:opacity-50"
+                        >
+                          <Send className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                          <span>{isChecking ? 'שולח...' : 'בדיקת משימה'}</span>
+                        </button>
+                      </div>
+                    </div>
                   );
                 })
               )}

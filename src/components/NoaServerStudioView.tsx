@@ -26,6 +26,7 @@ import {
   toDirectMediaUrl,
 } from '../data/noaServerDefaults';
 import {generateFullNoaServerMjs} from '../data/noaServerGenerator';
+import {TaskChannelMode, TaskWhatsAppDispatchResult} from '../services/taskSyncService';
 import {
   NoaMediaItem,
   NoaMenuRoute,
@@ -41,6 +42,22 @@ interface NoaServerStudioViewProps {
   docId: string;
   isSaving: boolean;
   onSaveConfig: (next: NoaServerConfig) => Promise<void>;
+  taskChannelMode?: TaskChannelMode;
+  onTaskChannelModeChange?: (mode: TaskChannelMode) => void;
+  onCreateSyncedTask?: (task: {
+    title: string;
+    kind: 'work' | 'private';
+    dueDate?: string;
+    dow?: number | null;
+    dueTime?: string;
+    place?: string;
+  }) => Promise<{task: NoaTaskItem; dispatch: TaskWhatsAppDispatchResult; savedToCalendar: boolean}>;
+  onCheckTask?: (task: NoaTaskItem) => Promise<TaskWhatsAppDispatchResult>;
+  onRunTaskWhatsAppTest?: () => Promise<{
+    task: NoaTaskItem;
+    dispatch: TaskWhatsAppDispatchResult;
+    savedToCalendar: boolean;
+  }>;
 }
 
 const WEEK_DAYS = [
@@ -77,10 +94,18 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
   docId,
   isSaving,
   onSaveConfig,
+  taskChannelMode = 'auto',
+  onTaskChannelModeChange,
+  onCreateSyncedTask,
+  onCheckTask,
+  onRunTaskWhatsAppTest,
 }) => {
   const [draft, setDraft] = useState<NoaServerConfig>(serverConfig);
   const [activeSection, setActiveSection] = useState<StudioSection>('menu');
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [taskActionNotice, setTaskActionNotice] = useState<{ok: boolean; text: string} | null>(null);
+  const [runningStudioTaskTest, setRunningStudioTaskTest] = useState(false);
+  const [checkingStudioTaskId, setCheckingStudioTaskId] = useState<string | null>(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
 
   // Menu preview controls
@@ -315,16 +340,41 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     setNewMediaTriggers('');
   };
 
-  const addTask = (e: React.FormEvent) => {
+  const addTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTaskTitle.trim()) return;
+    setTaskActionNotice(null);
+    const titleVal = newTaskTitle.trim();
+    const dowVal = newTaskDow === 'none' ? null : Number(newTaskDow);
+    const timeVal = newTaskTime || '08:00';
+    const placeVal = newTaskPlace.trim();
+
+    if (onCreateSyncedTask) {
+      const res = await onCreateSyncedTask({
+        kind: newTaskKind,
+        title: titleVal,
+        dow: dowVal,
+        dueTime: timeVal,
+        place: placeVal,
+      });
+      setNewTaskTitle('');
+      setNewTaskPlace('');
+      setTaskActionNotice({
+        ok: res.dispatch.ok,
+        text: res.dispatch.ok
+          ? `משימה "${res.task.title}" נשמרה ב-Firestore + יומן ונשלחה לוואטסאפ של ראמי (${res.dispatch.channelUsed}).`
+          : `המשימה נשמרה ב-Firestore + יומן, אך שליחת הווטסאפ נכשלה: ${res.dispatch.error || 'ערוץ לא זמין'}.`,
+      });
+      return;
+    }
+
     const task: NoaTaskItem = {
       id: `task_${Date.now().toString(36)}`,
       kind: newTaskKind,
-      title: newTaskTitle.trim(),
-      dow: newTaskDow === 'none' ? null : Number(newTaskDow),
-      dueTime: newTaskTime || '08:00',
-      place: newTaskPlace.trim(),
+      title: titleVal,
+      dow: dowVal,
+      dueTime: timeVal,
+      place: placeVal,
       leadMin: 15,
       status: 'active',
     };
@@ -334,6 +384,40 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     }));
     setNewTaskTitle('');
     setNewTaskPlace('');
+  };
+
+  const handleStudioRunTaskTest = async () => {
+    if (!onRunTaskWhatsAppTest || runningStudioTaskTest) return;
+    setRunningStudioTaskTest(true);
+    setTaskActionNotice(null);
+    try {
+      const res = await onRunTaskWhatsAppTest();
+      setTaskActionNotice({
+        ok: res.dispatch.ok,
+        text: res.dispatch.ok
+          ? `בדיקת משימה (${res.task.id}) נוספה לממשק וליומן ונשלחה לווטסאפ של ראמי (${res.dispatch.channelUsed}).`
+          : `משימת הבדיקה נוספה לממשק, אך שליחת הווטסאפ נכשלה: ${res.dispatch.error || 'ערוץ לא זמין'}.`,
+      });
+    } finally {
+      setRunningStudioTaskTest(false);
+    }
+  };
+
+  const handleStudioCheckTask = async (task: NoaTaskItem) => {
+    if (!onCheckTask || checkingStudioTaskId) return;
+    setCheckingStudioTaskId(task.id);
+    setTaskActionNotice(null);
+    try {
+      const res = await onCheckTask(task);
+      setTaskActionNotice({
+        ok: res.ok,
+        text: res.ok
+          ? `הודעת "בדיקת משימה" עבור "${task.title}" נשלחה לווטסאפ של ראמי (${res.channelUsed}).`
+          : `בדיקת המשימה נכשלה בשליחה לווטסאפ: ${res.error || 'ערוץ לא זמין'}.`,
+      });
+    } finally {
+      setCheckingStudioTaskId(null);
+    }
   };
 
   return (
@@ -1587,10 +1671,72 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
         {activeSection === 'tasks' && (
           <div className="space-y-6">
             <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
-              <h2 className="text-sm font-semibold text-slate-900">
-                מנוע משימות ותזכורות לראמי (noaTasks)
-              </h2>
-              <form onSubmit={addTask} className="grid gap-2 sm:grid-cols-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    מנוע משימות ותזכורות לראמי (noaTasks)
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    כל משימה חדשה נשמרת ל-Firestore + tasks.json + יומן ושולחת כרטיס מיידי לוואטסאפ של ראמי.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {onTaskChannelModeChange && (
+                    <div className="inline-flex rounded-lg bg-slate-100 p-0.5">
+                      {(
+                        [
+                          {id: 'auto', label: 'אוטומטי'},
+                          {id: 'local', label: 'מקומי'},
+                          {id: 'cloud', label: 'Cloud'},
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => onTaskChannelModeChange(m.id)}
+                          className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                            taskChannelMode === m.id
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {onRunTaskWhatsAppTest && (
+                    <button
+                      type="button"
+                      disabled={runningStudioTaskTest}
+                      onClick={() => void handleStudioRunTaskTest()}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 px-3 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <Radio className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                      <span>
+                        {runningStudioTaskTest ? 'מריץ בדיקה...' : 'הרץ בדיקת משימה וווטסאפ'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {taskActionNotice && (
+                <div
+                  role="status"
+                  className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                    taskActionNotice.ok
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                      : 'border-rose-200 bg-rose-50 text-rose-900'
+                  }`}
+                >
+                  {taskActionNotice.text}
+                </div>
+              )}
+
+              <form onSubmit={(e) => void addTask(e)} className="grid gap-2 sm:grid-cols-7">
                 <input
                   type="text"
                   placeholder="כותרת משימה..."
@@ -1626,12 +1772,19 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                   onChange={(e) => setNewTaskTime(e.target.value)}
                   className="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2.5 font-mono text-xs tabular-nums"
                 />
+                <input
+                  type="text"
+                  placeholder="מיקום (אופציונלי)"
+                  value={newTaskPlace}
+                  onChange={(e) => setNewTaskPlace(e.target.value)}
+                  className="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs"
+                />
                 <button
                   type="submit"
                   className="inline-flex h-9 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-3 text-xs font-medium text-white hover:bg-emerald-700"
                 >
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>הוסף משימה</span>
+                  <span>משימה חדשה</span>
                 </button>
               </form>
 
@@ -1671,19 +1824,33 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                         </p>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateDraft((p) => ({
-                          ...p,
-                          tasks: p.tasks.filter((x) => x.id !== t.id),
-                        }))
-                      }
-                      className="text-slate-400 hover:text-rose-600"
-                      aria-label="מחק משימה"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {onCheckTask && (
+                        <button
+                          type="button"
+                          disabled={checkingStudioTaskId === t.id}
+                          onClick={() => void handleStudioCheckTask(t)}
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50/70 px-2.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100/70 disabled:opacity-50"
+                        >
+                          <span>
+                            {checkingStudioTaskId === t.id ? 'שולח...' : 'בדיקת משימה'}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateDraft((p) => ({
+                            ...p,
+                            tasks: p.tasks.filter((x) => x.id !== t.id),
+                          }))
+                        }
+                        className="text-slate-400 hover:text-rose-600"
+                        aria-label="מחק משימה"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>

@@ -51,6 +51,11 @@ import {
   updateNoaInquiryStatusInFirestore,
   upsertWhatsappContactState,
 } from './services/firestoreWorkspace';
+import {
+  TaskChannelMode,
+  TaskWhatsAppDispatchResult,
+  dispatchTaskToRamiWhatsApp,
+} from './services/taskSyncService';
 import {fetchCloudApiHealth, fetchMetaTemplates, sendWhatsAppMessage} from './services/whatsappApi';
 import {NoaServerConfig, NoaTaskItem} from './types/noaServer';
 import {
@@ -125,6 +130,7 @@ export default function App() {
   const [bridgeSnapshot, setBridgeSnapshot] = useState<BridgeLiveSnapshot>(EMPTY_BRIDGE_SNAPSHOT);
   const [isRefreshingBridge, setIsRefreshingBridge] = useState(false);
   const [deliveryChannel, setDeliveryChannel] = useState<'meta' | 'bridge'>('meta');
+  const [taskChannelMode, setTaskChannelMode] = useState<TaskChannelMode>('auto');
 
   const [selectedChatKey, setSelectedChatKey] = useState<string>('');
   const [highlightedEvent, setHighlightedEvent] = useState<CalendarEventDoc | null>(null);
@@ -1055,19 +1061,112 @@ export default function App() {
     await handleSaveNoaConfigSafe({...noaConfig, tasks: nextTasks});
   };
 
-  const handleAddTask = async (task: {
+  const computeEndTime = (start: string): string => {
+    const [hStr, mStr] = start.split(':');
+    const totalMin = (Number(hStr) || 9) * 60 + (Number(mStr) || 0) + 30;
+    const hh = String(Math.floor(totalMin / 60) % 24).padStart(2, '0');
+    const mm = String(totalMin % 60).padStart(2, '0');
+    return `${hh}:${mm}`;
+  };
+
+  const handleCreateSyncedTask = async (input: {
     title: string;
     kind: 'work' | 'private';
+    dueDate?: string;
+    dow?: number | null;
     dueTime?: string;
-  }) => {
+    place?: string;
+    isTest?: boolean;
+  }): Promise<{
+    task: NoaTaskItem;
+    dispatch: TaskWhatsAppDispatchResult;
+    savedToCalendar: boolean;
+  }> => {
+    const now = new Date();
+    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const nowHm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const effectiveDate = input.dueDate || todayStr;
+    const effectiveTime = input.dueTime || nowHm;
+
     const nextTask: NoaTaskItem = {
-      id: `task_${Date.now()}`,
-      kind: task.kind,
-      title: task.title,
-      dueTime: task.dueTime,
+      id: `${input.isTest ? 'test' : 'task'}_${Date.now().toString(36)}`,
+      kind: input.kind,
+      title: input.title,
+      dueDate: input.dow != null ? undefined : effectiveDate,
+      dow: input.dow ?? null,
+      dueTime: effectiveTime,
+      place: input.place || '',
+      leadMin: 15,
       status: 'active',
     };
-    await handleSaveNoaConfigSafe({...noaConfig, tasks: [nextTask, ...noaConfig.tasks]});
+
+    const nextTasks = [nextTask, ...noaConfig.tasks];
+    // Immediate optimistic UI update so the task appears right away
+    setNoaConfig((prev) => ({...prev, tasks: nextTasks}));
+
+    const ownerPhoneKey = normalizePhoneKey(noaConfig.ownerPhone || '972508860896') || '972508860896';
+
+    // Run all 3 synchronized actions concurrently:
+    // 1) Save to Firestore config + Rami's online calendar
+    // 2) Dispatch formatted task card to Rami's WhatsApp + sync to local tasks.json
+    const [, calSaved, dispatch] = await Promise.all([
+      handleSaveNoaConfigSafe({...noaConfig, tasks: nextTasks}),
+      uid
+        ? createCalendarEventInFirestore({
+            uid,
+            title: `${nextTask.kind === 'private' ? '🔒' : '💼'} ${nextTask.title}`,
+            date: effectiveDate,
+            startTime: effectiveTime,
+            endTime: computeEndTime(effectiveTime),
+            contactName: 'ראמי מסארווה',
+            contactPhoneKey: ownerPhoneKey,
+            location: nextTask.place || 'משימת נועה AI',
+            notes: `מזהה משימה: ${nextTask.id} · מסונכרן מלוח המשימות`,
+            scope: nextTask.kind === 'private' ? 'personal' : 'business',
+          })
+            .then(() => true)
+            .catch(() => false)
+        : Promise.resolve(false),
+      dispatchTaskToRamiWhatsApp({
+        task: nextTask,
+        ownerPhone: noaConfig.ownerPhone || '972508860896',
+        bridgeUrl: noaConfig.bridgeUrl,
+        bridgeReachable: bridgeSnapshot.reachable,
+        bridgeNoaReady: bridgeSnapshot.isNoaReady,
+        channelMode: taskChannelMode,
+        isTest: Boolean(input.isTest),
+      }),
+    ]);
+
+    return {task: nextTask, dispatch, savedToCalendar: calSaved};
+  };
+
+  const handleCheckExistingTask = async (
+    task: NoaTaskItem,
+  ): Promise<TaskWhatsAppDispatchResult> => {
+    return dispatchTaskToRamiWhatsApp({
+      task,
+      ownerPhone: noaConfig.ownerPhone || '972508860896',
+      bridgeUrl: noaConfig.bridgeUrl,
+      bridgeReachable: bridgeSnapshot.reachable,
+      bridgeNoaReady: bridgeSnapshot.isNoaReady,
+      channelMode: taskChannelMode,
+      isCheck: true,
+    });
+  };
+
+  const handleRunTaskWhatsAppTest = async () => {
+    const now = new Date();
+    const hm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    return handleCreateSyncedTask({
+      title: `בדיקת משימה וווטסאפ לראמי (${hm})`,
+      kind: 'work',
+      dueDate: todayStr,
+      dueTime: hm,
+      place: 'ממשק נועה AI · ח. סבן',
+      isTest: true,
+    });
   };
 
   const openInquiriesBadge = mergedInquiries.filter(
@@ -1320,6 +1419,8 @@ export default function App() {
           bridgeUrl={noaConfig.bridgeUrl}
           isRefreshingBridge={isRefreshingBridge}
           syncWarning={syncWarning}
+          taskChannelMode={taskChannelMode}
+          onTaskChannelModeChange={setTaskChannelMode}
           onRefreshBridge={refreshBridge}
           onCreateInquiry={async (payload) => {
             if (!uid) return;
@@ -1329,7 +1430,10 @@ export default function App() {
             await updateNoaInquiryStatusInFirestore(id, status);
           }}
           onToggleTaskDone={handleToggleTaskDone}
-          onAddTask={handleAddTask}
+          onCreateSyncedTask={handleCreateSyncedTask}
+          onCheckTask={handleCheckExistingTask}
+          onRunTaskWhatsAppTest={handleRunTaskWhatsAppTest}
+          onOpenCalendarTab={() => setActiveTab('calendar')}
           onOpenChatByPhoneKey={(pk, convId) => {
             void openChatByPhoneKey(pk, convId, null);
           }}
@@ -1364,6 +1468,11 @@ export default function App() {
           docId={noaConfigDocId}
           isSaving={isSavingNoaConfig}
           onSaveConfig={handleSaveNoaConfigSafe}
+          taskChannelMode={taskChannelMode}
+          onTaskChannelModeChange={setTaskChannelMode}
+          onCreateSyncedTask={handleCreateSyncedTask}
+          onCheckTask={handleCheckExistingTask}
+          onRunTaskWhatsAppTest={handleRunTaskWhatsAppTest}
         />
       ) : (
         <div className="flex flex-1 flex-col overflow-hidden">

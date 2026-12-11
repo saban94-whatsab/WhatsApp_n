@@ -645,6 +645,117 @@ async function notifyRami(text) {
   return sendAsNoa(target, text);
 }
 
+function formatTaskWhatsAppCard(task, opts = {}) {
+  const isPrivate = task?.kind === 'private';
+  const kindLabel = isPrivate ? 'פרטי 🔒' : 'עבודה 💼';
+  const isTest = Boolean(opts.isTest);
+  const isCheck = Boolean(opts.isCheck);
+  const emoji = isTest ? '🧪' : isCheck ? '🔎' : isPrivate ? '🔒' : '💼';
+  const headline = isTest
+    ? 'בדיקת משימה וווטסאפ לראמי'
+    : isCheck
+      ? 'בדיקת משימה פעילה'
+      : isPrivate
+        ? 'משימה פרטית חדשה נוספה'
+        : 'משימת עבודה חדשה נוספה';
+
+  const dayNames = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת'];
+  const scheduleLabel = task?.dow != null && dayNames[Number(task.dow)]
+    ? \`כל יום \${dayNames[Number(task.dow)]}\${task?.dueTime ? ' · ' + task.dueTime : ''}\`
+    : [task?.dueDate || '', task?.dueTime || ''].filter(Boolean).join(' · ') || 'ללא שעה קבועה';
+
+  const bullets = [
+    \`📝 *כותרת:* \${task?.title || 'משימה ללא כותרת'}\`,
+    \`🏷️ *סוג:* \${kindLabel}\`,
+    \`⏰ *מועד:* \${scheduleLabel}\`,
+    task?.place ? \`📍 *מיקום:* \${task.place}\` : null,
+    \`📌 *סטטוס:* \${task?.status === 'done' ? 'בוצעה ✅' : 'פעילה 🟢'}\`,
+    task?.id ? \`🔢 *מזהה:* \${task.id}\` : null
+  ].filter(Boolean);
+
+  return formatNoaWhatsAppReply({
+    emoji,
+    headline,
+    bullets,
+    footer: isTest
+      ? 'בדיקת סנכרון (tasks.json + ממשק + וואטסאפ ראמי) הושלמה בהצלחה.'
+      : 'נשמר ב-tasks.json ומסונכרן לממשק · תזכורת נוספת תישלח לפני שעת היעד.'
+  });
+}
+
+async function sendViaMetaCloudToOwner(text) {
+  const token = String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+  const phoneNumberId = String(process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  const ownerPhone = normPhoneForApi(getOwnerPhone() || '972508860896');
+  if (!token || !phoneNumberId || !ownerPhone) {
+    return { ok: false, channelUsed: 'cloud', error: 'missing_cloud_api_credentials' };
+  }
+  try {
+    const apiVersion = String(process.env.WHATSAPP_API_VERSION || 'v21.0').trim();
+    const res = await fetch(\`https://graph.facebook.com/\${apiVersion}/\${phoneNumberId}/messages\`, {
+      method: 'POST',
+      headers: {
+        Authorization: \`Bearer \${token}\`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: ownerPhone,
+        type: 'text',
+        text: { preview_url: false, body: String(text || '').slice(0, 4096) }
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, channelUsed: 'cloud', error: data?.error?.message || \`HTTP \${res.status}\` };
+    }
+    return {
+      ok: true,
+      channelUsed: 'cloud',
+      messageId: data?.messages?.[0]?.id || ''
+    };
+  } catch (err) {
+    return { ok: false, channelUsed: 'cloud', error: err.message };
+  }
+}
+
+async function sendTaskNotificationToRami(task, opts = {}) {
+  const channel = String(opts.channel || process.env.NOA_TASK_CHANNEL || 'auto').toLowerCase();
+  const cardText = formatTaskWhatsAppCard(task, opts);
+
+  if (channel === 'cloud') {
+    const cloudRes = await sendViaMetaCloudToOwner(cardText);
+    return { ...cloudRes, text: cardText };
+  }
+
+  if (clientNoa && isNoaReady) {
+    try {
+      await notifyRami(cardText);
+      return { ok: true, channelUsed: 'local', text: cardText };
+    } catch (err) {
+      if (channel === 'local') {
+        return { ok: false, channelUsed: 'local', error: err.message, text: cardText };
+      }
+      const fallbackRes = await sendViaMetaCloudToOwner(cardText);
+      return { ...fallbackRes, text: cardText };
+    }
+  }
+
+  if (channel === 'local') {
+    return { ok: false, channelUsed: 'local', error: 'whatsapp_client_not_ready', text: cardText };
+  }
+
+  const cloudFallback = await sendViaMetaCloudToOwner(cardText);
+  if (cloudFallback.ok) return { ...cloudFallback, text: cardText };
+  return {
+    ok: false,
+    channelUsed: 'auto',
+    error: 'whatsapp_local_not_ready_and_cloud_unconfigured',
+    text: cardText
+  };
+}
+
 async function broadcastToDispatchGroup(text) {
   const groupId = getDispatchGroupId();
   if (!groupId || !clientNoa) return null;
@@ -1444,18 +1555,21 @@ async function runBrainTool(name, input, ctx) {
         const t = {
           id: nodeCrypto.randomBytes(3).toString('hex'),
           status: 'active',
-          kind: input.kind,
-          title: input.title,
-          dueDate: input.dueDate,
-          dow: input.recurringDow,
-          dueTime: input.dueTime,
-          place: input.place,
+          kind: input.kind === 'private' ? 'private' : 'work',
+          title: String(input.title || '').trim() || 'משימה חדשה',
+          dueDate: input.dueDate || '',
+          dow: input.recurringDow ?? null,
+          dueTime: input.dueTime || '',
+          place: input.place || '',
           notify: input.notify,
           children: input.children
         };
-        noaTasks.push(t);
+        noaTasks.unshift(t);
         saveNoaTasks();
-        return { ok: true, id: t.id };
+        const waNotify = await sendTaskNotificationToRami(t, {
+          channel: input.channel || process.env.NOA_TASK_CHANNEL || 'auto'
+        }).catch((err) => ({ ok: false, channelUsed: 'auto', error: err.message }));
+        return { ok: true, id: t.id, task: t, whatsapp: waNotify };
       }
       case 'list_tasks': {
         const k = input.kind && input.kind !== 'all' ? input.kind : null;
@@ -2391,6 +2505,88 @@ app.get('/api/live-snapshot', (req, res) => {
     inquiries,
     tasks: Array.isArray(noaTasks) ? noaTasks : []
   });
+});
+
+app.get('/api/tasks', (_req, res) => {
+  return res.json({ ok: true, count: noaTasks.length, tasks: noaTasks });
+});
+
+app.post('/api/tasks', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const title = String(body.title || '').trim();
+    if (!title) return res.status(400).json({ ok: false, error: 'missing_title' });
+
+    const taskId = String(body.id || '').trim() || nodeCrypto.randomBytes(3).toString('hex');
+    const task = {
+      id: taskId,
+      kind: body.kind === 'private' ? 'private' : 'work',
+      title,
+      dueDate: body.dueDate ? String(body.dueDate) : undefined,
+      dow: body.dow != null && body.dow !== '' ? Number(body.dow) : null,
+      dueTime: body.dueTime ? String(body.dueTime) : undefined,
+      place: body.place ? String(body.place) : undefined,
+      leadMin: body.leadMin != null ? Number(body.leadMin) : 15,
+      status: body.status === 'done' ? 'done' : 'active'
+    };
+
+    const existingIdx = noaTasks.findIndex((x) => x.id === taskId);
+    if (existingIdx >= 0) {
+      noaTasks[existingIdx] = { ...noaTasks[existingIdx], ...task };
+    } else {
+      noaTasks.unshift(task);
+    }
+    saveNoaTasks();
+
+    const skipNotify = Boolean(body.skipNotify);
+    const channel = String(body.channel || process.env.NOA_TASK_CHANNEL || 'auto').toLowerCase();
+    const whatsapp = skipNotify
+      ? { ok: true, skipped: true, channelUsed: 'skipped' }
+      : await sendTaskNotificationToRami(task, { channel, isTest: Boolean(body.isTest) });
+
+    return res.json({ ok: true, task, tasksCount: noaTasks.length, whatsapp });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/tasks/test-run', async (req, res) => {
+  try {
+    const channel = String(req.body?.channel || process.env.NOA_TASK_CHANNEL || 'auto').toLowerCase();
+    const now = nowIL();
+    const hh = String(Math.floor(now.min / 60)).padStart(2, '0');
+    const mm = String(now.min % 60).padStart(2, '0');
+    const task = {
+      id: 'test_' + nodeCrypto.randomBytes(2).toString('hex'),
+      kind: 'work',
+      title: \`בדיקת משימה וווטסאפ לראמי (\${hh}:\${mm})\`,
+      dueDate: now.date,
+      dow: null,
+      dueTime: \`\${hh}:\${mm}\`,
+      place: 'ממשק נועה AI · ח. סבן',
+      leadMin: 15,
+      status: 'active'
+    };
+    noaTasks.unshift(task);
+    saveNoaTasks();
+    const whatsapp = await sendTaskNotificationToRami(task, { channel, isTest: true });
+    return res.json({ ok: true, task, whatsapp });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/tasks/:id/test', async (req, res) => {
+  try {
+    const taskId = String(req.params.id || '').trim();
+    const task = noaTasks.find((x) => x.id === taskId) || req.body?.task;
+    if (!task) return res.status(404).json({ ok: false, error: 'task_not_found' });
+    const channel = String(req.body?.channel || process.env.NOA_TASK_CHANNEL || 'auto').toLowerCase();
+    const whatsapp = await sendTaskNotificationToRami(task, { channel, isCheck: true });
+    return res.json({ ok: true, task, whatsapp });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 app.post('/api/reload-config', async (_req, res) => {
