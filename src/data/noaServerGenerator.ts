@@ -228,17 +228,433 @@ function buildDesignedMenuText(profile) {
   ].filter(Boolean).join('\\n');
 }
 
-function resolveMenuImageSource() {
-  const envUrl = String(
-    LIVE_CONFIG.menuConfig?.menuImageUrl ||
-      process.env.NOA_MENU_IMAGE_URL ||
-      process.env.NOA_WELCOME_IMAGE_URL ||
-      lookupMediaFromPool('WELCOME_CARD') ||
-      ''
-  ).trim();
-  if (envUrl) return { type: 'url', value: toDirectMediaUrl(envUrl) };
+const PRODUCT_IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
 
-  const candidates = [
+function isSafeHttpMediaUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '169.254.169.254' ||
+      host.endsWith('.internal')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isImageLikeUrl(rawUrl) {
+  const u = String(rawUrl || '').trim();
+  if (!/^https?:\\/\\//i.test(u)) return false;
+  if (/youtube\\.com|youtu\\.be|maps\\.google\\.com|goo\\.gl\\/maps|waze\\.com/i.test(u)) return false;
+  if (/\\.(?:jpg|jpeg|png|webp|gif|bmp|avif)(?:[?#]|$)/i.test(u)) return true;
+  if (/drive\\.google\\.com\\/(?:file\\/d\\/|uc\\?)/i.test(u)) return true;
+  if (/lh3\\.googleusercontent\\.com\\//i.test(u)) return true;
+  if (/raw\\.githubusercontent\\.com\\/.*\\/(?:images?|img|media|assets)\\//i.test(u)) return true;
+  if (/cloudinary\\.com\\/.*\\/image\\//i.test(u) || /firebasestorage\\.googleapis\\.com\\//i.test(u)) return true;
+  return false;
+}
+
+function extractAndStripImageUrls(text) {
+  const raw = String(text || '');
+  if (!raw) return { cleanText: '', extractedUrls: [] };
+
+  const extractedUrls = [];
+  const pushUrl = (u) => {
+    const cleaned = toDirectMediaUrl(String(u || '').replace(/[),.;!?\\]]+$/, '').trim());
+    if (cleaned && isImageLikeUrl(cleaned) && !extractedUrls.includes(cleaned)) {
+      extractedUrls.push(cleaned);
+    }
+  };
+
+  let out = raw.replace(/!?\\[([^\\]]*)\\]\\((https?:\\/\\/[^\\s)]+)\\)/gi, (full, alt, url) => {
+    if (isImageLikeUrl(url)) {
+      pushUrl(url);
+      return '';
+    }
+    return full;
+  });
+
+  out = out.replace(/https?:\\/\\/[^\\s<>"{}|\\\\^\`\\[\\]]+/gi, (match) => {
+    const trimmed = match.replace(/[),.;!?]+$/, '');
+    if (isImageLikeUrl(trimmed)) {
+      pushUrl(trimmed);
+      return '';
+    }
+    return match;
+  });
+
+  out = out
+    .split('\\n')
+    .map((line) => line.replace(/[ \\t]+$/g, ''))
+    .filter((line) => {
+      const stripped = line.replace(/[•*\\-_:\\s🖼️📷📸🔗()\\[\\]]+/g, '').trim();
+      if (!stripped && /(?:🖼️|📷|📸|תמונה|קישור|לינק|image|photo)/i.test(line)) return false;
+      if (/^(?:•\\s*)?(?:🖼️|📷|📸)?\\s*\\*?(?:תמונת\\s*מוצר|תמונה|קישור\\s*לתמונה|קישור\\s*תמונה|לינק\\s*לתמונה)\\*?\\s*:?\\s*$/i.test(line.trim())) {
+        return false;
+      }
+      return true;
+    })
+    .join('\\n')
+    .replace(/\\n{3,}/g, '\\n\\n')
+    .trim();
+
+  return { cleanText: out, extractedUrls };
+}
+
+function stripImageUrlsFromText(text) {
+  return extractAndStripImageUrls(text).cleanText;
+}
+
+function detectImageMimeFromBuffer(buf) {
+  if (!buf || buf.length < 12) return '';
+  const headAscii = buf.slice(0, 64).toString('utf8').trimStart().toLowerCase();
+  if (
+    headAscii.startsWith('<!doctype') ||
+    headAscii.startsWith('<html') ||
+    headAscii.startsWith('<head') ||
+    headAscii.startsWith('<?xml') ||
+    headAscii.startsWith('{') ||
+    headAscii.startsWith('[')
+  ) {
+    return '';
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return 'image/bmp';
+  const ftyp = buf.slice(4, 12).toString('ascii');
+  if (ftyp === 'ftypavif' || ftyp === 'ftypavis') return 'image/avif';
+  return '';
+}
+
+function extensionForImageMime(mime) {
+  const m = String(mime || '').toLowerCase();
+  if (m.includes('png')) return 'png';
+  if (m.includes('webp')) return 'webp';
+  if (m.includes('gif')) return 'gif';
+  if (m.includes('bmp')) return 'bmp';
+  if (m.includes('avif')) return 'avif';
+  return 'jpg';
+}
+
+function sanitizeFilenameBase(raw, fallback = 'product') {
+  const clean = String(raw || '')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  return clean || fallback;
+}
+
+function resolveLocalProductImageFiles(tokens = []) {
+  const dirs = [
+    path.join(__dirname, 'images'),
+    path.join(__dirname, 'public', 'images'),
+    path.join(__dirname, 'data', 'images'),
+    path.join(__dirname, 'assets', 'images')
+  ];
+  const uniqueTokens = Array.from(
+    new Set(
+      tokens
+        .map((t) => String(t || '').trim())
+        .filter((t) => t.length >= 2)
+        .flatMap((t) => [t, t.toLowerCase(), t.toUpperCase(), t.replace(/[^a-zA-Z0-9_-]/g, '')])
+        .filter((t) => t.length >= 2)
+    )
+  ).slice(0, 12);
+
+  const hits = [];
+  for (const dir of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    for (const tok of uniqueTokens) {
+      for (const ext of PRODUCT_IMAGE_EXTENSIONS) {
+        const candidate = path.join(dir, tok + ext);
+        if (fs.existsSync(candidate) && !hits.includes(candidate)) {
+          hits.push(candidate);
+        }
+      }
+    }
+  }
+  return hits;
+}
+
+function resolveMediaPoolProductMatches(queryTokens = []) {
+  const pool = getMediaPool();
+  if (!pool.length || !queryTokens.length) return [];
+  const normTokens = queryTokens
+    .map((t) => String(t || '').trim().toLowerCase())
+    .filter((t) => t.length >= 3);
+  if (!normTokens.length) return [];
+
+  const nonProductCodes = new Set(['WELCOME_CARD', 'SUCCESS_ORDER', 'NOA_HERO_COMPOSITE', 'SUCCESS_MEETING']);
+  const hits = [];
+
+  for (const item of pool) {
+    const codeUpper = String(item.code || '').toUpperCase();
+    if (nonProductCodes.has(codeUpper)) continue;
+    const hay = [item.code, item.triggers, item.eventType]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    const matched = normTokens.some((tok) => {
+      if (codeUpper === 'SKU_' + tok.toUpperCase() || codeUpper === tok.toUpperCase()) return true;
+      return hay.includes(tok);
+    });
+    if (matched && item.url && !hits.includes(item.url)) {
+      hits.push(toDirectMediaUrl(item.url));
+    }
+  }
+  return hits;
+}
+
+function resolveProductImageCandidates(prod, extraQuery = '') {
+  const p = prod ? enrichLogisticsProductRow(prod) : {};
+  const candidates = [];
+  const seen = new Set();
+  const pushCandidate = (type, value, source = '') => {
+    const v = String(value || '').trim();
+    if (!v) return;
+    const key = type + ':' + v;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ type, value: v, source });
+  };
+
+  const codeTokens = [];
+  if (p.sku) codeTokens.push(String(p.sku).trim());
+  const rawName = String(p.name || '').trim();
+  const combinedText = [p.sku, rawName, extraQuery].filter(Boolean).join(' ');
+  const alphaNumCodes = combinedText.match(/[A-Za-z]{1,6}[-_]?\\d{2,6}|\\d{4,8}/g) || [];
+  for (const c of alphaNumCodes) {
+    codeTokens.push(c);
+    codeTokens.push(c.replace(/[-_]/g, ''));
+  }
+
+  // 1. עדיפות ראשונה: תמונה מקומית מאומתת בדיסק
+  for (const localFile of resolveLocalProductImageFiles(codeTokens)) {
+    pushCandidate('file', localFile, 'local_file');
+  }
+
+  // 2. עדיפות שנייה: מאגר מדיה מאומת (mediaPool) לפי מק"ט/קוד/מילות טריגר
+  const poolTokens = [
+    ...codeTokens,
+    ...rawName.split(/[\\s,./()]+/).filter((w) => w.length >= 3),
+    ...String(extraQuery || '').split(/[\\s,./()]+/).filter((w) => w.length >= 3)
+  ];
+  for (const poolUrl of resolveMediaPoolProductMatches(poolTokens)) {
+    pushCandidate('url', poolUrl, 'media_pool');
+  }
+
+  // 3. עדיפות שלישית: שדות תמונה מאומתים מקטלוג המוצר (מילון_לוגסטי)
+  const rawFields = [
+    p.imageUrl,
+    p.imgUrl,
+    p.image,
+    p.photoUrl,
+    p.photo,
+    p.picture,
+    p.mediaUrl,
+    p.thumbnail,
+    prod?.imageUrl,
+    prod?.image_url,
+    prod?.imgUrl,
+    prod?.img_url,
+    prod?.img,
+    prod?.image,
+    prod?.photo,
+    prod?.photoUrl,
+    prod?.photo_url,
+    prod?.picture,
+    prod?.mediaUrl,
+    prod?.media_url,
+    prod?.['תמונה'],
+    prod?.['תמונת מוצר'],
+    prod?.['קישור תמונה'],
+    prod?.['קישור לתמונה'],
+    prod?.['לינק לתמונה'],
+    prod?.['Image'],
+    prod?.['Image URL'],
+    prod?.['IMG']
+  ];
+
+  for (const val of rawFields) {
+    const rawStr = String(val || '').trim();
+    if (!rawStr) continue;
+    if (/^https?:\\/\\//i.test(rawStr)) {
+      const direct = toDirectMediaUrl(rawStr);
+      if (isSafeHttpMediaUrl(direct) && !/youtube\\.com|youtu\\.be/i.test(direct)) {
+        pushCandidate('url', direct, 'catalog_url');
+      }
+    } else if (PRODUCT_IMAGE_EXTENSIONS.some((ext) => rawStr.toLowerCase().endsWith(ext))) {
+      const resolvedLocal = path.isAbsolute(rawStr) ? rawStr : path.join(__dirname, rawStr);
+      if (fs.existsSync(resolvedLocal)) {
+        pushCandidate('file', resolvedLocal, 'catalog_local');
+      }
+    }
+  }
+
+  return candidates;
+}
+
+async function loadVerifiedImageMedia(candidates = [], opts = {}) {
+  const list = Array.isArray(candidates) ? candidates : [candidates];
+  const labelHint = sanitizeFilenameBase(opts.filenameHint || 'product');
+  let lastReason = 'no_candidates';
+
+  for (const rawItem of list) {
+    if (!rawItem) continue;
+    const item = typeof rawItem === 'string'
+      ? (/^https?:\\/\\//i.test(rawItem.trim())
+          ? { type: 'url', value: toDirectMediaUrl(rawItem.trim()), source: 'url' }
+          : { type: 'file', value: rawItem.trim(), source: 'file' })
+      : rawItem;
+
+    if (!item.value) continue;
+
+    if (item.type === 'file') {
+      try {
+        const resolved = path.isAbsolute(item.value) ? item.value : path.join(__dirname, item.value);
+        if (!fs.existsSync(resolved)) {
+          lastReason = 'local_file_not_found';
+          continue;
+        }
+        const buf = fs.readFileSync(resolved);
+        if (buf.length < 32 || buf.length > 12 * 1024 * 1024) {
+          lastReason = 'local_file_invalid_size';
+          continue;
+        }
+        const verifiedMime = detectImageMimeFromBuffer(buf);
+        if (!verifiedMime || !verifiedMime.startsWith('image/')) {
+          lastReason = 'local_file_invalid_image_signature';
+          continue;
+        }
+        const filename = path.basename(resolved) || \`\${labelHint}.\${extensionForImageMime(verifiedMime)}\`;
+        const media = MessageMedia
+          ? new MessageMedia(verifiedMime, buf.toString('base64'), filename)
+          : { mimetype: verifiedMime, data: buf.toString('base64'), filename };
+        return { ok: true, media, mimetype: verifiedMime, filename, sourceType: 'file' };
+      } catch (err) {
+        lastReason = 'local_file_error:' + (err?.message || 'unknown');
+        continue;
+      }
+    }
+
+    if (item.type === 'url') {
+      const targetUrl = toDirectMediaUrl(item.value);
+      if (!isSafeHttpMediaUrl(targetUrl)) {
+        lastReason = 'unsafe_or_invalid_url';
+        continue;
+      }
+      try {
+        const res = await fetch(targetUrl, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: AbortSignal.timeout(Number(opts.timeoutMs || 8000)),
+          headers: {
+            'User-Agent': 'NoaAI-MediaVerifier/1.0',
+            Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5'
+          }
+        });
+        if (!res.ok) {
+          lastReason = 'http_' + res.status;
+          continue;
+        }
+        const headerMime = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        if (headerMime.startsWith('text/') || headerMime.includes('html') || headerMime.includes('json') || headerMime.includes('xml')) {
+          lastReason = 'non_image_content_type:' + headerMime;
+          continue;
+        }
+        const arrBuf = await res.arrayBuffer();
+        const buf = Buffer.from(arrBuf);
+        if (buf.length < 64 || buf.length > 12 * 1024 * 1024) {
+          lastReason = 'invalid_remote_image_size';
+          continue;
+        }
+        const magicMime = detectImageMimeFromBuffer(buf);
+        const verifiedMime = magicMime || (headerMime.startsWith('image/') && !headerMime.includes('svg') ? headerMime : '');
+        if (!verifiedMime || !verifiedMime.startsWith('image/')) {
+          lastReason = 'invalid_remote_image_bytes';
+          continue;
+        }
+        const filename = \`\${labelHint}.\${extensionForImageMime(verifiedMime)}\`;
+        const media = MessageMedia
+          ? new MessageMedia(verifiedMime, buf.toString('base64'), filename)
+          : { mimetype: verifiedMime, data: buf.toString('base64'), filename };
+        return { ok: true, media, mimetype: verifiedMime, filename, sourceType: 'url' };
+      } catch (err) {
+        lastReason = 'fetch_error:' + (err?.message || 'timeout');
+        continue;
+      }
+    }
+  }
+
+  return { ok: false, reason: lastReason };
+}
+
+function sanitizeProductRowForBrain(prod) {
+  if (!prod || typeof prod !== 'object') return prod;
+  const p = enrichLogisticsProductRow(prod);
+  const candidates = resolveProductImageCandidates(prod);
+  return {
+    sku: p.sku || '',
+    name: p.name || '',
+    unit: p.unit || '',
+    pkg: p.pkg || '',
+    weightTon: p.weightTon ?? '',
+    keywords: Array.isArray(p.keywords) ? p.keywords.slice(0, 8) : [],
+    rules: p.rules || '',
+    youtubeUrl: p.youtubeUrl || '',
+    hasVerifiedImageCandidate: candidates.length > 0
+  };
+}
+
+function buildProductCaption(prod) {
+  const p = enrichLogisticsProductRow(prod);
+  const lines = [
+    \`📦 *\${p.name || p.sku || 'מוצר מקטלוג ח. סבן'}*\`,
+    p.sku ? \`• *מק"ט:* \${p.sku}\` : null,
+    \`• *אריזה / יחידה:* \${p.pkg || p.unit || 'תקני'}\${p.weightTon !== '' ? \` | *משקל:* \${p.weightTon} טון\` : ''}\`,
+    p.rules ? \`• *לוגיסטיקה:* \${String(p.rules).slice(0, 140)}\` : null,
+    '',
+    '👉 רוצה שאוסיף את המוצר להזמנה או שאבדוק זמינות ופריקה לאתר?'
+  ].filter((l) => l !== null);
+  return stripImageUrlsFromText(lines.join('\\n'));
+}
+
+function resolveMenuImageCandidates() {
+  const candidates = [];
+  const localPaths = [
     process.env.NOA_MENU_IMAGE_PATH,
     process.env.NOA_WELCOME_IMAGE_PATH,
     path.join(__dirname, 'noa-menu.jpg'),
@@ -247,30 +663,35 @@ function resolveMenuImageSource() {
     path.join(__dirname, 'data', 'noa-menu.png')
   ].filter(Boolean);
 
-  for (const p of candidates) {
+  for (const p of localPaths) {
     const resolved = path.isAbsolute(p) ? p : path.join(__dirname, p);
     if (fs.existsSync(resolved)) {
-      return { type: 'file', value: resolved };
+      candidates.push({ type: 'file', value: resolved, source: 'menu_local' });
     }
   }
-  return null;
+
+  const envUrl = String(
+    LIVE_CONFIG.menuConfig?.menuImageUrl ||
+      process.env.NOA_MENU_IMAGE_URL ||
+      process.env.NOA_WELCOME_IMAGE_URL ||
+      lookupMediaFromPool('WELCOME_CARD') ||
+      ''
+  ).trim();
+  if (envUrl) {
+    candidates.push({ type: 'url', value: toDirectMediaUrl(envUrl), source: 'menu_url' });
+  }
+  return candidates;
 }
 
 async function loadMenuMedia() {
   if (!MessageMedia) return null;
-  const src = resolveMenuImageSource();
-  if (!src) return null;
-  if (src.type === 'file') {
-    return MessageMedia.fromFilePath(src.value);
+  const candidates = resolveMenuImageCandidates();
+  if (!candidates.length) return null;
+  const loaded = await loadVerifiedImageMedia(candidates, { filenameHint: 'noa_menu', timeoutMs: 6000 });
+  if (!loaded.ok) {
+    throw new Error(loaded.reason || 'menu_media_invalid');
   }
-  const media = await Promise.race([
-    MessageMedia.fromUrl(src.value, { unsafeMime: true }),
-    new Promise((_, reject) => setTimeout(() => reject(new Error('media_fetch_timeout_6s')), 6000))
-  ]);
-  if (!media || !media.mimetype || String(media.mimetype).startsWith('text/')) {
-    throw new Error('invalid_media_mimetype: ' + (media?.mimetype || 'empty'));
-  }
-  return media;
+  return loaded;
 }
 
 // ==============================================================================
@@ -596,28 +1017,81 @@ async function sendAsNoa(jid, text, originalMsg = null) {
     console.log('🛑 [חסימת הראל]: נמנע מענה להראל');
     return null;
   }
-  registerNoaOutgoingMessage(text);
+  const cleanText = stripImageUrlsFromText(text) || String(text || '').trim();
+  registerNoaOutgoingMessage(cleanText);
   if (!clientNoa) throw new Error('אין מופע WhatsApp מחובר');
 
   try {
-    const sent = await clientNoa.sendMessage(jid, text, { sendSeen: false });
-    console.log('✅ [נשלח מענה] אל ' + jid + ': "' + String(text).slice(0, 60).replace(/\\n/g, ' ') + '"');
+    const sent = await clientNoa.sendMessage(jid, cleanText, { sendSeen: false });
+    console.log('✅ [נשלח מענה] אל ' + jid + ': "' + cleanText.slice(0, 60).replace(/\\n/g, ' ') + '"');
     return sent;
   } catch (err1) {
     console.warn('⚠️ sendMessage({sendSeen:false}) נכשל עבור ' + jid + ':', err1.message);
     if (originalMsg && typeof originalMsg.reply === 'function') {
       try {
-        const replied = await originalMsg.reply(text);
+        const replied = await originalMsg.reply(cleanText);
         console.log('✅ [נשלח מענה דרך reply] אל ' + jid);
         return replied;
       } catch (err2) {
         console.warn('⚠️ msg.reply נכשל עבור ' + jid + ':', err2.message);
       }
     }
-    const retried = await clientNoa.sendMessage(jid, text);
+    const retried = await clientNoa.sendMessage(jid, cleanText);
     console.log('✅ [נשלח מענה בחלופה רגילה] אל ' + jid);
     return retried;
   }
+}
+
+async function sendImageWithCaptionAsNoa(jid, { candidates = [], caption = '', productLabel = '', originalMsg = null } = {}) {
+  if (String(jid || '').includes('@g.us')) {
+    console.log('🔇 [חסימת קבוצה הרמטית]: נמנע משלוח תמונה בקבוצה ' + jid);
+    return { ok: false, blocked: true, sentAsImage: false };
+  }
+  if (isHarelBlocked(jid)) {
+    console.log('🛑 [חסימת הראל]: נמנע משלוח תמונה להראל');
+    return { ok: false, blocked: true, sentAsImage: false };
+  }
+
+  const { cleanText, extractedUrls } = extractAndStripImageUrls(caption);
+  const finalCaption = cleanText || (productLabel ? \`📦 *\${productLabel}*\\n👉 רוצה שאוסיף להזמנה?\` : '📦 פרטי המוצר מצורפים.');
+  const mergedCandidates = [
+    ...(Array.isArray(candidates) ? candidates : [candidates]).filter(Boolean),
+    ...extractedUrls.map((u) => ({ type: 'url', value: u, source: 'extracted_from_text' }))
+  ];
+
+  if (mergedCandidates.length > 0 && clientNoa) {
+    const loaded = await loadVerifiedImageMedia(mergedCandidates, {
+      filenameHint: productLabel || 'saban_product'
+    });
+    if (loaded.ok && loaded.media) {
+      registerNoaOutgoingMessage(finalCaption);
+      try {
+        const sent = await clientNoa.sendMessage(jid, loaded.media, {
+          caption: finalCaption,
+          sendSeen: false
+        });
+        console.log(
+          \`📷 [נשלחה תמונה] אל \${jid} | \${productLabel || 'מוצר'} (\${loaded.mimetype}) | כיתוב: "\${finalCaption.slice(0, 60).replace(/\\n/g, ' ')}"\`
+        );
+        return { ok: true, sentAsImage: true, mimetype: loaded.mimetype, caption: finalCaption, sent };
+      } catch (sendErr) {
+        try {
+          const sentRetry = await clientNoa.sendMessage(jid, loaded.media, { caption: finalCaption });
+          console.log(
+            \`📷 [נשלחה תמונה] אל \${jid} | \${productLabel || 'מוצר'} (\${loaded.mimetype}) | כיתוב: "\${finalCaption.slice(0, 60).replace(/\\n/g, ' ')}"\`
+          );
+          return { ok: true, sentAsImage: true, mimetype: loaded.mimetype, caption: finalCaption, sent: sentRetry };
+        } catch (retryErr) {
+          console.warn('⚠️ [תמונה נכשלה בשליחה] עובר למענה טקסט נקי אל ' + jid + ':', retryErr?.message || sendErr?.message);
+        }
+      }
+    } else {
+      console.log(\`ℹ️ [אין תמונה תקינה - מענה טקסט נקי] אל \${jid} | \${productLabel || 'מוצר'} (סיבה: \${loaded.reason || 'unavailable'})\`);
+    }
+  }
+
+  const sentText = await sendAsNoa(jid, finalCaption, originalMsg);
+  return { ok: true, sentAsImage: false, caption: finalCaption, sent: sentText };
 }
 
 async function sendMenuWithImage(jid, profile, originalMsg = null) {
@@ -626,15 +1100,15 @@ async function sendMenuWithImage(jid, profile, originalMsg = null) {
   if (isHarelBlocked(jid)) return null;
 
   try {
-    const media = await loadMenuMedia();
-    if (media && clientNoa) {
+    const loaded = await loadMenuMedia();
+    if (loaded && loaded.media && clientNoa) {
       registerNoaOutgoingMessage(menuText);
-      const sent = await clientNoa.sendMessage(jid, media, { caption: menuText, sendSeen: false });
-      console.log('✅ [נשלח תפריט עם תמונה] אל ' + jid);
+      const sent = await clientNoa.sendMessage(jid, loaded.media, { caption: menuText, sendSeen: false });
+      console.log(\`📷 [נשלחה תמונה] אל \${jid} | תפריט ראשי (\${loaded.mimetype})\`);
       return sent;
     }
   } catch (err) {
-    console.warn('⚠️ שליחת תמונת תפריט נכשלה, שולח טקסט תפריט רגיל:', err.message);
+    console.warn('⚠️ שליחת תמונת תפריט נכשלה, שולח טקסט תפריט נקי:', err.message);
   }
 
   return sendAsNoa(jid, menuText, originalMsg);
@@ -774,11 +1248,13 @@ function formatLogisticsProductRowCanvas(prod) {
     p.youtubeUrl ? \`🎬 *סרטון יוטיוב:* \${p.youtubeUrl}\` : null
   ].filter(Boolean);
 
-  return formatNoaWhatsAppReply({
-    headline: \`מילון_לוגסטי · \${p.name || p.sku}\`,
-    bullets,
-    question: 'האם להוסיף את המוצר להזמנה או לחפש מוצר נוסף?'
-  });
+  return stripImageUrlsFromText(
+    formatNoaWhatsAppReply({
+      headline: \`מילון_לוגסטי · \${p.name || p.sku}\`,
+      bullets,
+      question: 'האם להוסיף את המוצר להזמנה או לחפש מוצר נוסף?'
+    })
+  );
 }
 
 // ==============================================================================
@@ -1493,12 +1969,27 @@ async function runBrainTool(name, input, ctx) {
       case 'get_orders':
         return await callSabanBackend('get_orders', { phone: ctx.phone });
       case 'lookup_logistics_product': {
-        const rows = await fetchLogisticsCatalogRows(input.query || '');
+        const query = String(input.query || '').trim();
+        const rows = await fetchLogisticsCatalogRows(query);
+        const topRow = rows[0] || null;
+        const imageCandidates = topRow ? resolveProductImageCandidates(topRow, query) : [];
+        if (topRow && ctx.mediaDispatch && imageCandidates.length > 0) {
+          const enrichedTop = enrichLogisticsProductRow(topRow);
+          ctx.mediaDispatch.pending = {
+            productLabel: enrichedTop.name || enrichedTop.sku || query || 'מוצר',
+            candidates: imageCandidates,
+            defaultCaption: buildProductCaption(topRow)
+          };
+        }
         return {
           ok: true,
           count: rows.length,
-          products: rows.slice(0, 5),
-          canvas: rows.length ? formatLogisticsProductRowCanvas(rows[0]) : 'לא נמצא מוצר תואם במילון_לוגסטי'
+          products: rows.slice(0, 5).map((r) => sanitizeProductRowForBrain(r)),
+          hasVerifiedImageCandidate: imageCandidates.length > 0,
+          imageDeliveryNote: imageCandidates.length > 0
+            ? 'השרת יצרף אוטומטית את תמונת המוצר כקובץ מדיה (Image + Caption) — לעולם אל תדביקי כתובת URL של תמונה בתוך הטקסט!'
+            : 'אין תמונה מאומתת למוצר זה — עני בטקסט נקי בלבד בלי להדביק קישור לתמונה.',
+          canvas: topRow ? buildProductCaption(topRow) : 'לא נמצא מוצר תואם במילון_לוגסטי'
         };
       }
       case 'inject_order_to_sheet': {
@@ -1730,7 +2221,7 @@ function brainRuntimeBlock() {
   ].filter(Boolean).join('\\n');
 }
 
-async function runNoaAutonomousBrain(text, profile, phone, chatId, contactDoc = null) {
+async function runNoaAutonomousBrain(text, profile, phone, chatId, contactDoc = null, mediaDispatch = null) {
   const p = profile || {};
   const isolated = buildIsolatedBrainContext(contactDoc, p, phone, chatId);
   const isPersonal = isolated.scope === 'personal';
@@ -1753,8 +2244,9 @@ async function runNoaAutonomousBrain(text, profile, phone, chatId, contactDoc = 
         '',
         brainRuntimeBlock(),
         '',
-        '--- הנחיות קליטת שטח (מדיה + מיקום) ---',
+        '--- הנחיות קליטת שטח (מדיה + מיקום) ותמונות מוצרים ---',
         '- אם הטקסט כולל פענוח של תמונת מוצר או כתב יד ממחברת קבלן, חפשי כל פריט בעזרת הכלי lookup_logistics_product מול טאב מילון_לוגסטי לפני מתן תשובה סופית.',
+        '- כאשר לקוח שואל על מוצר או מבקש תמונה של מוצר (כמו פלסטומר AD700 של תרמוקיר), חפשי בכלי lookup_logistics_product. לעולם אל תדביקי כתובת URL של תמונה בתוך טקסט ההודעה! השרת מצרף את תמונת המוצר אוטומטית כקובץ מדיה ישיר לוואטסאפ. כתבי כיתוב קצר וברור (שם המוצר, משקל/אריזה והצעה להמשך הזמנה).',
         '- אם יש מיקום שטח משותף (Google Maps / נ.צ.) בהקשר הלקוח או בהודעה, השתמשי בו אוטומטית ככתובת אתר הפריקה בכלי inject_order_to_sheet ואל תבקשי מהלקוח להקליד כתובת שוב.',
         '',
         '--- כרטיס זיכרון לקוח עסקי ---',
@@ -1771,6 +2263,7 @@ async function runNoaAutonomousBrain(text, profile, phone, chatId, contactDoc = 
       phone,
       chatId,
       contactDoc,
+      mediaDispatch,
       contactName: isolated.contextPayload.identity?.displayName || p.customerName || p.firstName || '',
       ...(isPersonal ? { allowedToolsOverride: ['handoff_to_human'] } : {})
     }
@@ -2199,10 +2692,24 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
   if (!personalOnly) {
     const prodCmd = text.match(/^(?:מוצר|מילון\\s*לוגסטי|פרטי\\s*מוצר)\\s+(.+)$/i);
     if (prodCmd && prodCmd[1]) {
-      const rows = await fetchLogisticsCatalogRows(prodCmd[1].trim());
-      const reply = rows.length ? formatLogisticsProductRowCanvas(rows[0]) : 'לא נמצא מוצר תואם במילון_לוגסטי.';
-      await sendAsNoa(msg.from, reply, msg);
-      commitTurn(reply, currentStage, 'LOGISTICS_LOOKUP');
+      const prodQuery = prodCmd[1].trim();
+      const rows = await fetchLogisticsCatalogRows(prodQuery);
+      if (rows.length) {
+        const enriched = enrichLogisticsProductRow(rows[0]);
+        const candidates = resolveProductImageCandidates(rows[0], prodQuery);
+        const caption = buildProductCaption(rows[0]);
+        const sentRes = await sendImageWithCaptionAsNoa(msg.from, {
+          candidates,
+          caption,
+          productLabel: enriched.name || enriched.sku || prodQuery,
+          originalMsg: msg
+        });
+        commitTurn(sentRes.caption || caption, currentStage, 'LOGISTICS_LOOKUP');
+      } else {
+        const notFoundReply = 'לא נמצא מוצר תואם במילון_לוגסטי.';
+        await sendAsNoa(msg.from, notFoundReply, msg);
+        commitTurn(notFoundReply, currentStage, 'LOGISTICS_LOOKUP');
+      }
       return;
     }
 
@@ -2236,10 +2743,32 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
       ? \`\\n[מיקום שטח שמור של הלקוח: \${storedLoc.summary}]\`
       : '';
     const stagePrefix = !personalOnly && currentStage && currentStage !== 'ROOT' ? \`[מסלול פעיל: \${currentStage}] \` : '';
-    const reply = await runNoaAutonomousBrain(stagePrefix + text + locNote, profile, phone, msg.from, contactDoc);
+    const mediaDispatch = { pending: null };
+    const reply = await runNoaAutonomousBrain(stagePrefix + text + locNote, profile, phone, msg.from, contactDoc, mediaDispatch);
     if (reply) {
-      await sendAsNoa(msg.from, reply, msg);
-      commitTurn(reply, personalOnly ? 'PERSONAL' : currentStage, personalOnly ? 'PERSONAL_CHAT' : 'AI_REPLY');
+      const { cleanText, extractedUrls } = extractAndStripImageUrls(reply);
+      const pending = mediaDispatch.pending;
+      const poolFallbackUrls = !personalOnly && !pending && /תמונה|תשלח.*תמונה|צילום|מראה|אריזה|דוגמה|מוצר/i.test(text)
+        ? resolveMediaPoolProductMatches(text.split(/[\\s,./()]+/).filter((w) => w.length >= 3)).map((u) => ({ type: 'url', value: u, source: 'media_pool_text' }))
+        : [];
+      const allCandidates = [
+        ...(pending?.candidates || []),
+        ...extractedUrls.map((u) => ({ type: 'url', value: u, source: 'ai_extracted' })),
+        ...poolFallbackUrls
+      ];
+
+      if (allCandidates.length > 0) {
+        const sentRes = await sendImageWithCaptionAsNoa(msg.from, {
+          candidates: allCandidates,
+          caption: cleanText || pending?.defaultCaption || '',
+          productLabel: pending?.productLabel || 'מוצר',
+          originalMsg: msg
+        });
+        commitTurn(sentRes.caption || cleanText, personalOnly ? 'PERSONAL' : currentStage, personalOnly ? 'PERSONAL_CHAT' : 'AI_PRODUCT_MEDIA');
+      } else {
+        await sendAsNoa(msg.from, cleanText || reply, msg);
+        commitTurn(cleanText || reply, personalOnly ? 'PERSONAL' : currentStage, personalOnly ? 'PERSONAL_CHAT' : 'AI_REPLY');
+      }
       return;
     }
     console.warn('⚠️ מוח AI לא החזיר תשובה עבור ' + phone + ' — שולח מענה חלופי');
@@ -2307,12 +2836,24 @@ function isRamiCommand(bodyText) {
 async function handleRamiControlCommand(msg) {
   const textTrimmed = String(msg.body || '').trim();
   const textNorm = textTrimmed.toLowerCase().replace(/[,;?!.״"']+/g, ' ').replace(/\\s+/g, ' ').trim();
-  const replyTarget = (txt) => sendAsNoa(msg.from || getOwnerJid(), txt);
+  const targetJid = msg.from || getOwnerJid();
+  const replyTarget = (txt) => sendAsNoa(targetJid, txt);
 
   const prodMatch = textTrimmed.match(/^(?:מוצר|מילון\\s*לוגסטי|פרטי\\s*מוצר)\\s+(.+)$/i);
   if (prodMatch && prodMatch[1]) {
-    const rows = await fetchLogisticsCatalogRows(prodMatch[1].trim());
-    await replyTarget(rows.length ? formatLogisticsProductRowCanvas(rows[0]) : 'לא נמצא מוצר תואם במילון_לוגסטי.');
+    const prodQuery = prodMatch[1].trim();
+    const rows = await fetchLogisticsCatalogRows(prodQuery);
+    if (rows.length) {
+      const enriched = enrichLogisticsProductRow(rows[0]);
+      await sendImageWithCaptionAsNoa(targetJid, {
+        candidates: resolveProductImageCandidates(rows[0], prodQuery),
+        caption: buildProductCaption(rows[0]),
+        productLabel: enriched.name || enriched.sku || prodQuery,
+        originalMsg: msg
+      });
+    } else {
+      await replyTarget('לא נמצא מוצר תואם במילון_לוגסטי.');
+    }
     return true;
   }
 
@@ -2351,15 +2892,31 @@ async function handleRamiControlCommand(msg) {
   }
 
   if (brainAvailable()) {
+    const mediaDispatch = { pending: null };
     const reply = await runBrainLoop({
-      system: 'את נועה, העוזרת האישית והמבצעית של ראמי מסארווה. עני בקצרה ודיוק.',
+      system: 'את נועה, העוזרת האישית והמבצעית של ראמי מסארווה. עני בקצרה ודיוק. כשנשלפת תמונת מוצר מ-lookup_logistics_product, השרת מצרף אותה אוטומטית כקובץ מדיה — אל תדביקי כתובת URL של תמונה בטקסט.',
       circle: 'owner',
       historyKey: 'owner',
       userText: textTrimmed,
-      ctx: { phone: getOwnerPhone(), contactName: 'ראמי' }
+      ctx: { phone: getOwnerPhone(), contactName: 'ראמי', mediaDispatch }
     });
     if (reply) {
-      await replyTarget(reply);
+      const { cleanText, extractedUrls } = extractAndStripImageUrls(reply);
+      const pending = mediaDispatch.pending;
+      const allCandidates = [
+        ...(pending?.candidates || []),
+        ...extractedUrls.map((u) => ({ type: 'url', value: u, source: 'owner_ai_extracted' }))
+      ];
+      if (allCandidates.length > 0) {
+        await sendImageWithCaptionAsNoa(targetJid, {
+          candidates: allCandidates,
+          caption: cleanText || pending?.defaultCaption || '',
+          productLabel: pending?.productLabel || 'מוצר',
+          originalMsg: msg
+        });
+      } else {
+        await replyTarget(cleanText || reply);
+      }
       return true;
     }
   }
@@ -2606,13 +3163,24 @@ app.get('/api/ituran', async (_req, res) => {
 
 app.post('/api/send', async (req, res) => {
   try {
-    const { jid, text } = req.body || {};
-    if (!jid || !text) return res.status(400).json({ ok: false, error: 'missing_jid_or_text' });
+    const { jid, text, imageUrl, caption, productLabel } = req.body || {};
+    const finalCaption = String(caption || text || '').trim();
+    if (!jid || (!finalCaption && !imageUrl)) {
+      return res.status(400).json({ ok: false, error: 'missing_jid_or_text' });
+    }
     if (String(jid).includes('@g.us') || isHarelBlocked(jid)) {
       return res.status(403).json({ ok: false, error: 'blocked_by_safety_policy' });
     }
-    await sendAsNoa(jid, text);
-    return res.json({ ok: true });
+    if (imageUrl) {
+      const sentRes = await sendImageWithCaptionAsNoa(jid, {
+        candidates: [{ type: 'url', value: toDirectMediaUrl(String(imageUrl)), source: 'api_send' }],
+        caption: finalCaption,
+        productLabel: String(productLabel || 'מוצר')
+      });
+      return res.json({ ok: true, sentAsImage: Boolean(sentRes?.sentAsImage) });
+    }
+    await sendAsNoa(jid, finalCaption);
+    return res.json({ ok: true, sentAsImage: false });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
   }

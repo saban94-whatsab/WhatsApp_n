@@ -120,6 +120,13 @@ interface LiveNoaConfig {
     friendsList?: Array<{phone?: string; name?: string}>;
     chameleonSimPhones?: string[];
   };
+  mediaPool?: Array<{
+    code?: string;
+    eventType?: string;
+    url?: string;
+    active?: boolean;
+    triggers?: string;
+  }>;
 }
 
 interface SharedLocationData {
@@ -744,8 +751,282 @@ interface CloudSendResult {
   sent: boolean;
   wamid?: string;
   previewText: string;
-  messageType: 'text' | 'interactive';
+  messageType: 'text' | 'interactive' | 'image';
+  sentAsImage?: boolean;
   nextStage?: string;
+}
+
+function toDirectCloudMediaUrl(rawUrl: string): string {
+  const u = String(rawUrl || '').trim();
+  if (!u) return '';
+  const driveMatch = u.match(/https?:\/\/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
+  if (driveMatch && driveMatch[1]) {
+    return `https://drive.google.com/uc?export=download&id=${driveMatch[1]}`;
+  }
+  return u;
+}
+
+function isSafeCloudMediaUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '169.254.169.254' ||
+      host.endsWith('.internal')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isCloudImageLikeUrl(rawUrl: string): boolean {
+  const u = String(rawUrl || '').trim();
+  if (!/^https?:\/\//i.test(u)) return false;
+  if (/youtube\.com|youtu\.be|maps\.google\.com|goo\.gl\/maps|waze\.com/i.test(u)) return false;
+  if (/\.(?:jpg|jpeg|png|webp|gif|bmp|avif)(?:[?#]|$)/i.test(u)) return true;
+  if (/drive\.google\.com\/(?:file\/d\/|uc\?)/i.test(u)) return true;
+  if (/lh3\.googleusercontent\.com\//i.test(u)) return true;
+  if (/raw\.githubusercontent\.com\/.*\/(?:images?|img|media|assets)\//i.test(u)) return true;
+  if (/cloudinary\.com\/.*\/image\//i.test(u) || /firebasestorage\.googleapis\.com\//i.test(u)) return true;
+  return false;
+}
+
+function extractAndStripCloudImageUrls(text: string): {cleanText: string; extractedUrls: string[]} {
+  const raw = String(text || '');
+  if (!raw) return {cleanText: '', extractedUrls: []};
+  const extractedUrls: string[] = [];
+  const pushUrl = (u: string) => {
+    const cleaned = toDirectCloudMediaUrl(u.replace(/[),.;!?\]]+$/, '').trim());
+    if (cleaned && isCloudImageLikeUrl(cleaned) && !extractedUrls.includes(cleaned)) {
+      extractedUrls.push(cleaned);
+    }
+  };
+
+  let out = raw.replace(/!?\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/gi, (full, _alt, url) => {
+    if (isCloudImageLikeUrl(url)) {
+      pushUrl(url);
+      return '';
+    }
+    return full;
+  });
+
+  out = out.replace(/https?:\/\/[^\s<>"{}|\\^`[\]]+/gi, (match) => {
+    const trimmed = match.replace(/[),.;!?]+$/, '');
+    if (isCloudImageLikeUrl(trimmed)) {
+      pushUrl(trimmed);
+      return '';
+    }
+    return match;
+  });
+
+  out = out
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/g, ''))
+    .filter((line) => {
+      const stripped = line.replace(/[•*\-_:\s🖼️📷📸🔗()[\]]+/g, '').trim();
+      if (!stripped && /(?:🖼️|📷|📸|תמונה|קישור|לינק|image|photo)/i.test(line)) return false;
+      if (/^(?:•\s*)?(?:🖼️|📷|📸)?\s*\*?(?:תמונת\s*מוצר|תמונה|קישור\s*לתמונה|קישור\s*תמונה|לינק\s*לתמונה)\*?\s*:?\s*$/i.test(line.trim())) {
+        return false;
+      }
+      return true;
+    })
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return {cleanText: out, extractedUrls};
+}
+
+function detectCloudImageMime(buf: Uint8Array): string {
+  if (!buf || buf.length < 12) return '';
+  const headAscii = Buffer.from(buf.slice(0, 64)).toString('utf8').trimStart().toLowerCase();
+  if (
+    headAscii.startsWith('<!doctype') ||
+    headAscii.startsWith('<html') ||
+    headAscii.startsWith('<head') ||
+    headAscii.startsWith('<?xml') ||
+    headAscii.startsWith('{') ||
+    headAscii.startsWith('[')
+  ) {
+    return '';
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return '';
+}
+
+async function verifyCloudRemoteImageUrl(
+  rawUrl: string,
+): Promise<{ok: true; directUrl: string; mimetype: string} | {ok: false; reason: string}> {
+  const directUrl = toDirectCloudMediaUrl(rawUrl);
+  if (!isSafeCloudMediaUrl(directUrl)) {
+    return {ok: false, reason: 'unsafe_or_invalid_url'};
+  }
+  try {
+    const res = await fetch(directUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(7000),
+      headers: {
+        'User-Agent': 'NoaAI-WebhookMediaVerifier/1.0',
+        Accept: 'image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5',
+      },
+    });
+    if (!res.ok) return {ok: false, reason: `http_${res.status}`};
+    const headerMime = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (headerMime.startsWith('text/') || headerMime.includes('html') || headerMime.includes('json') || headerMime.includes('xml')) {
+      return {ok: false, reason: `non_image_content_type:${headerMime}`};
+    }
+    const arr = new Uint8Array(await res.arrayBuffer());
+    if (arr.length < 64 || arr.length > 10 * 1024 * 1024) {
+      return {ok: false, reason: 'invalid_image_size'};
+    }
+    const magicMime = detectCloudImageMime(arr);
+    const verifiedMime = magicMime || (headerMime.startsWith('image/') && !headerMime.includes('svg') ? headerMime : '');
+    if (!verifiedMime || !verifiedMime.startsWith('image/')) {
+      return {ok: false, reason: 'invalid_image_bytes'};
+    }
+    return {ok: true, directUrl, mimetype: verifiedMime};
+  } catch (err) {
+    return {ok: false, reason: err instanceof Error ? err.message : 'fetch_failed'};
+  }
+}
+
+function resolveCloudMediaPoolMatches(queryText: string, liveConfig: LiveNoaConfig): string[] {
+  const pool = Array.isArray(liveConfig.mediaPool) ? liveConfig.mediaPool : [];
+  if (!pool.length) return [];
+  const tokens = String(queryText || '')
+    .split(/[\s,./()!?״"']+/)
+    .map((t) => t.trim().toLowerCase())
+    .filter((t) => t.length >= 3);
+  if (!tokens.length) return [];
+
+  const nonProductCodes = new Set(['WELCOME_CARD', 'SUCCESS_ORDER', 'NOA_HERO_COMPOSITE', 'SUCCESS_MEETING']);
+  const hits: string[] = [];
+
+  for (const item of pool) {
+    if (!item || item.active === false || !item.url) continue;
+    const codeUpper = String(item.code || '').toUpperCase();
+    if (nonProductCodes.has(codeUpper)) continue;
+    const hay = [item.code, item.triggers, item.eventType].filter(Boolean).join(' ').toLowerCase();
+    const matched = tokens.some((tok) => {
+      if (codeUpper === `SKU_${tok.toUpperCase()}` || codeUpper === tok.toUpperCase()) return true;
+      return hay.includes(tok);
+    });
+    if (matched) {
+      const direct = toDirectCloudMediaUrl(item.url);
+      if (direct && !hits.includes(direct)) hits.push(direct);
+    }
+  }
+  return hits;
+}
+
+async function lookupCloudCatalogProductImage(
+  queryText: string,
+): Promise<{urls: string[]; productLabel: string; defaultCaption?: string}> {
+  const gasUrl = String(process.env.GAS_WEBAPP_URL || '').trim();
+  if (!gasUrl || !isSafeCloudMediaUrl(gasUrl)) {
+    return {urls: [], productLabel: ''};
+  }
+  try {
+    const cleanQ = String(queryText || '')
+      .replace(/^(?:מוצר|מילון\s*לוגסטי|פרטי\s*מוצר|שלח(?:י)?\s*תמונה\s*(?:של)?|תמונה\s*(?:של)?)\s*/i, '')
+      .trim()
+      .slice(0, 80);
+    if (!cleanQ) return {urls: [], productLabel: ''};
+
+    const res = await fetch(gasUrl, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({action: 'getCatalog', query: cleanQ, q: cleanQ}),
+    });
+    if (!res.ok) return {urls: [], productLabel: ''};
+    const data = (await res.json().catch(() => ({}))) as {
+      rows?: Array<Record<string, unknown>>;
+      products?: Array<Record<string, unknown>>;
+      data?: Array<Record<string, unknown>>;
+    };
+    const rows = Array.isArray(data.rows)
+      ? data.rows
+      : Array.isArray(data.products)
+        ? data.products
+        : Array.isArray(data.data)
+          ? data.data
+          : [];
+    if (!rows.length) return {urls: [], productLabel: ''};
+
+    const top = rows[0];
+    const name = String(top.name || top['שם מוצר'] || top['שם'] || top.sku || cleanQ).trim();
+    const sku = String(top.sku || top['מק"ט'] || top['מקט'] || '').trim();
+    const pkg = String(top.pkg || top['אריזה'] || top.unit || top['יחידה'] || '').trim();
+    const weight = String(top.weightTon || top['משקל'] || '').trim();
+    const rawCandidates = [
+      top.imageUrl,
+      top.image_url,
+      top.imgUrl,
+      top.img,
+      top.image,
+      top.photoUrl,
+      top.photo,
+      top.picture,
+      top.mediaUrl,
+      top['תמונה'],
+      top['תמונת מוצר'],
+      top['קישור תמונה'],
+      top['קישור לתמונה'],
+    ]
+      .map((v) => toDirectCloudMediaUrl(String(v || '').trim()))
+      .filter((u) => u && isSafeCloudMediaUrl(u) && !/youtube\.com|youtu\.be/i.test(u));
+
+    const captionLines = [
+      `📦 *${name}*`,
+      sku ? `• *מק"ט:* ${sku}` : null,
+      pkg || weight ? `• *אריזה / משקל:* ${[pkg, weight ? `${weight} טון` : ''].filter(Boolean).join(' · ')}` : null,
+      '',
+      '👉 רוצה שאוסיף את המוצר להזמנה?',
+    ].filter((l) => l !== null);
+
+    return {
+      urls: Array.from(new Set(rawCandidates)),
+      productLabel: name || sku,
+      defaultCaption: captionLines.join('\n'),
+    };
+  } catch {
+    return {urls: [], productLabel: ''};
+  }
 }
 
 function getCloudApiConfig() {
@@ -780,14 +1061,15 @@ async function sendCloudText(
   extraBlocked: string[] = [],
   nextStage?: string,
 ): Promise<CloudSendResult> {
+  const cleanText = extractAndStripCloudImageUrls(text).cleanText || String(text || '').trim();
   if (isBlockedPhone(to, extraBlocked)) {
-    return {sent: false, previewText: text, messageType: 'text', nextStage};
+    return {sent: false, previewText: cleanText, messageType: 'text', nextStage};
   }
   const cfg = getCloudApiConfig();
   const cleanTo = to.replace(/\D/g, '');
   if (!cfg.ready || !cleanTo) {
     console.warn('Cloud API not configured (missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN)');
-    return {sent: false, previewText: text, messageType: 'text', nextStage};
+    return {sent: false, previewText: cleanText, messageType: 'text', nextStage};
   }
 
   const res = await fetch(`https://graph.facebook.com/${cfg.version}/${cfg.phoneNumberId}/messages`, {
@@ -801,7 +1083,7 @@ async function sendCloudText(
       recipient_type: 'individual',
       to: cleanTo,
       type: 'text',
-      text: {body: text},
+      text: {body: cleanText.slice(0, 4096)},
     }),
   });
 
@@ -816,10 +1098,88 @@ async function sendCloudText(
   return {
     sent: true,
     wamid: data?.messages?.[0]?.id,
-    previewText: text,
+    previewText: cleanText,
     messageType: 'text',
+    sentAsImage: false,
     nextStage,
   };
+}
+
+async function sendCloudImageWithCaption(
+  to: string,
+  opts: {
+    candidates: string[];
+    caption: string;
+    productLabel?: string;
+    extraBlocked?: string[];
+    nextStage?: string;
+  },
+): Promise<CloudSendResult> {
+  const extraBlocked = opts.extraBlocked || [];
+  const {cleanText, extractedUrls} = extractAndStripCloudImageUrls(opts.caption);
+  const finalCaption =
+    cleanText ||
+    (opts.productLabel ? `📦 *${opts.productLabel}*\n👉 רוצה שאוסיף את המוצר להזמנה?` : '📦 פרטי המוצר מצורפים.');
+
+  if (isBlockedPhone(to, extraBlocked)) {
+    return {sent: false, previewText: finalCaption, messageType: 'text', nextStage: opts.nextStage};
+  }
+
+  const cfg = getCloudApiConfig();
+  const cleanTo = to.replace(/\D/g, '');
+  if (!cfg.ready || !cleanTo) {
+    console.warn('Cloud API not configured (missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN)');
+    return {sent: false, previewText: finalCaption, messageType: 'text', nextStage: opts.nextStage};
+  }
+
+  const allUrls = Array.from(new Set([...(opts.candidates || []), ...extractedUrls].filter(Boolean)));
+  for (const url of allUrls) {
+    const verified = await verifyCloudRemoteImageUrl(url);
+    if (!verified.ok) continue;
+
+    try {
+      const res = await fetch(`https://graph.facebook.com/${cfg.version}/${cfg.phoneNumberId}/messages`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: cleanTo,
+          type: 'image',
+          image: {
+            link: verified.directUrl,
+            caption: finalCaption.slice(0, 1024),
+          },
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: {message?: string};
+        messages?: Array<{id?: string}>;
+      };
+      if (res.ok) {
+        console.log(
+          `📷 [נשלחה תמונה] אל ${cleanTo} | ${opts.productLabel || 'מוצר'} (${verified.mimetype}) | כיתוב: "${finalCaption.slice(0, 60).replace(/\n/g, ' ')}"`,
+        );
+        return {
+          sent: true,
+          wamid: data?.messages?.[0]?.id,
+          previewText: finalCaption,
+          messageType: 'image',
+          sentAsImage: true,
+          nextStage: opts.nextStage,
+        };
+      }
+      console.warn('Cloud Image Send failed, trying fallback:', data?.error?.message || res.status);
+    } catch (err) {
+      console.warn('Cloud Image Send error, trying fallback:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  console.log(`ℹ️ [אין תמונה תקינה - מענה טקסט נקי] אל ${cleanTo} | ${opts.productLabel || 'מוצר'}`);
+  return sendCloudText(to, finalCaption, extraBlocked, opts.nextStage);
 }
 
 async function sendInteractiveButtons(
@@ -1105,7 +1465,7 @@ async function generateNoaGeminiReply(
           storedSharedLocation
             ? `מיקום שטח משותף (כתובת אתר מאומתת לשיגור): ${storedSharedLocation.summary}`
             : 'מיקום שטח משותף: לא סופק עדיין'
-        }\nכרטיס עסקי מתמשך: ${JSON.stringify(contactDoc?.business_context || {})}\nאם התקבל פענוח הקלטה או תמונה (רשימת קבלן/מוצר), סכמי ללקוח את הפריטים והכמויות שזוהו ואשרי האם נדרש מנוף או פריקה ידנית. אם יש מיקום שטח משותף, השתמשי בו אוטומטית ככתובת האתר בלי לבקש שוב. אם הלקוח מבקש מחיר או נציג, אשרי שהפנייה מועברת לראמי.`,
+        }\nכרטיס עסקי מתמשך: ${JSON.stringify(contactDoc?.business_context || {})}\nאם התקבל פענוח הקלטה או תמונה (רשימת קבלן/מוצר), סכמי ללקוח את הפריטים והכמויות שזוהו ואשרי האם נדרש מנוף או פריקה ידנית. אם יש מיקום שטח משותף, השתמשי בו אוטומטית ככתובת האתר בלי לבקש שוב. לעולם אל תדביקי כתובת URL של תמונה בתוך טקסט ההודעה — כשהלקוח מבקש מוצר או תמונת מוצר, השרת מצרף את תמונת המוצר אוטומטית כקובץ מדיה וכל שעלייך לעשות הוא לכתוב כיתוב קצר וברור (שם מוצר, משקל/אריזה והצעה להמשך הזמנה). אם הלקוח מבקש מחיר או נציג, אשרי שהפנייה מועברת לראמי.`,
       ]
         .filter(Boolean)
         .join('\n\n');
@@ -1986,6 +2346,7 @@ async function processMetaWebhookPayload(
             act.currentStage,
           );
         } else {
+          const mergedInbound = itemRes.mergedText || act.inboundText;
           const aiReply = await generateNoaGeminiReply(
             db,
             act.convId,
@@ -1993,12 +2354,40 @@ async function processMetaWebhookPayload(
             act.customerName,
             act.e164Phone,
             act.currentStage,
-            itemRes.mergedText || act.inboundText,
+            mergedInbound,
             act.sharedLocation,
             act.contactDoc,
           );
           if (aiReply) {
-            sendResult = await sendCloudText(act.to, aiReply, extraBlocked, act.currentStage);
+            const {cleanText, extractedUrls} = extractAndStripCloudImageUrls(aiReply);
+            let productCandidates = [...extractedUrls];
+            let productLabel = '';
+            let defaultCaption = '';
+
+            if (!act.personalOnly) {
+              const wantsProductPhoto =
+                /^(?:מוצר|מילון\s*לוגסטי|פרטי\s*מוצר)\s+/i.test(mergedInbound) ||
+                /תמונה|תשלח|תשלחי|צילום|אריזה|פלסטומר|תרמוקיר|AD\s?\d{2,4}|\b\d{5,6}\b/i.test(mergedInbound);
+              if (wantsProductPhoto || productCandidates.length > 0) {
+                const poolUrls = resolveCloudMediaPoolMatches(`${mergedInbound} ${cleanText}`, liveConfig);
+                const catalogHit = await lookupCloudCatalogProductImage(mergedInbound);
+                productCandidates = Array.from(new Set([...poolUrls, ...catalogHit.urls, ...productCandidates]));
+                productLabel = catalogHit.productLabel || '';
+                defaultCaption = catalogHit.defaultCaption || '';
+              }
+            }
+
+            if (productCandidates.length > 0) {
+              sendResult = await sendCloudImageWithCaption(act.to, {
+                candidates: productCandidates,
+                caption: cleanText || defaultCaption,
+                productLabel: productLabel || 'מוצר',
+                extraBlocked,
+                nextStage: act.currentStage,
+              });
+            } else {
+              sendResult = await sendCloudText(act.to, cleanText || aiReply, extraBlocked, act.currentStage);
+            }
           } else if (act.personalOnly) {
             const personalFallback = act.contactDoc?.identity?.isMom
               ? '❤️ שלום אמא היקרה! הודעתך התקבלה והועברה מיד לראמי, הוא יחזור אלייך בהקדם האפשרי.'

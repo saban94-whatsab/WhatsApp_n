@@ -1,0 +1,2688 @@
+// ==============================================================================
+// נועה AI — שרת מאוחד דינאמי (noa_server_2.mjs) | ח. סבן חומרי בניין (1994) בע"מ
+// נוצר ויוצא אוטומטית מתוך סטודיו נועה (גרסת קונפיגורציה: v1)
+// הרצה: node noa_server_2.mjs (Node 18+)
+// ==============================================================================
+import { createRequire as __createRequireEnv } from 'module';
+import { fileURLToPath as __fileURLToPathEnv } from 'url';
+import __pathEnv from 'path';
+
+try {
+  const __reqEnv = __createRequireEnv(import.meta.url);
+  const __fsEnv = __reqEnv('fs');
+  const __envPath = __pathEnv.join(__pathEnv.dirname(__fileURLToPathEnv(import.meta.url)), '.env');
+  if (__fsEnv.existsSync(__envPath)) {
+    const __lines = __fsEnv.readFileSync(__envPath, 'utf8').split('\n');
+    for (const __rawLine of __lines) {
+      const __line = __rawLine.trim();
+      if (!__line || __line.startsWith('#')) continue;
+      const __eq = __line.indexOf('=');
+      if (__eq <= 0) continue;
+      const __k = __line.slice(0, __eq).trim();
+      let __v = __line.slice(__eq + 1).trim().replace(/\r$/, '');
+      if ((__v.startsWith('"') && __v.endsWith('"')) || (__v.startsWith("'") && __v.endsWith("'"))) {
+        __v = __v.slice(1, -1);
+      }
+      if (__k && !process.env[__k]) {
+        process.env[__k] = __v;
+      }
+    }
+  }
+} catch (_) {}
+
+import { createRequire } from 'module';
+import { fileURLToPath } from 'url';
+import path from 'path';
+import {
+  TRUCK_SPECS,
+  callSabanBackend,
+  enrichLogisticsProductRow,
+  fetchLogisticsCatalogRows,
+  gasConnectorInfo
+} from './gas_connector.mjs';
+
+const require = createRequire(import.meta.url);
+const fs = require('fs');
+const nodeCrypto = require('crypto');
+const express = require('express');
+const cors = require('cors');
+const qrcodeTerminal = require('qrcode-terminal');
+const QRCode = require('qrcode');
+const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const onlyDigits = (v) => String(v || '').replace(/\D/g, '');
+const csvEnv = (name, def = '') => String(process.env[name] || def).split(',').map((s) => s.trim()).filter(Boolean);
+
+// ==============================================================================
+// קונפיגורציה דינאמית (מוטמעת מהעריכה + סנכרון חי מול /api/noa/config)
+// ==============================================================================
+const NOA_DYNAMIC_CONFIG_URL = process.env.NOA_DYNAMIC_CONFIG_URL || "https://wts-app-noa.vercel.app/api/noa/config?configId=noa_server_main";
+const NOA_SERVER_SECRET = process.env.NOA_SERVER_SECRET || '';
+const NOA_CONTACTS_API_URL = process.env.NOA_CONTACTS_API_URL || (
+  NOA_DYNAMIC_CONFIG_URL
+    ? NOA_DYNAMIC_CONFIG_URL.replace(/\/api\/noa\/config(?:\?.*)?$/i, '/api/noa/contacts')
+    : ''
+);
+
+let LIVE_CONFIG = {
+  "version": 1,
+  "brainProvider": "gemini",
+  "brainModel": "gemini-2.5-flash",
+  "temperaturePercent": 30,
+  "maxHistory": 16,
+  "maxRounds": 6,
+  "agentHours": "17:30-07:00",
+  "commandMode": "scheduled",
+  "allMuted": false,
+  "draftMode": true,
+  "ownerPhone": "972508861080",
+  "dispatchGroupId": "120363428842730390@g.us",
+  "systemPrompt": "את נועה, הסדרנית הדיגיטלית של ח. סבן חומרי בניין (1994) בהוד השרון, בניהולו של ראמי מסארווה.\nעני בעברית ברורה, אדיבה ומדויקת. הקפידי לשמור על הפרדה מלאה בין פניות עסקיות (הזמנות, אתרים, מלאי, לוגיסטיקה) לבין פניות פרטיות וחברים.",
+  "runtimeRules": "- מספר הטלפון של הפונה מוזרק על ידי השרת. אין לבקש מספר מגוף ההודעה.\n- לפני רישום הזמנה: סיכום ואישור מפורש של הלקוח. לרשום פעם אחת בלבד.\n- מחירים, הנחות, תשלומים, תלונות ובקשת נציג: handoff_to_human.\n- שאלה אחת בכל הודעה. טקסט וואטסאפ פשוט (*הדגשה*, בלי טבלאות).",
+  "menuConfig": {
+    "title": "ברוך הבא ל-*ח. סבן חומרי בניין (1994)* 🏗️",
+    "greetingKnown": "שלום {{name}} 👋",
+    "greetingGuest": "שלום רב 👋",
+    "subtitle": "איך אוכל לעזור לך היום? בחר מסלול:",
+    "separator": "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+    "footer": "👉 *השב בספרה 1, 2 או 3* (0 לחזרה לתפריט)",
+    "menuImageUrl": "https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/welcom.jpeg",
+    "routes": [
+      {
+        "key": "1",
+        "emoji": "1️⃣",
+        "label": "הזמנה חדשה",
+        "stage": "NEW_ORDER",
+        "autoReply": "מצוין 🏗️ *מסלול 1: הזמנה חדשה* — כתוב לי שם לקוח, כתובת האתר ורשימת החומרים."
+      },
+      {
+        "key": "2",
+        "emoji": "2️⃣",
+        "label": "עזרה בהקמת הזמנה",
+        "stage": "ASSISTED_ORDER",
+        "autoReply": "בשמחה 🛠️ *מסלול 2: עזרה בהקמת הזמנה* — לאיזה שלב עבודה אתה צריך חומרים?"
+      },
+      {
+        "key": "3",
+        "emoji": "3️⃣",
+        "label": "פנייה פרטית לראמי",
+        "stage": "RAMI_PRIVATE_MENU",
+        "autoReply": "👨‍💼 *מסלול 3: פנייה פרטית לראמי* — השב 1 לקביעת פגישה בסניף התלמיד 6 או 2 לפתיחת משימה."
+      }
+    ],
+    "replyCardStyle": {
+      "defaultEmoji": "👤",
+      "bulletIcon": "•",
+      "questionPrefix": "👉",
+      "sampleHeadline": "מילון_לוגסטי · חול ים סבן"
+    }
+  },
+  "routingConfig": {
+    "ramiPhones": [
+      "972508860896",
+      "0508860896",
+      "140901368230048",
+      "46772210659365"
+    ],
+    "harelPhones": [
+      "972505227724",
+      "0505227724"
+    ],
+    "momPhones": [
+      "972523402355",
+      "0523402355"
+    ],
+    "chameleonSimPhones": [
+      "972508861080"
+    ],
+    "friendsList": [],
+    "chameleonRoles": [
+      {
+        "keyword": "קבלן",
+        "tier": "VIP_CONTRACTOR"
+      },
+      {
+        "keyword": "ספק",
+        "tier": "SUPPLIER_LOGISTICS"
+      },
+      {
+        "keyword": "רגיש",
+        "tier": "SENSITIVE_CUSTOMER"
+      },
+      {
+        "keyword": "חבר",
+        "tier": "PERSONAL_FRIENDS"
+      },
+      {
+        "keyword": "לקוח",
+        "tier": "CUSTOMER"
+      },
+      {
+        "keyword": "חדש",
+        "tier": "NEW"
+      },
+      {
+        "keyword": "הנהלה",
+        "tier": "VERED"
+      }
+    ],
+    "botMenuMarkers": [
+      "חזרה לתפריט הראשי",
+      "חזרה לתפריט קודם",
+      "סיימתי, תודה",
+      "האם נוכל לעזור לך במשהו נוסף",
+      "פניה לשירות ותמיכה",
+      "לקוחות ענ\"א"
+    ]
+  },
+  "mediaPool": [
+    {
+      "code": "WELCOME_CARD",
+      "eventType": "WELCOME_CARD",
+      "url": "https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/welcom.jpeg",
+      "active": true,
+      "triggers": "תפריט, פתיחה, שלום"
+    },
+    {
+      "code": "SUCCESS_ORDER",
+      "eventType": "הצלחה",
+      "url": "https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/Designer.png",
+      "active": true,
+      "triggers": "הזמנה אושרה, הצלחה"
+    },
+    {
+      "code": "NOA_HERO_COMPOSITE",
+      "eventType": "פתיחה",
+      "url": "https://drive.google.com/file/d/1LFeKhj5IEbWFXhb5gKESaJvlx1WpaVHs/view?usp=drivesdk",
+      "active": true,
+      "triggers": "באנר, פתיחה"
+    },
+    {
+      "code": "BRANCH_HAHARASH",
+      "eventType": "מיקום",
+      "url": "https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/harash.jpg",
+      "active": true,
+      "triggers": "החרש 10, סניף ראשי"
+    },
+    {
+      "code": "BRANCH_HATALMID",
+      "eventType": "מיקום",
+      "url": "https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/talmed.jpg",
+      "active": true,
+      "triggers": "התלמיד 6, פגישה"
+    },
+    {
+      "code": "SKU_10002",
+      "eventType": "מוצר",
+      "url": "https://drive.google.com/file/d/16HMK8P4K065Um6qIX_g8UbfEgtimWVZ-/view",
+      "active": true,
+      "triggers": "10002"
+    },
+    {
+      "code": "SKU_112260",
+      "eventType": "PRODUCT_IMAGE",
+      "url": "https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/112260.jpg",
+      "active": true,
+      "triggers": "112260"
+    },
+    {
+      "code": "SUCCESS_MEETING",
+      "eventType": "MEETING_SUCCESS",
+      "url": "https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/invest2.jpg",
+      "active": true,
+      "triggers": "פגישה נקבעה"
+    }
+  ],
+  "toolsConfig": [
+    {
+      "name": "find_customer",
+      "description": "מזהה את הלקוח לפי המספר המאומת של השולח מול טאב לקוחות ב-GAS.",
+      "customerEnabled": true,
+      "ownerEnabled": false
+    },
+    {
+      "name": "get_orders",
+      "description": "מחזיר הזמנות פעילות והיסטוריית אספקות של הלקוח המזוהה בלבד.",
+      "customerEnabled": true,
+      "ownerEnabled": false
+    },
+    {
+      "name": "lookup_logistics_product",
+      "description": "מחפש מוצר בטאב מילון_לוגסטי (getCatalog) ומחזיר תמונה, סרטון יוטיוב, משקל וכללי פריקה.",
+      "customerEnabled": true,
+      "ownerEnabled": true
+    },
+    {
+      "name": "inject_order_to_sheet",
+      "description": "רושם הזמנה בגיליון המערכת המאוחדת פעם אחת בלבד, רק אחרי אישור מפורש של הלקוח לסיכום.",
+      "customerEnabled": true,
+      "ownerEnabled": false
+    },
+    {
+      "name": "handoff_to_human",
+      "description": "מעביר את הפנייה לראמי בנושאי מחיר, הנחות, תשלומים, תעודות משלוח או בקשת נציג.",
+      "customerEnabled": true,
+      "ownerEnabled": false
+    },
+    {
+      "name": "get_ituran_pto",
+      "description": "מושך סטטוס חי מאיתוראן (אירועי PTO מנוף ועצירות אחרונות של חכמת ועלי) דרך GAS.",
+      "customerEnabled": true,
+      "ownerEnabled": true
+    },
+    {
+      "name": "get_sites",
+      "description": "שולף רשימת אתרי בנייה פעילים ומאומתים ללקוח מהמערכת המאוחדת.",
+      "customerEnabled": true,
+      "ownerEnabled": true
+    },
+    {
+      "name": "create_task",
+      "description": "יוצר משימת עבודה או משימה פרטית עבור ראמי עם מיקום ותזכורת.",
+      "customerEnabled": false,
+      "ownerEnabled": true
+    },
+    {
+      "name": "list_tasks",
+      "description": "מציג את רשימת המשימות הפעילות של ראמי.",
+      "customerEnabled": false,
+      "ownerEnabled": true
+    },
+    {
+      "name": "complete_task",
+      "description": "מסמן משימה כבוצעה או סגורה להיום.",
+      "customerEnabled": false,
+      "ownerEnabled": true
+    }
+  ],
+  "tasks": [
+    {
+      "id": "task_morning_dispatch",
+      "kind": "work",
+      "title": "בדיקת סידור בוקר משאיות ואיטוראן",
+      "dow": 0,
+      "dueTime": "06:45",
+      "place": "סניף החרש 10 הוד השרון",
+      "leadMin": 15,
+      "status": "active"
+    }
+  ]
+};
+
+function toDirectMediaUrl(rawUrl) {
+  const u = String(rawUrl || '').trim();
+  if (!u) return '';
+  const driveMatch = u.match(/https?:\/\/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
+  if (driveMatch && driveMatch[1]) {
+    return `https://drive.google.com/uc?export=download&id=${driveMatch[1]}`;
+  }
+  return u;
+}
+
+function getHarelPhones() {
+  const envList = process.env.HAREL_PHONES ? csvEnv('HAREL_PHONES') : [];
+  return Array.from(new Set([...(LIVE_CONFIG.routingConfig?.harelPhones || []), ...envList])).map(onlyDigits).filter(Boolean);
+}
+
+function getRamiPhones() {
+  const envList = process.env.RAMI_PHONES ? csvEnv('RAMI_PHONES') : [];
+  return Array.from(new Set([...(LIVE_CONFIG.routingConfig?.ramiPhones || []), ...envList])).map(onlyDigits).filter(Boolean);
+}
+
+function getMomPhones() {
+  const envList = process.env.MOM_PHONES ? csvEnv('MOM_PHONES') : [];
+  return Array.from(new Set(['972523402355', '0523402355', ...(LIVE_CONFIG.routingConfig?.momPhones || []), ...envList])).map(onlyDigits).filter(Boolean);
+}
+
+function getChameleonSimPhones() {
+  const envList = process.env.CHAMELEON_SIM_PHONES ? csvEnv('CHAMELEON_SIM_PHONES') : [];
+  return Array.from(new Set([...(LIVE_CONFIG.routingConfig?.chameleonSimPhones || []), LIVE_CONFIG.ownerPhone || '972508861080', ...envList]));
+}
+
+function getChameleonRolesMap() {
+  const out = {};
+  for (const r of LIVE_CONFIG.routingConfig?.chameleonRoles || []) {
+    if (r?.keyword && r?.tier) out[String(r.keyword).trim()] = String(r.tier).trim();
+  }
+  return out;
+}
+
+function getMediaPool() {
+  const list = Array.isArray(LIVE_CONFIG.mediaPool) ? LIVE_CONFIG.mediaPool : [];
+  return list
+    .filter((m) => m && m.code && m.url && m.active !== false)
+    .map((m) => ({ ...m, url: toDirectMediaUrl(m.url) }));
+}
+
+function lookupMediaFromPool(codeOrEvent) {
+  const target = String(codeOrEvent || '').trim();
+  if (!target) return null;
+  const hit = getMediaPool().find(
+    (m) => m.code.toUpperCase() === target.toUpperCase() || String(m.eventType || '').toUpperCase() === target.toUpperCase()
+  );
+  return hit ? hit.url : null;
+}
+
+function phoneInList(value, list) {
+  const d = onlyDigits(String(value || '').replace(/@.*/, ''));
+  if (d.length < 7) return false;
+  return list.some((p) => {
+    const t = onlyDigits(p);
+    return t && (d === t || (t.length >= 9 && d.length >= 9 && d.endsWith(t.slice(-9))));
+  });
+}
+
+function isHarelBlocked(value) {
+  return phoneInList(value, getHarelPhones());
+}
+
+function isMomContact(value) {
+  return phoneInList(value, getMomPhones());
+}
+
+function isBotMenuOrSystemMessage(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  const menuMarkers = LIVE_CONFIG.routingConfig?.botMenuMarkers || [
+    'חזרה לתפריט הראשי',
+    'חזרה לתפריט קודם',
+    'סיימתי, תודה',
+    'האם נוכל לעזור לך במשהו נוסף',
+    'פניה לשירות ותמיכה',
+    'לקוחות ענ"א'
+  ];
+  const hits = menuMarkers.filter((m) => t.includes(m)).length;
+  return hits >= 1 && (t.includes('*1*') || t.includes('*2*') || t.includes('*3*') || t.includes('חזרה לתפריט'));
+}
+
+function formatNoaWhatsAppReply({ emoji, headline = '', bullets = [], body = '', question = '', footer = '' } = {}) {
+  const style = LIVE_CONFIG.menuConfig?.replyCardStyle || {};
+  const sep = LIVE_CONFIG.menuConfig?.separator || '━━━━━━━━━━━━━━━━━━━━━━━━━━━━';
+  const headEmoji = emoji || style.defaultEmoji || '👤';
+  const bulletChar = style.bulletIcon || '•';
+  const qPrefix = style.questionPrefix || '👉';
+
+  let res = headEmoji + ' *' + headline + '*\n' + sep + '\n';
+  if (body) res += body + '\n';
+  if (bullets && bullets.length > 0) {
+    const icons = [bulletChar, '•', '📍', '📞', '🏢', '🏷️', '🏗️', '🤝', '🚚', '💬', '📝', '♻️', '📅', '⏰', '🖼️', '🎬', '📦', '⚖️', '📏', '🔢'];
+    const lines = bullets.map((b) => (icons.some((ic) => b.startsWith(ic)) ? b : bulletChar + ' ' + b));
+    res += lines.join('\n') + '\n';
+  }
+  if (footer) res += '\n' + footer + '\n';
+  if (question) res += '\n' + qPrefix + ' *' + question + '*';
+  return res.trim();
+}
+globalThis.formatNoaWhatsAppReply = formatNoaWhatsAppReply;
+
+function buildDesignedMenuText(profile) {
+  const menu = LIVE_CONFIG.menuConfig || {};
+  const name = String((profile && (profile.firstName || profile.customerName)) || '').trim();
+  const known = profile && profile.found !== false && name;
+  const greeting = known
+    ? String(menu.greetingKnown || 'שלום {{name}} 👋').replace('{{name}}', name)
+    : String(menu.greetingGuest || 'שלום רב 👋');
+  const sep = menu.separator || '━━━━━━━━━━━━━━━━━━━━━━━━━━━━';
+  const routes = Array.isArray(menu.routes) ? menu.routes : [];
+
+  return [
+    menu.title || 'ברוך הבא ל-*ח. סבן חומרי בניין (1994)* 🏗️',
+    greeting,
+    menu.subtitle || 'איך אוכל לעזור לך היום? בחר מסלול:',
+    sep,
+    ...routes.map((r) => `${r.emoji || ''} ${r.label || ''}`.trim()),
+    sep,
+    menu.footer || '👉 *השב בספרה 1, 2 או 3* (0 לחזרה לתפריט)'
+  ].filter(Boolean).join('\n');
+}
+
+function resolveMenuImageSource() {
+  const envUrl = String(
+    LIVE_CONFIG.menuConfig?.menuImageUrl ||
+      process.env.NOA_MENU_IMAGE_URL ||
+      process.env.NOA_WELCOME_IMAGE_URL ||
+      lookupMediaFromPool('WELCOME_CARD') ||
+      ''
+  ).trim();
+  if (envUrl) return { type: 'url', value: toDirectMediaUrl(envUrl) };
+
+  const candidates = [
+    process.env.NOA_MENU_IMAGE_PATH,
+    process.env.NOA_WELCOME_IMAGE_PATH,
+    path.join(__dirname, 'noa-menu.jpg'),
+    path.join(__dirname, 'noa-menu.png'),
+    path.join(__dirname, 'data', 'noa-menu.jpg'),
+    path.join(__dirname, 'data', 'noa-menu.png')
+  ].filter(Boolean);
+
+  for (const p of candidates) {
+    const resolved = path.isAbsolute(p) ? p : path.join(__dirname, p);
+    if (fs.existsSync(resolved)) {
+      return { type: 'file', value: resolved };
+    }
+  }
+  return null;
+}
+
+async function loadMenuMedia() {
+  if (!MessageMedia) return null;
+  const src = resolveMenuImageSource();
+  if (!src) return null;
+  if (src.type === 'file') {
+    return MessageMedia.fromFilePath(src.value);
+  }
+  const media = await Promise.race([
+    MessageMedia.fromUrl(src.value, { unsafeMime: true }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('media_fetch_timeout_6s')), 6000))
+  ]);
+  if (!media || !media.mimetype || String(media.mimetype).startsWith('text/')) {
+    throw new Error('invalid_media_mimetype: ' + (media?.mimetype || 'empty'));
+  }
+  return media;
+}
+
+// ==============================================================================
+// ניהול מצב, קבצי גיבוי וסנכרון חי מהענן (/api/noa/config)
+// ==============================================================================
+const AGENT_DATA_FILE = path.join(__dirname, 'data', 'noa-agent.json');
+const NOA_TASKS_FILE = path.join(__dirname, 'tasks.json');
+const NOA_DAYS = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת'];
+
+function readJsonSafe(p, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+let agentState = {
+  commandMode: LIVE_CONFIG.commandMode || 'scheduled',
+  allMuted: Boolean(LIVE_CONFIG.allMuted),
+  customerProfiles: {},
+  friendsList: LIVE_CONFIG.routingConfig?.friendsList || [],
+  knowledge: [],
+  customerInquiries: [],
+  harelTasks: [],
+  chatMutes: {}
+};
+
+function loadAgentState() {
+  try {
+    const dir = path.dirname(AGENT_DATA_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    if (fs.existsSync(AGENT_DATA_FILE)) {
+      const saved = JSON.parse(fs.readFileSync(AGENT_DATA_FILE, 'utf8'));
+      const wasStaleMuted = Boolean(saved.allMuted) && !LIVE_CONFIG.allMuted;
+      agentState = {
+        ...agentState,
+        ...saved,
+        commandMode: LIVE_CONFIG.commandMode || 'scheduled',
+        allMuted: Boolean(LIVE_CONFIG.allMuted)
+      };
+      if (wasStaleMuted) {
+        console.log('🔊 בוטלה השתקה ישנה מהדיסק (noa-agent.json) בהתאם להגדרות השרת הפעילות.');
+        saveAgentState();
+      }
+    }
+    if (agentState.allMuted) {
+      console.warn('⚠️ [השתקה פעילה]: allMuted=true (מצב: ' + agentState.commandMode + ') — נועה לא תענה ללקוחות עד לביטול השתקה!');
+    }
+  } catch (err) {
+    console.warn('⚠️ שגיאה בקריאת noa-agent.json:', err.message);
+  }
+}
+
+function saveAgentState() {
+  try {
+    fs.writeFileSync(AGENT_DATA_FILE, JSON.stringify(agentState, null, 2), 'utf8');
+  } catch (err) {
+    console.error('❌ שגיאה בשמירת noa-agent.json:', err.message);
+  }
+}
+loadAgentState();
+globalThis.agentState = agentState;
+
+let noaTasks = readJsonSafe(NOA_TASKS_FILE, null) || LIVE_CONFIG.tasks || [];
+
+function saveNoaTasks() {
+  try {
+    const tmp = NOA_TASKS_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(noaTasks, null, 2));
+    fs.renameSync(tmp, NOA_TASKS_FILE);
+  } catch (e) {
+    console.warn('⚠️ שמירת tasks.json נכשלה:', e.message);
+  }
+}
+
+const BRAIN_TOOL_PROPS = {
+  find_customer: { props: {}, required: [] },
+  get_orders: { props: {}, required: [] },
+  lookup_logistics_product: {
+    props: { query: { type: 'string', description: 'מק"ט או שם מוצר / סלנג לחיפוש במילון_לוגסטי' } },
+    required: ['query']
+  },
+  inject_order_to_sheet: {
+    props: {
+      customerName: { type: 'string', description: 'שם הלקוח או החברה' },
+      address: { type: 'string', description: 'כתובת מדויקת של אתר הפריקה' },
+      itemsText: { type: 'string', description: 'פירוט חומרים, כמויות ופקדונות 1:1' },
+      unloadingType: { type: 'string', description: 'אופן הפריקה באתר', enum: ['מנוף', 'ידני'] },
+      requestedTime: { type: 'string', description: 'מועד אספקה מבוקש' }
+    },
+    required: ['customerName', 'address', 'itemsText', 'unloadingType', 'requestedTime']
+  },
+  handoff_to_human: {
+    props: {
+      reason: { type: 'string', description: 'סיבת ההעברה לראמי' },
+      summary: { type: 'string', description: 'תמצית השיחה ב-2 משפטים' },
+      privateForRami: { type: 'boolean', description: 'האם מדובר בפנייה פרטית' }
+    },
+    required: ['reason', 'summary']
+  },
+  get_ituran_pto: {
+    props: { plate: { type: 'string', description: 'מספר רישוי (615-41-002 או 651-51-701)' } },
+    required: []
+  },
+  get_sites: {
+    props: { customerNo: { type: 'string', description: 'מספר לקוח בקומקס' } },
+    required: []
+  },
+  create_task: {
+    props: {
+      kind: { type: 'string', description: 'סוג המשימה', enum: ['work', 'private'] },
+      title: { type: 'string', description: 'כותרת המשימה' },
+      dueDate: { type: 'string', description: 'תאריך יעד YYYY-MM-DD' },
+      recurringDow: { type: 'number', description: 'יום בשבוע (0-6)' },
+      dueTime: { type: 'string', description: 'שעת יעד HH:MM' },
+      place: { type: 'string', description: 'מיקום' },
+      notify: { type: 'boolean', description: 'האם לשלוח התראה' },
+      children: { type: 'string', description: 'פרטי ילדים אם רלוונטי' }
+    },
+    required: ['kind', 'title']
+  },
+  list_tasks: {
+    props: { kind: { type: 'string', description: 'סינון סוג משימה', enum: ['work', 'private', 'all'] } },
+    required: []
+  },
+  complete_task: {
+    props: { id: { type: 'string', description: 'מזהה המשימה' } },
+    required: ['id']
+  }
+};
+
+function getBrainToolsRegistry() {
+  const tools = {};
+  const customerToolset = [];
+  const ownerToolset = [];
+
+  for (const item of LIVE_CONFIG.toolsConfig || []) {
+    const schema = BRAIN_TOOL_PROPS[item.name] || { props: {}, required: [] };
+    tools[item.name] = {
+      description: item.description || item.name,
+      props: schema.props,
+      required: schema.required
+    };
+    if (item.customerEnabled) customerToolset.push(item.name);
+    if (item.ownerEnabled) ownerToolset.push(item.name);
+  }
+
+  return { tools, toolsets: { customer: customerToolset, owner: ownerToolset } };
+}
+
+function applyDynamicConfig(nextCfg) {
+  if (!nextCfg || typeof nextCfg !== 'object') return false;
+  LIVE_CONFIG = {
+    ...LIVE_CONFIG,
+    ...nextCfg,
+    menuConfig: { ...LIVE_CONFIG.menuConfig, ...(nextCfg.menuConfig || {}) },
+    routingConfig: { ...LIVE_CONFIG.routingConfig, ...(nextCfg.routingConfig || {}) }
+  };
+  agentState.commandMode = LIVE_CONFIG.commandMode || agentState.commandMode;
+  agentState.allMuted = Boolean(LIVE_CONFIG.allMuted);
+  if (Array.isArray(LIVE_CONFIG.routingConfig?.friendsList)) {
+    agentState.friendsList = LIVE_CONFIG.routingConfig.friendsList;
+  }
+  if (Array.isArray(LIVE_CONFIG.tasks) && LIVE_CONFIG.tasks.length) {
+    noaTasks = LIVE_CONFIG.tasks;
+    saveNoaTasks();
+  }
+  return true;
+}
+
+let lastCloudSyncWarningKey = '';
+
+async function fetchDynamicNoaConfig() {
+  if (!NOA_DYNAMIC_CONFIG_URL || !NOA_SERVER_SECRET) return null;
+  const res = await fetch(NOA_DYNAMIC_CONFIG_URL, {
+    headers: {
+      Authorization: `Bearer ${NOA_SERVER_SECRET}`,
+      Accept: 'application/json'
+    },
+    signal: AbortSignal.timeout(10000)
+  });
+
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  const rawBody = await res.text();
+  const snippet = rawBody.replace(/\s+/g, ' ').trim().slice(0, 140);
+
+  if (!contentType.includes('application/json') || /^</.test(rawBody.trim())) {
+    const warnKey = `non_json|${res.status}|${contentType}|${NOA_DYNAMIC_CONFIG_URL}`;
+    if (lastCloudSyncWarningKey !== warnKey) {
+      lastCloudSyncWarningKey = warnKey;
+      console.warn(
+        `⚠️ NOA_DYNAMIC_CONFIG_URL החזירה תגובה שאינה JSON (HTTP ${res.status}, content-type="${contentType || 'unknown'}") מ-${NOA_DYNAMIC_CONFIG_URL}\n   תצוגה מקדימה: ${snippet}\n   💡 בדוק ב-.env ש-NOA_DYNAMIC_CONFIG_URL מצביע לשרת Vercel אמיתי (למשל https://wts-app-noa.vercel.app/api/noa/config?configId=noa_server_main) ולא לדף SPA/פרוקסי שמחזיר index.html.`
+      );
+    }
+    return null;
+  }
+
+  let payload = null;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    throw new Error(`Invalid JSON response (HTTP ${res.status}): ${snippet}`);
+  }
+
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${payload?.error || snippet}`);
+  }
+
+  lastCloudSyncWarningKey = '';
+  return payload;
+}
+
+async function syncDynamicConfigFromCloud() {
+  if (!NOA_DYNAMIC_CONFIG_URL || !NOA_SERVER_SECRET) return false;
+  try {
+    const payload = await fetchDynamicNoaConfig();
+    if (payload?.ok && payload?.config) {
+      if (Number(payload.config.version || 0) !== Number(LIVE_CONFIG.version || 0)) {
+        applyDynamicConfig(payload.config);
+        console.log(`🔄 קונפיגורציית נועה עודכנה מהענן לגרסה v${LIVE_CONFIG.version}`);
+      }
+      return true;
+    }
+  } catch (err) {
+    const msg = err?.message || String(err);
+    const warnKey = `err|${msg}`;
+    if (lastCloudSyncWarningKey !== warnKey) {
+      lastCloudSyncWarningKey = warnKey;
+      console.warn('⚠️ סנכרון קונפיגורציה מהענן דולג:', msg);
+    }
+  }
+  return false;
+}
+
+function getOwnerPhone() {
+  return onlyDigits(process.env.OWNER_PHONE || LIVE_CONFIG.ownerPhone || '972508861080');
+}
+
+function getOwnerJid() {
+  return getOwnerPhone() + '@c.us';
+}
+
+function getDispatchGroupId() {
+  return process.env.DISPATCH_GROUP_ID || LIVE_CONFIG.dispatchGroupId || '120363428842730390@g.us';
+}
+
+function nowIL() {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Jerusalem',
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    weekday: 'short'
+  }).formatToParts(new Date()).map((x) => [x.type, x.value]));
+  const h = String(+p.hour % 24).padStart(2, '0');
+  return {
+    date: `${p.year}-${p.month}-${p.day}`,
+    hm: `${h}:${p.minute}`,
+    min: +h * 60 + +p.minute,
+    dow: { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }[p.weekday]
+  };
+}
+const fmtILDate = (n) => n.date.split('-').reverse().join('.');
+const hm2min = (s) => +String(s).slice(0, 2) * 60 + +String(s).slice(3, 5);
+const taskDueToday = (t, n) => (t.dow != null ? t.dow === n.dow : t.dueDate === n.date);
+
+function startNoaTasksEngine() {
+  setInterval(() => {
+    const n = nowIL();
+    for (const t of noaTasks) {
+      if (t.status !== 'active' || !t.dueTime || !taskDueToday(t, n) || t.lastRemindedDate === n.date) continue;
+      const at = hm2min(t.dueTime);
+      if (n.min >= at - (t.leadMin ?? 15) && n.min <= at + 120) {
+        t.lastRemindedDate = n.date;
+        saveNoaTasks();
+        sendAsNoa(getOwnerJid(), `⏰ ${t.kind === 'private' ? '🔒' : '💼'} ${t.title} ב-${t.dueTime}`).catch(() => {});
+      }
+    }
+  }, 60 * 1000);
+  console.log(`🗂️ מנוע משימות פעיל | משימות: ${noaTasks.length} | מצב טיוטה: ${Boolean(LIVE_CONFIG.draftMode)}`);
+}
+
+const customerSessionState = new Map();
+const SESSION_TTL_MS = 30 * 60 * 1000;
+function getCustomerStage(chatId) {
+  const rec = customerSessionState.get(chatId);
+  if (!rec || Date.now() - rec.updatedAt > SESSION_TTL_MS) {
+    customerSessionState.delete(chatId);
+    return null;
+  }
+  return rec.stage;
+}
+function setCustomerStage(chatId, stage) {
+  customerSessionState.set(chatId, { stage, updatedAt: Date.now() });
+}
+
+function normPhoneForApi(p) {
+  const d = String(p || '').replace(/\D/g, '');
+  if (d.startsWith('972')) return d;
+  if (d.startsWith('0')) return '972' + d.slice(1);
+  if (d.length === 9) return '972' + d;
+  return d;
+}
+
+const recentOutgoingTexts = new Set();
+function registerNoaOutgoingMessage(text) {
+  if (!text) return;
+  const sig = String(text).slice(0, 60);
+  recentOutgoingTexts.add(sig);
+  setTimeout(() => recentOutgoingTexts.delete(sig), 15000);
+}
+
+async function sendAsNoa(jid, text, originalMsg = null) {
+  if (String(jid || '').includes('@g.us')) {
+    console.log('🔇 [חסימת קבוצה הרמטית]: נמנע מענה בקבוצה ' + jid);
+    return null;
+  }
+  if (isHarelBlocked(jid)) {
+    console.log('🛑 [חסימת הראל]: נמנע מענה להראל');
+    return null;
+  }
+  registerNoaOutgoingMessage(text);
+  if (!clientNoa) throw new Error('אין מופע WhatsApp מחובר');
+
+  try {
+    const sent = await clientNoa.sendMessage(jid, text, { sendSeen: false });
+    console.log('✅ [נשלח מענה] אל ' + jid + ': "' + String(text).slice(0, 60).replace(/\n/g, ' ') + '"');
+    return sent;
+  } catch (err1) {
+    console.warn('⚠️ sendMessage({sendSeen:false}) נכשל עבור ' + jid + ':', err1.message);
+    if (originalMsg && typeof originalMsg.reply === 'function') {
+      try {
+        const replied = await originalMsg.reply(text);
+        console.log('✅ [נשלח מענה דרך reply] אל ' + jid);
+        return replied;
+      } catch (err2) {
+        console.warn('⚠️ msg.reply נכשל עבור ' + jid + ':', err2.message);
+      }
+    }
+    const retried = await clientNoa.sendMessage(jid, text);
+    console.log('✅ [נשלח מענה בחלופה רגילה] אל ' + jid);
+    return retried;
+  }
+}
+
+async function sendMenuWithImage(jid, profile, originalMsg = null) {
+  const menuText = buildDesignedMenuText(profile);
+  if (String(jid || '').includes('@g.us')) return null;
+  if (isHarelBlocked(jid)) return null;
+
+  try {
+    const media = await loadMenuMedia();
+    if (media && clientNoa) {
+      registerNoaOutgoingMessage(menuText);
+      const sent = await clientNoa.sendMessage(jid, media, { caption: menuText, sendSeen: false });
+      console.log('✅ [נשלח תפריט עם תמונה] אל ' + jid);
+      return sent;
+    }
+  } catch (err) {
+    console.warn('⚠️ שליחת תמונת תפריט נכשלה, שולח טקסט תפריט רגיל:', err.message);
+  }
+
+  return sendAsNoa(jid, menuText, originalMsg);
+}
+
+async function notifyRami(text) {
+  const target = getOwnerJid() || '972508860896@c.us';
+  return sendAsNoa(target, text);
+}
+
+async function broadcastToDispatchGroup(text) {
+  const groupId = getDispatchGroupId();
+  if (!groupId || !clientNoa) return null;
+  return clientNoa.sendMessage(groupId, text, { sendSeen: false });
+}
+
+function formatLogisticsProductRowCanvas(prod) {
+  const p = enrichLogisticsProductRow(prod);
+  const bullets = [
+    `🔢 *מק"ט:* ${p.sku || 'לא צוין'}`,
+    `📦 *שם מוצר:* ${p.name || 'לא צוין'}`,
+    `📏 *יחידה:* ${p.unit} | *אריזה:* ${p.pkg || 'תקני'}`,
+    p.weightTon !== '' ? `⚖️ *משקל:* ${p.weightTon} טון` : null,
+    p.keywords.length ? `💬 *מילות מפתח:* ${p.keywords.slice(0, 6).join(', ')}` : null,
+    p.rules ? `📝 *כללי לוגיסטיקה:* ${p.rules}` : null,
+    p.youtubeUrl ? `🎬 *סרטון יוטיוב:* ${p.youtubeUrl}` : null
+  ].filter(Boolean);
+
+  return formatNoaWhatsAppReply({
+    headline: `מילון_לוגסטי · ${p.name || p.sku}`,
+    bullets,
+    question: 'האם להוסיף את המוצר להזמנה או לחפש מוצר נוסף?'
+  });
+}
+
+// ==============================================================================
+// מוח מרכזי: זיקית, כלים ולולאת Gemini / Claude
+// ==============================================================================
+const chameleonState = new Map();
+
+function isChameleonSimulator(phone) {
+  return phoneInList(phone, getChameleonSimPhones());
+}
+
+function handleChameleonControl(phone, text) {
+  const roles = getChameleonRolesMap();
+  const t = String(text || '').trim();
+  const m = t.match(/^(?:זיקית|תפקיד)\s+(\S+)$/);
+  if (m) {
+    const role = roles[m[1]];
+    if (!role) return `🦎 תפקידים זמינים: ${Object.keys(roles).join(' | ')}\nדוגמה: זיקית חבר`;
+    chameleonState.set(onlyDigits(phone), role);
+    if (role === 'PERSONAL_FRIENDS') {
+      return '🤝 עברתי למצב *חבר* אצל נועה (PERSONAL_FRIENDS) — שיחה פתוחה, חמה וישירה בלי טקסיות.\nלחזרה: איפוס זיקית';
+    }
+    return `🦎 עברתי למצב בדיקה: *${m[1]}* (${role}). לחזרה: איפוס זיקית`;
+  }
+  if (/^(איפוס זיקית|זיקית איפוס)$/.test(t)) {
+    chameleonState.delete(onlyDigits(phone));
+    return '🦎 אופסה. חזרתי לזיהוי הרגיל של המספר.';
+  }
+  if (/^מצב זיקית$/.test(t)) {
+    return `🦎 מצב נוכחי: ${chameleonState.get(onlyDigits(phone)) || 'ללא (זיהוי רגיל)'}`;
+  }
+  return null;
+}
+
+function applyChameleonProfile(phone, profile) {
+  const role = chameleonState.get(onlyDigits(phone));
+  if (!role) return profile;
+  if (role === 'NEW') return { found: false, status: 'chameleon' };
+  if (role === 'PERSONAL_FRIENDS') {
+    return {
+      ...(profile || {}),
+      found: true,
+      tier: 'PERSONAL_FRIENDS',
+      isFriend: true,
+      firstName: 'חבר',
+      customerName: 'חבר של ראמי',
+      toneRules: 'מצב חבר אצל נועה: דבר בחום, בגובה העיניים, קצר ולעניין, בלי סרבול של תפריט לקוחות.'
+    };
+  }
+  return {
+    ...(profile || {}),
+    found: true,
+    tier: role,
+    firstName: 'בדיקה',
+    customerName: `זיקית (${role})`,
+    isManagement: role === 'VERED'
+  };
+}
+
+function isFriendContact(phone, profile) {
+  const d = onlyDigits(phone);
+  if (chameleonState.get(d) === 'PERSONAL_FRIENDS') return true;
+  if (profile && (profile.isFriend || profile.tier === 'PERSONAL_FRIENDS' || String(profile.category || '').includes('חבר'))) {
+    return true;
+  }
+  const fList = Array.isArray(agentState.friendsList) ? agentState.friendsList : [];
+  return fList.some((f) => onlyDigits(f.phone) && d.endsWith(onlyDigits(f.phone).slice(-9)));
+}
+
+// ==============================================================================
+// מנוע זיכרון מתמשך לכל מספר וואטסאפ (Contact Memory Document Engine)
+// ==============================================================================
+const MEMORY_ROOT_DIR = path.join(__dirname, 'data', 'memory');
+const MEMORY_CONTACTS_DIR = path.join(MEMORY_ROOT_DIR, 'contacts');
+const MEMORY_ALIASES_FILE = path.join(MEMORY_ROOT_DIR, 'aliases.json');
+const contactMemoryCache = new Map();
+
+function ensureMemoryDirs() {
+  if (!fs.existsSync(MEMORY_CONTACTS_DIR)) {
+    fs.mkdirSync(MEMORY_CONTACTS_DIR, { recursive: true });
+  }
+}
+
+function writeJsonAtomic(targetPath, data) {
+  try {
+    ensureMemoryDirs();
+    const dir = path.dirname(targetPath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmpPath, targetPath);
+    return true;
+  } catch (err) {
+    console.warn('⚠️ כתיבה אטומית נכשלה עבור ' + targetPath + ':', err?.message || err);
+    return false;
+  }
+}
+
+let memoryAliases = { byAlias: {}, byKey: {} };
+function loadMemoryAliases() {
+  ensureMemoryDirs();
+  const saved = readJsonSafe(MEMORY_ALIASES_FILE, null);
+  if (saved && typeof saved === 'object') {
+    memoryAliases = {
+      byAlias: saved.byAlias && typeof saved.byAlias === 'object' ? saved.byAlias : {},
+      byKey: saved.byKey && typeof saved.byKey === 'object' ? saved.byKey : {}
+    };
+  }
+}
+function saveMemoryAliases() {
+  writeJsonAtomic(MEMORY_ALIASES_FILE, memoryAliases);
+}
+loadMemoryAliases();
+
+function normalizeContactPhoneKey(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.toLowerCase().startsWith('lid_')) {
+    const digits = onlyDigits(s.slice(4));
+    return digits ? 'lid_' + digits : '';
+  }
+  if (s.toLowerCase().endsWith('@lid')) {
+    const digits = onlyDigits(s.replace(/@.*/, ''));
+    return digits ? 'lid_' + digits : '';
+  }
+  let digits = onlyDigits(s.replace(/@.*/, ''));
+  if (!digits) return '';
+  if (digits.startsWith('9720') && digits.length >= 12) {
+    digits = '972' + digits.slice(4);
+  } else if (digits.startsWith('05') && digits.length === 10) {
+    digits = '972' + digits.slice(1);
+  } else if (digits.startsWith('0') && digits.length >= 9 && digits.length <= 10) {
+    digits = '972' + digits.slice(1);
+  } else if (digits.length === 9 && digits.startsWith('5')) {
+    digits = '972' + digits;
+  }
+  return digits.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+}
+
+function collectIdentifierVariants(raw) {
+  const out = new Set();
+  const s = String(raw || '').trim();
+  if (!s) return [];
+  out.add(s);
+  const stripped = s.replace(/@.*/, '').trim();
+  if (stripped) out.add(stripped);
+  const norm = normalizeContactPhoneKey(s);
+  if (norm) out.add(norm);
+  const d = onlyDigits(stripped);
+  if (d) {
+    out.add(d);
+    if (d.startsWith('972') && d.length === 12) {
+      out.add('0' + d.slice(3));
+    }
+    if (s.toLowerCase().endsWith('@lid') || s.toLowerCase().startsWith('lid_')) {
+      out.add('lid_' + d);
+      out.add(d + '@lid');
+    } else {
+      out.add((norm || d) + '@c.us');
+    }
+  }
+  return Array.from(out).filter(Boolean).slice(0, 25);
+}
+
+function resolveCanonicalKeyFromAliases(candidates = []) {
+  for (const c of candidates) {
+    for (const v of collectIdentifierVariants(c)) {
+      const mapped = memoryAliases.byAlias[v];
+      if (mapped) return mapped;
+    }
+  }
+  for (const c of candidates) {
+    const k = normalizeContactPhoneKey(c);
+    if (k && !k.startsWith('lid_')) return k;
+  }
+  for (const c of candidates) {
+    const k = normalizeContactPhoneKey(c);
+    if (k) return k;
+  }
+  return '';
+}
+
+function linkContactAliases(phoneKey, rawList = []) {
+  if (!phoneKey) return [];
+  const merged = new Set(Array.isArray(memoryAliases.byKey[phoneKey]) ? memoryAliases.byKey[phoneKey] : []);
+  for (const item of [phoneKey, ...rawList]) {
+    for (const v of collectIdentifierVariants(item)) {
+      merged.add(v);
+      memoryAliases.byAlias[v] = phoneKey;
+    }
+  }
+  const arr = Array.from(merged).slice(0, 25);
+  memoryAliases.byKey[phoneKey] = arr;
+  saveMemoryAliases();
+  return arr;
+}
+
+function contactFilePath(phoneKey) {
+  const safeKey = String(phoneKey || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  return path.join(MEMORY_CONTACTS_DIR, safeKey + '.json');
+}
+
+function createEmptyContactMemory(phoneKey, rawIdentifiers = []) {
+  const nowIso = new Date().toISOString();
+  const normKey = normalizeContactPhoneKey(phoneKey) || String(phoneKey).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const linkedIds = Array.from(new Set([...collectIdentifierVariants(normKey), ...rawIdentifiers.flatMap(collectIdentifierVariants)])).slice(0, 25);
+  return {
+    phoneKey: normKey,
+    rawIdentifiers: linkedIds,
+    identity: {
+      phoneKey: normKey,
+      rawIdentifiers: linkedIds,
+      displayName: '',
+      role: 'unknown',
+      tier: 'STANDARD',
+      isMom: false,
+      isFriend: false,
+      isHarel: false
+    },
+    business_context: {
+      customerNo: '',
+      companyName: '',
+      sites: [],
+      defaultUnloading: '',
+      preferredBranch: '',
+      openOrdersSummary: '',
+      lastOrderAt: ''
+    },
+    personal_context: {
+      relationshipNotes: '',
+      preferences: '',
+      toneRules: '',
+      lastPersonalNoteAt: ''
+    },
+    conversation_state: {
+      stage: 'ROOT',
+      lastIntent: '',
+      sharedLocation: null,
+      lastSeenAt: nowIso,
+      messageCount: 0
+    },
+    recent_turns: [],
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+}
+
+function sanitizeContactTurns(turns, maxLen = 28) {
+  if (!Array.isArray(turns)) return [];
+  const out = [];
+  for (const t of turns) {
+    if (!t || typeof t !== 'object') continue;
+    const text = String(t.text || '').trim().slice(0, 2000);
+    if (!text) continue;
+    out.push({
+      role: t.role === 'assistant' ? 'assistant' : 'user',
+      text,
+      mediaSummary: String(t.mediaSummary || '').trim().slice(0, 300),
+      timestamp: String(t.timestamp || new Date().toISOString()).slice(0, 64)
+    });
+  }
+  return out.slice(-maxLen);
+}
+
+function mergeContactMemoryDocs(baseDoc, incomingDoc, preferredPhoneKey = '') {
+  const a = baseDoc || createEmptyContactMemory(preferredPhoneKey || incomingDoc?.phoneKey || 'unknown');
+  const b = incomingDoc || {};
+  const finalKey = (
+    (preferredPhoneKey && !preferredPhoneKey.startsWith('lid_') && normalizeContactPhoneKey(preferredPhoneKey)) ||
+    (!String(a.phoneKey || '').startsWith('lid_') && normalizeContactPhoneKey(a.phoneKey)) ||
+    (!String(b.phoneKey || '').startsWith('lid_') && normalizeContactPhoneKey(b.phoneKey)) ||
+    normalizeContactPhoneKey(preferredPhoneKey || a.phoneKey || b.phoneKey)
+  );
+  const rawIdentifiers = Array.from(new Set([
+    ...(Array.isArray(a.rawIdentifiers) ? a.rawIdentifiers : []),
+    ...(Array.isArray(b.rawIdentifiers) ? b.rawIdentifiers : []),
+    ...(Array.isArray(a.identity?.rawIdentifiers) ? a.identity.rawIdentifiers : []),
+    ...(Array.isArray(b.identity?.rawIdentifiers) ? b.identity.rawIdentifiers : []),
+    ...collectIdentifierVariants(finalKey)
+  ])).slice(0, 25);
+
+  const isMom = Boolean(a.identity?.isMom || b.identity?.isMom || rawIdentifiers.some(isMomContact));
+  const isFriend = !isMom && Boolean(a.identity?.isFriend || b.identity?.isFriend);
+  const isHarel = Boolean(a.identity?.isHarel || b.identity?.isHarel || rawIdentifiers.some(isHarelBlocked));
+  const role = isHarel
+    ? 'blocked'
+    : isMom
+      ? 'family'
+      : isFriend
+        ? 'friend'
+        : (b.identity?.role && b.identity.role !== 'unknown' ? b.identity.role : a.identity?.role || 'business');
+
+  const mergedSites = Array.from(new Set([
+    ...(Array.isArray(a.business_context?.sites) ? a.business_context.sites : []),
+    ...(Array.isArray(b.business_context?.sites) ? b.business_context.sites : [])
+  ])).filter(Boolean).slice(0, 30);
+
+  const turnsA = sanitizeContactTurns(a.recent_turns);
+  const turnsB = sanitizeContactTurns(b.recent_turns);
+  const mergedTurns = turnsB.length >= turnsA.length ? turnsB : turnsA;
+
+  return {
+    phoneKey: finalKey,
+    rawIdentifiers,
+    identity: {
+      phoneKey: finalKey,
+      rawIdentifiers,
+      displayName: String(b.identity?.displayName || a.identity?.displayName || '').slice(0, 120),
+      role,
+      tier: String(isMom ? 'FAMILY_CORE' : isFriend ? 'PERSONAL_FRIENDS' : (b.identity?.tier || a.identity?.tier || 'STANDARD')).slice(0, 64),
+      isMom,
+      isFriend,
+      isHarel
+    },
+    business_context: {
+      customerNo: String(b.business_context?.customerNo || a.business_context?.customerNo || '').slice(0, 64),
+      companyName: String(b.business_context?.companyName || a.business_context?.companyName || '').slice(0, 160),
+      sites: mergedSites,
+      defaultUnloading: String(b.business_context?.defaultUnloading || a.business_context?.defaultUnloading || '').slice(0, 64),
+      preferredBranch: String(b.business_context?.preferredBranch || a.business_context?.preferredBranch || '').slice(0, 120),
+      openOrdersSummary: String(b.business_context?.openOrdersSummary || a.business_context?.openOrdersSummary || '').slice(0, 1500),
+      lastOrderAt: String(b.business_context?.lastOrderAt || a.business_context?.lastOrderAt || '').slice(0, 64)
+    },
+    personal_context: {
+      relationshipNotes: String(b.personal_context?.relationshipNotes || a.personal_context?.relationshipNotes || '').slice(0, 1500),
+      preferences: String(b.personal_context?.preferences || a.personal_context?.preferences || '').slice(0, 1000),
+      toneRules: String(b.personal_context?.toneRules || a.personal_context?.toneRules || '').slice(0, 600),
+      lastPersonalNoteAt: String(b.personal_context?.lastPersonalNoteAt || a.personal_context?.lastPersonalNoteAt || '').slice(0, 64)
+    },
+    conversation_state: {
+      stage: String(b.conversation_state?.stage || a.conversation_state?.stage || 'ROOT').slice(0, 64),
+      lastIntent: String(b.conversation_state?.lastIntent || a.conversation_state?.lastIntent || '').slice(0, 120),
+      sharedLocation: b.conversation_state?.sharedLocation || a.conversation_state?.sharedLocation || null,
+      lastSeenAt: String(b.conversation_state?.lastSeenAt || a.conversation_state?.lastSeenAt || new Date().toISOString()).slice(0, 64),
+      messageCount: Math.max(Number(a.conversation_state?.messageCount || 0), Number(b.conversation_state?.messageCount || 0))
+    },
+    recent_turns: mergedTurns,
+    createdAt: a.createdAt || b.createdAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+}
+
+async function fetchContactMemoryFromCloud(keyOrRaw) {
+  if (!NOA_CONTACTS_API_URL || !NOA_SERVER_SECRET || !keyOrRaw) return null;
+  try {
+    const sep = NOA_CONTACTS_API_URL.includes('?') ? '&' : '?';
+    const url = `${NOA_CONTACTS_API_URL}${sep}key=${encodeURIComponent(String(keyOrRaw))}`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${NOA_SERVER_SECRET}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(2500)
+    });
+    const ct = String(res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok || !ct.includes('application/json')) return null;
+    const payload = await res.json();
+    return payload?.ok && payload?.contact ? payload.contact : null;
+  } catch {
+    return null;
+  }
+}
+
+async function syncContactMemoryToCloud(doc) {
+  if (!NOA_CONTACTS_API_URL || !NOA_SERVER_SECRET || !doc?.phoneKey) return false;
+  try {
+    const res = await fetch(NOA_CONTACTS_API_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${NOA_SERVER_SECRET}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(3500),
+      body: JSON.stringify(doc)
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function readContactMemoryDisk(keyOrAlias) {
+  const candidates = Array.from(new Set([
+    resolveCanonicalKeyFromAliases([keyOrAlias]),
+    normalizeContactPhoneKey(keyOrAlias),
+    ...collectIdentifierVariants(keyOrAlias).map(normalizeContactPhoneKey)
+  ])).filter(Boolean);
+
+  for (const k of candidates) {
+    if (contactMemoryCache.has(k)) return contactMemoryCache.get(k);
+    const fp = contactFilePath(k);
+    if (fs.existsSync(fp)) {
+      const parsed = readJsonSafe(fp, null);
+      if (parsed && parsed.phoneKey) {
+        contactMemoryCache.set(parsed.phoneKey, parsed);
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+function saveContactMemory(doc, { syncCloud = true } = {}) {
+  if (!doc || !doc.phoneKey) return null;
+  const linked = linkContactAliases(doc.phoneKey, doc.rawIdentifiers || []);
+  doc.rawIdentifiers = linked;
+  if (doc.identity) {
+    doc.identity.phoneKey = doc.phoneKey;
+    doc.identity.rawIdentifiers = linked;
+  }
+  doc.updatedAt = new Date().toISOString();
+  contactMemoryCache.set(doc.phoneKey, doc);
+  writeJsonAtomic(contactFilePath(doc.phoneKey), doc);
+  if (syncCloud) {
+    void syncContactMemoryToCloud(doc);
+  }
+  return doc;
+}
+
+function listAllLocalContacts(limit = 100) {
+  ensureMemoryDirs();
+  const files = fs.readdirSync(MEMORY_CONTACTS_DIR).filter((f) => f.endsWith('.json') && !f.endsWith('.tmp'));
+  const items = [];
+  for (const f of files.slice(0, limit)) {
+    const doc = readJsonSafe(path.join(MEMORY_CONTACTS_DIR, f), null);
+    if (doc && doc.phoneKey) items.push(doc);
+  }
+  items.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  return items;
+}
+
+function hydrateBrainAndLocationFromContact(doc, chatId = '') {
+  if (!doc) return;
+  const maxHistory = Math.min(30, Math.max(12, Number(LIVE_CONFIG.maxHistory || 16)));
+  const turns = (doc.recent_turns || []).slice(-maxHistory).map((t) => ({
+    role: t.role === 'assistant' ? 'assistant' : 'user',
+    text: t.mediaSummary ? `${t.text} (${t.mediaSummary})` : t.text
+  }));
+  const keys = [`c:${doc.phoneKey}`, ...(chatId ? [`c:${chatId}`] : [])];
+  for (const hk of keys) {
+    if (!(brainHistories.get(hk) || []).length && turns.length) {
+      brainHistories.set(hk, turns);
+    }
+  }
+  if (doc.conversation_state?.sharedLocation?.mapsUrl && chatId && !customerLocationContext.has(chatId)) {
+    customerLocationContext.set(chatId, doc.conversation_state.sharedLocation);
+  }
+}
+
+function isPersonalOnlyContact(contactDoc, profile = null) {
+  const id = contactDoc?.identity || {};
+  const tier = String(profile?.tier || id.tier || '').toUpperCase();
+  const role = String(id.role || '').toLowerCase();
+  return Boolean(
+    profile?.isMom ||
+    profile?.isFriend ||
+    id.isMom ||
+    id.isFriend ||
+    role === 'family' ||
+    role === 'friend' ||
+    tier === 'FAMILY_CORE' ||
+    tier === 'PERSONAL_FRIENDS'
+  );
+}
+
+function buildIsolatedBrainContext(contactDoc, profile = null, phone = '', chatId = '') {
+  const id = contactDoc?.identity || {};
+  const personalOnly = isPersonalOnlyContact(contactDoc, profile);
+  const sharedLoc = customerLocationContext.get(chatId) || contactDoc?.conversation_state?.sharedLocation || null;
+
+  if (personalOnly) {
+    return {
+      scope: 'personal',
+      isMom: Boolean(id.isMom || profile?.isMom),
+      isFriend: Boolean(id.isFriend || profile?.isFriend || id.tier === 'PERSONAL_FRIENDS' || profile?.tier === 'PERSONAL_FRIENDS'),
+      contextPayload: {
+        identity: {
+          phoneKey: contactDoc?.phoneKey || normalizeContactPhoneKey(phone),
+          displayName: profile?.firstName || profile?.customerName || id.displayName || '',
+          role: id.isMom ? 'family' : 'friend',
+          tier: id.isMom ? 'FAMILY_CORE' : 'PERSONAL_FRIENDS',
+          isMom: Boolean(id.isMom),
+          isFriend: Boolean(!id.isMom)
+        },
+        personal_context: {
+          relationshipNotes: contactDoc?.personal_context?.relationshipNotes || '',
+          preferences: contactDoc?.personal_context?.preferences || '',
+          toneRules: profile?.toneRules || contactDoc?.personal_context?.toneRules || '',
+          lastPersonalNoteAt: contactDoc?.personal_context?.lastPersonalNoteAt || ''
+        },
+        conversation_state: {
+          stage: contactDoc?.conversation_state?.stage || 'PERSONAL',
+          lastIntent: contactDoc?.conversation_state?.lastIntent || '',
+          lastSeenAt: contactDoc?.conversation_state?.lastSeenAt || '',
+          messageCount: Number(contactDoc?.conversation_state?.messageCount || 0)
+        }
+      },
+      recentTurns: (contactDoc?.recent_turns || []).slice(-12)
+    };
+  }
+
+  return {
+    scope: 'business',
+    isMom: false,
+    isFriend: false,
+    contextPayload: {
+      identity: {
+        phoneKey: contactDoc?.phoneKey || normalizeContactPhoneKey(phone),
+        displayName: profile?.firstName || profile?.customerName || id.displayName || '',
+        role: id.role || 'business',
+        tier: profile?.tier || id.tier || 'STANDARD'
+      },
+      business_context: {
+        customerNo: profile?.customerNo || contactDoc?.business_context?.customerNo || '',
+        companyName: profile?.customerName || contactDoc?.business_context?.companyName || '',
+        sites: contactDoc?.business_context?.sites || [],
+        defaultUnloading: contactDoc?.business_context?.defaultUnloading || '',
+        preferredBranch: contactDoc?.business_context?.preferredBranch || '',
+        openOrdersSummary: contactDoc?.business_context?.openOrdersSummary || '',
+        lastOrderAt: contactDoc?.business_context?.lastOrderAt || ''
+      },
+      conversation_state: {
+        stage: contactDoc?.conversation_state?.stage || 'ROOT',
+        lastIntent: contactDoc?.conversation_state?.lastIntent || '',
+        sharedLocation: sharedLoc || null,
+        lastSeenAt: contactDoc?.conversation_state?.lastSeenAt || '',
+        messageCount: Number(contactDoc?.conversation_state?.messageCount || 0)
+      }
+    },
+    recentTurns: (contactDoc?.recent_turns || []).slice(-16)
+  };
+}
+
+function recordContactTurn(contactDoc, {
+  role = 'user',
+  text = '',
+  mediaSummary = '',
+  stage = '',
+  intent = '',
+  sharedLocation = null,
+  businessPatch = null,
+  personalPatch = null,
+  syncCloud = true
+} = {}) {
+  if (!contactDoc || !contactDoc.phoneKey) return contactDoc;
+  const nowIso = new Date().toISOString();
+  const cleanText = String(text || '').trim().slice(0, 2000);
+  const maxTurns = Math.min(35, Math.max(16, Number(LIVE_CONFIG.maxHistory || 20)));
+
+  if (cleanText) {
+    contactDoc.recent_turns = sanitizeContactTurns([
+      ...(contactDoc.recent_turns || []),
+      { role: role === 'assistant' ? 'assistant' : 'user', text: cleanText, mediaSummary: String(mediaSummary || '').slice(0, 300), timestamp: nowIso }
+    ], maxTurns);
+  }
+
+  contactDoc.conversation_state = {
+    stage: String(stage || contactDoc.conversation_state?.stage || 'ROOT').slice(0, 64),
+    lastIntent: String(intent || contactDoc.conversation_state?.lastIntent || '').slice(0, 120),
+    sharedLocation: sharedLocation || contactDoc.conversation_state?.sharedLocation || null,
+    lastSeenAt: nowIso,
+    messageCount: Number(contactDoc.conversation_state?.messageCount || 0) + (role === 'user' ? 1 : 0)
+  };
+
+  if (businessPatch && typeof businessPatch === 'object' && !isPersonalOnlyContact(contactDoc)) {
+    const mergedSites = Array.from(new Set([
+      ...(contactDoc.business_context?.sites || []),
+      ...(Array.isArray(businessPatch.sites) ? businessPatch.sites : [])
+    ])).filter(Boolean).slice(0, 30);
+    contactDoc.business_context = {
+      ...contactDoc.business_context,
+      ...businessPatch,
+      sites: mergedSites
+    };
+  }
+
+  if (personalPatch && typeof personalPatch === 'object') {
+    contactDoc.personal_context = {
+      ...contactDoc.personal_context,
+      ...personalPatch,
+      lastPersonalNoteAt: nowIso
+    };
+  }
+
+  return saveContactMemory(contactDoc, { syncCloud });
+}
+
+async function resolveSenderIdentityAndMemory(msg, rawFallback = '') {
+  const rawFrom = String(msg?.from || rawFallback || '');
+  const rawIdentifiers = collectIdentifierVariants(rawFrom);
+  let resolvedPhone = '';
+  let contactPushName = '';
+
+  if (rawFrom.endsWith('@lid')) {
+    const aliased = resolveCanonicalKeyFromAliases([rawFrom]);
+    if (aliased && !aliased.startsWith('lid_')) {
+      resolvedPhone = aliased;
+    }
+    try {
+      const contact = await Promise.race([
+        typeof msg?.getContact === 'function' ? msg.getContact() : Promise.resolve(null),
+        new Promise((resolve) => setTimeout(() => resolve(null), 2500))
+      ]);
+      if (contact?.pushname || contact?.name || contact?.shortName) {
+        contactPushName = String(contact.pushname || contact.name || contact.shortName).trim();
+      }
+      if (contact?.number) {
+        resolvedPhone = normalizeContactPhoneKey(contact.number);
+      } else if (contact?.id?.user && String(contact.id.server) === 'c.us') {
+        resolvedPhone = normalizeContactPhoneKey(contact.id.user);
+      }
+    } catch (_) {}
+    if (!resolvedPhone && clientNoa && typeof clientNoa.getContactById === 'function') {
+      try {
+        const contact = await Promise.race([
+          clientNoa.getContactById(rawFrom),
+          new Promise((resolve) => setTimeout(() => resolve(null), 2000))
+        ]);
+        if (contact?.pushname || contact?.name) {
+          contactPushName = contactPushName || String(contact.pushname || contact.name).trim();
+        }
+        if (contact?.number) {
+          resolvedPhone = normalizeContactPhoneKey(contact.number);
+        } else if (contact?.id?.user && String(contact.id.server) === 'c.us') {
+          resolvedPhone = normalizeContactPhoneKey(contact.id.user);
+        }
+      } catch (_) {}
+    }
+  } else {
+    resolvedPhone = normalizeContactPhoneKey(rawFrom);
+  }
+
+  const lidKey = rawFrom.endsWith('@lid') ? normalizeContactPhoneKey(rawFrom) : '';
+  const canonicalKey = resolvedPhone || resolveCanonicalKeyFromAliases([rawFrom, ...rawIdentifiers]) || lidKey || normalizeContactPhoneKey(rawFrom);
+  const allIds = Array.from(new Set([
+    ...rawIdentifiers,
+    ...collectIdentifierVariants(canonicalKey),
+    ...(lidKey ? collectIdentifierVariants(lidKey) : [])
+  ])).slice(0, 25);
+
+  const localCanonical = readContactMemoryDisk(canonicalKey);
+  const localLid = lidKey && lidKey !== canonicalKey ? readContactMemoryDisk(lidKey) : null;
+  let doc = localCanonical || createEmptyContactMemory(canonicalKey, allIds);
+  if (localLid && localLid.phoneKey !== canonicalKey) {
+    doc = mergeContactMemoryDocs(doc, localLid, canonicalKey);
+    try { fs.unlinkSync(contactFilePath(localLid.phoneKey)); } catch (_) {}
+  }
+
+  const remoteDoc = await fetchContactMemoryFromCloud(canonicalKey) || (lidKey ? await fetchContactMemoryFromCloud(lidKey) : null);
+  if (remoteDoc) {
+    doc = mergeContactMemoryDocs(doc, remoteDoc, canonicalKey);
+  }
+
+  doc.rawIdentifiers = linkContactAliases(doc.phoneKey, allIds);
+  doc.identity.rawIdentifiers = doc.rawIdentifiers;
+  if (contactPushName && !doc.identity.displayName) {
+    doc.identity.displayName = contactPushName.slice(0, 120);
+  }
+
+  const isMom = doc.rawIdentifiers.some(isMomContact) || isMomContact(doc.phoneKey);
+  const isHarel = doc.rawIdentifiers.some(isHarelBlocked) || isHarelBlocked(doc.phoneKey);
+  const isFriend = !isMom && !isHarel && isFriendContact(doc.phoneKey, doc.identity);
+
+  doc.identity.isMom = isMom;
+  doc.identity.isHarel = isHarel;
+  doc.identity.isFriend = isFriend;
+  if (isHarel) {
+    doc.identity.role = 'blocked';
+    doc.identity.tier = 'HAREL';
+  } else if (isMom) {
+    doc.identity.role = 'family';
+    doc.identity.tier = 'FAMILY_CORE';
+    if (!doc.personal_context.toneRules) {
+      doc.personal_context.toneRules = 'שיחה אישית ומשפחתית חמה ומכבדת עם אמא של ראמי — לעולם לא לשאול על חברה או להציג תפריט חומרי בניין.';
+    }
+  } else if (isFriend) {
+    doc.identity.role = 'friend';
+    doc.identity.tier = 'PERSONAL_FRIENDS';
+    if (!doc.personal_context.toneRules) {
+      doc.personal_context.toneRules = 'שיחה חברית פתוחה וישירה בגובה העיניים — בלי סרבול עסקי או תפריט חומרי בניין.';
+    }
+  } else if (doc.identity.role === 'unknown') {
+    doc.identity.role = 'business';
+  }
+
+  hydrateBrainAndLocationFromContact(doc, rawFrom);
+  saveContactMemory(doc, { syncCloud: false });
+  return { phone: doc.phoneKey, contactDoc: doc };
+}
+
+const RAW_GEMINI_KEYS = Array.from(new Set((process.env.GEMINI_API_KEY || '').split(',').map((k) => k.trim()).filter(Boolean)));
+const GEMINI_API_KEY = RAW_GEMINI_KEYS[0] || '';
+const GEMINI_BACKUP_KEY = RAW_GEMINI_KEYS[1] || '';
+const brainHistories = new Map();
+const injectedOrderKeys = new Map();
+
+function activeBrainProvider() {
+  return String(process.env.BRAIN_PROVIDER || LIVE_CONFIG.brainProvider || 'gemini').toLowerCase();
+}
+
+function brainAvailable() {
+  if (activeBrainProvider() === 'claude') return !!process.env.ANTHROPIC_API_KEY;
+  return RAW_GEMINI_KEYS.length > 0;
+}
+
+async function runBrainTool(name, input, ctx) {
+  const { toolsets } = getBrainToolsRegistry();
+  const activeToolset = Array.isArray(ctx.allowedToolsOverride) ? ctx.allowedToolsOverride : (toolsets[ctx.circle] || []);
+  if (!activeToolset.includes(name)) return { ok: false, error: 'not_allowed' };
+  try {
+    switch (name) {
+      case 'find_customer':
+        return await callSabanBackend('find_customer', { phone: ctx.phone, sender_phone: ctx.phone });
+      case 'get_orders':
+        return await callSabanBackend('get_orders', { phone: ctx.phone });
+      case 'lookup_logistics_product': {
+        const rows = await fetchLogisticsCatalogRows(input.query || '');
+        return {
+          ok: true,
+          count: rows.length,
+          products: rows.slice(0, 5),
+          canvas: rows.length ? formatLogisticsProductRowCanvas(rows[0]) : 'לא נמצא מוצר תואם במילון_לוגסטי'
+        };
+      }
+      case 'inject_order_to_sheet': {
+        const storedLoc = ctx.chatId ? customerLocationContext.get(ctx.chatId) : null;
+        let finalAddress = String(input.address || '').trim();
+        if (storedLoc && storedLoc.mapsUrl && !finalAddress.includes('maps.google.com')) {
+          finalAddress = finalAddress
+            ? `${finalAddress} (מפה: ${storedLoc.mapsUrl})`
+            : `${storedLoc.label || 'מיקום משותף'} (${storedLoc.mapsUrl})`;
+        }
+        const key = nodeCrypto
+          .createHash('sha256')
+          .update([ctx.phone, input.itemsText, finalAddress, input.requestedTime].join('|'))
+          .digest('hex')
+          .slice(0, 24);
+        if (!injectedOrderKeys.has(ctx.phone)) injectedOrderKeys.set(ctx.phone, new Set());
+        const seen = injectedOrderKeys.get(ctx.phone);
+        if (seen.has(key)) return { ok: true, duplicate: true, note: 'כבר נרשמה, אין לרשום שוב' };
+        const res = await callSabanBackend('injectOrder', {
+          status: 'ממתין לאישור ראמי',
+          senderName: input.customerName,
+          senderPhone: ctx.phone,
+          address: finalAddress,
+          itemsText: `${input.itemsText} | פריקה: ${input.unloadingType} | מועד מבוקש: ${input.requestedTime}`,
+          warehouse: 'סניף 4 החרש 10 הוד השרון'
+        });
+        if (!res || !res.ok) return { ok: false, error: 'sheet_failed' };
+        seen.add(key);
+        if (ctx.contactDoc) {
+          recordContactTurn(ctx.contactDoc, {
+            role: 'assistant',
+            text: '',
+            intent: 'ORDER_INJECTED',
+            businessPatch: {
+              companyName: input.customerName || ctx.contactDoc.business_context?.companyName || '',
+              sites: finalAddress ? [finalAddress] : [],
+              defaultUnloading: input.unloadingType || ctx.contactDoc.business_context?.defaultUnloading || '',
+              openOrdersSummary: `הזמנה אחרונה: ${input.itemsText} | יעד: ${finalAddress} | מועד: ${input.requestedTime}`,
+              lastOrderAt: new Date().toISOString()
+            }
+          });
+        }
+        broadcastToDispatchGroup(
+          `🚨 כרטיס הזמנה חדש לסידור 🚨\n\n• לקוח: ${input.customerName} (📞 ${ctx.phone})\n• יעד: ${finalAddress}\n• פריטים: ${input.itemsText}\n• פריקה מבוקשת: ${input.unloadingType}\n• מועד מבוקש: ${input.requestedTime}`
+        ).catch(() => {});
+        return { ok: true, addressUsed: finalAddress };
+      }
+      case 'handoff_to_human': {
+        const tag = input.privateForRami ? '🔒 אישי' : '🤝 פנייה';
+        await notifyRami(`${tag} לראמי\n\n• מי: ${ctx.contactName || 'לא ידוע'} (📞 ${ctx.phone})\n• סיבה: ${input.reason}\n• תמצית: ${input.summary}`);
+        return { ok: true };
+      }
+      case 'create_task': {
+        const t = {
+          id: nodeCrypto.randomBytes(3).toString('hex'),
+          status: 'active',
+          kind: input.kind,
+          title: input.title,
+          dueDate: input.dueDate,
+          dow: input.recurringDow,
+          dueTime: input.dueTime,
+          place: input.place,
+          notify: input.notify,
+          children: input.children
+        };
+        noaTasks.push(t);
+        saveNoaTasks();
+        return { ok: true, id: t.id };
+      }
+      case 'list_tasks': {
+        const k = input.kind && input.kind !== 'all' ? input.kind : null;
+        return {
+          ok: true,
+          tasks: noaTasks
+            .filter((t) => t.status === 'active' && (!k || t.kind === k))
+            .map(({ id, kind, title, dueDate, dow, dueTime, place }) => ({ id, kind, title, dueDate, dow, dueTime, place }))
+        };
+      }
+      case 'complete_task': {
+        const t = noaTasks.find((x) => x.id === input.id);
+        if (!t) return { ok: false, error: 'not_found' };
+        if (t.dow != null) t.lastDoneDate = nowIL().date;
+        else t.status = 'done';
+        saveNoaTasks();
+        return { ok: true };
+      }
+      case 'get_ituran_pto':
+        return await callSabanBackend('getIturanPto', { phone: ctx.phone, plate: input.plate });
+      case 'get_sites':
+        return await callSabanBackend('getSites', { phone: ctx.phone, customerNo: input.customerNo });
+      default:
+        return { ok: false, error: 'unknown_tool' };
+    }
+  } catch (e) {
+    console.warn(`⚠️ כלי ${name} נכשל:`, e.message);
+    return { ok: false, error: 'tool_failed' };
+  }
+}
+
+function toGeminiSchema(s) {
+  if (!s || typeof s !== 'object') return s;
+  const out = { ...s, type: String(s.type || 'string').toUpperCase() };
+  if (s.properties) {
+    out.properties = Object.fromEntries(Object.entries(s.properties).map(([k, v]) => [k, toGeminiSchema(v)]));
+  }
+  return out;
+}
+const toolSchema = (t) => ({ type: 'object', properties: t.props, required: t.required });
+
+async function geminiLoop({ system, toolNames, history, userText, ctx }) {
+  const { tools: registry } = getBrainToolsRegistry();
+  const keys = RAW_GEMINI_KEYS.length ? RAW_GEMINI_KEYS : [GEMINI_API_KEY, GEMINI_BACKUP_KEY].filter(Boolean);
+  const decls = toolNames.filter((n) => registry[n]).map((n) => ({
+    name: n,
+    description: registry[n].description,
+    ...(Object.keys(registry[n].props).length ? { parameters: toGeminiSchema(toolSchema(registry[n])) } : {})
+  }));
+  const contents = history.map((h) => ({ role: h.role === 'assistant' ? 'model' : 'user', parts: [{ text: h.text }] }));
+  contents.push({ role: 'user', parts: [{ text: userText }] });
+
+  const model = LIVE_CONFIG.brainModel || 'gemini-2.5-flash';
+  const temperature = Math.max(0, Math.min(1, Number(LIVE_CONFIG.temperaturePercent ?? 30) / 100));
+  const maxRounds = Number(LIVE_CONFIG.maxRounds || 6);
+
+  for (let round = 0; round < maxRounds; round++) {
+    let data = null;
+    for (const key of keys) {
+      for (let retry = 0; retry < 2; retry++) {
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${key}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(15000),
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: system }] },
+            contents,
+            ...(decls.length ? { tools: [{ functionDeclarations: decls }] } : {}),
+            generationConfig: { temperature, maxOutputTokens: 900 }
+          })
+        });
+        if (res.ok) {
+          data = await res.json();
+          break;
+        }
+        const errBody = await res.text().catch(() => '');
+        console.warn('❌ Gemini brain HTTP', res.status, errBody.slice(0, 240));
+        if (res.status === 429 && retry === 0) {
+          await new Promise((r) => setTimeout(r, 900));
+          continue;
+        }
+        break;
+      }
+      if (data) break;
+    }
+    if (!data) return null;
+    const parts = data.candidates?.[0]?.content?.parts || [];
+    const calls = parts.filter((p) => p.functionCall);
+    if (!calls.length) return parts.map((p) => p.text || '').join('').trim() || null;
+    contents.push({ role: 'model', parts });
+    const responses = [];
+    for (const p of calls) {
+      const result = await runBrainTool(p.functionCall.name, p.functionCall.args || {}, ctx);
+      responses.push({ functionResponse: { name: p.functionCall.name, response: { result } } });
+    }
+    contents.push({ role: 'user', parts: responses });
+  }
+  return null;
+}
+
+async function claudeLoop({ system, toolNames, history, userText, ctx }) {
+  const { tools: registry } = getBrainToolsRegistry();
+  const tools = toolNames.filter((n) => registry[n]).map((n) => ({
+    name: n,
+    description: registry[n].description,
+    input_schema: toolSchema(registry[n])
+  }));
+  const msgs = history.map((h) => ({ role: h.role, content: h.text }));
+  msgs.push({ role: 'user', content: userText });
+  const model = process.env.CLAUDE_MODEL || LIVE_CONFIG.brainModel || 'claude-sonnet-5-5';
+  const maxRounds = Number(LIVE_CONFIG.maxRounds || 6);
+
+  for (let round = 0; round < maxRounds; round++) {
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'x-api-key': process.env.ANTHROPIC_API_KEY,
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({ model, max_tokens: 1000, system, ...(tools.length ? { tools } : {}), messages: msgs })
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    msgs.push({ role: 'assistant', content: data.content });
+    if (data.stop_reason !== 'tool_use') {
+      return data.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim() || null;
+    }
+    const results = [];
+    for (const b of data.content.filter((x) => x.type === 'tool_use')) {
+      results.push({ type: 'tool_result', tool_use_id: b.id, content: JSON.stringify(await runBrainTool(b.name, b.input || {}, ctx)) });
+    }
+    msgs.push({ role: 'user', content: results });
+  }
+  return null;
+}
+
+async function runBrainLoop({ system, circle, historyKey, userText, ctx }) {
+  const { toolsets } = getBrainToolsRegistry();
+  const maxHistory = Number(LIVE_CONFIG.maxHistory || 16);
+  const hist = brainHistories.get(historyKey) || [];
+  const toolNames = Array.isArray(ctx.allowedToolsOverride) ? ctx.allowedToolsOverride : (toolsets[circle] || []);
+  const args = { system, toolNames, history: hist.slice(-maxHistory), userText, ctx: { ...ctx, circle } };
+  const reply = activeBrainProvider() === 'claude' ? await claudeLoop(args) : await geminiLoop(args);
+  if (reply) {
+    hist.push({ role: 'user', text: userText }, { role: 'assistant', text: reply });
+    brainHistories.set(historyKey, hist.slice(-maxHistory));
+  }
+  return reply;
+}
+
+function brainRuntimeBlock() {
+  const n = nowIL();
+  return [
+    '--- הנחיות הרצה (מהשרת) ---',
+    `- עכשיו: יום ${NOA_DAYS[n.dow]} ${fmtILDate(n)} ${n.hm} (שעון ישראל).`,
+    LIVE_CONFIG.runtimeRules || ''
+  ].filter(Boolean).join('\n');
+}
+
+async function runNoaAutonomousBrain(text, profile, phone, chatId, contactDoc = null) {
+  const p = profile || {};
+  const isolated = buildIsolatedBrainContext(contactDoc, p, phone, chatId);
+  const isPersonal = isolated.scope === 'personal';
+
+  const system = isPersonal
+    ? [
+        'את נועה, העוזרת האישית של ראמי מסארווה. כרגע את משוחחת בהקשר אישי/משפחתי פרטי.',
+        brainRuntimeBlock(),
+        '--- כללי ברזל להפרדה מוחלטת (אישי מול עסקי) ---',
+        isolated.isMom
+          ? '- את מדברת עם אמא של ראמי: עני ביראת כבוד, חום ומשפחתיות. אל תשאלי על שם חברה, אל תציגי תפריט חומרי בניין, ואל תשתמשי בז׳רגון עסקי.'
+          : '- את מדברת עם חבר/מכר אישי של ראמי: עני בחום, בגובה העיניים ובקלילות. אל תציגי תפריט חומרי בניין ואל תבקשי שם חברה.',
+        '- לעולם אל תחשפי נתוני לקוחות, הזמנות סבן או מידע עסקי בשיחה אישית.',
+        '',
+        '--- זיכרון אישי מתמשך ---',
+        JSON.stringify(isolated.contextPayload)
+      ].join('\n')
+    : [
+        LIVE_CONFIG.systemPrompt || 'את נועה, הסדרנית הדיגיטלית של ח. סבן חומרי בניין (1994) בהוד השרון, בניהולו של ראמי מסארווה.',
+        '',
+        brainRuntimeBlock(),
+        '',
+        '--- הנחיות קליטת שטח (מדיה + מיקום) ---',
+        '- אם הטקסט כולל פענוח של תמונת מוצר או כתב יד ממחברת קבלן, חפשי כל פריט בעזרת הכלי lookup_logistics_product מול טאב מילון_לוגסטי לפני מתן תשובה סופית.',
+        '- אם יש מיקום שטח משותף (Google Maps / נ.צ.) בהקשר הלקוח או בהודעה, השתמשי בו אוטומטית ככתובת אתר הפריקה בכלי inject_order_to_sheet ואל תבקשי מהלקוח להקליד כתובת שוב.',
+        '',
+        '--- כרטיס זיכרון לקוח עסקי ---',
+        JSON.stringify(isolated.contextPayload)
+      ].join('\n');
+
+  const historyKey = 'c:' + (contactDoc?.phoneKey || chatId);
+  return runBrainLoop({
+    system,
+    circle: 'customer',
+    historyKey,
+    userText: text,
+    ctx: {
+      phone,
+      chatId,
+      contactDoc,
+      contactName: isolated.contextPayload.identity?.displayName || p.customerName || p.firstName || '',
+      ...(isPersonal ? { allowedToolsOverride: ['handoff_to_human'] } : {})
+    }
+  });
+}
+
+// ==============================================================================
+// חבילת קליטת השטח: Debounce 2.5s, פענוח קול/תמונה (Gemini) ומיקום שטח
+// ==============================================================================
+const DEBOUNCE_WINDOW_MS = 2500;
+const debounceQueues = new Map();
+const customerLocationContext = new Map();
+
+function parse_shared_location(msg) {
+  try {
+    const loc = msg?.location;
+    const rawLat = loc?.latitude ?? msg?._data?.lat;
+    const rawLng = loc?.longitude ?? msg?._data?.lng;
+    if (rawLat == null || rawLng == null || Number.isNaN(Number(rawLat)) || Number.isNaN(Number(rawLng))) {
+      return null;
+    }
+    const latitude = Number(Number(rawLat).toFixed(6));
+    const longitude = Number(Number(rawLng).toFixed(6));
+    const name = String(loc?.name || loc?.description || msg?._data?.loc || '').trim();
+    const address = String(loc?.address || '').trim();
+    const mapsUrl = `https://maps.google.com/?q=${latitude},${longitude}`;
+    const label = [name, address].filter(Boolean).join(' - ') || 'מיקום שטח משותף';
+    const summary = `${label} | נ.צ.: ${latitude}, ${longitude} | מפה: ${mapsUrl}`;
+    return {
+      latitude,
+      longitude,
+      name,
+      address,
+      label,
+      mapsUrl,
+      summary,
+      updatedAt: Date.now()
+    };
+  } catch (err) {
+    console.warn('⚠️ שגיאה בפענוח מיקום:', err?.message || err);
+    return null;
+  }
+}
+
+async function callGeminiWithInlineMedia({ base64Data, mimeType, prompt, maxTokens = 750 }) {
+  const keys = RAW_GEMINI_KEYS.length ? RAW_GEMINI_KEYS : [GEMINI_API_KEY, GEMINI_BACKUP_KEY].filter(Boolean);
+  if (!keys.length) return { ok: false, reason: 'missing_gemini_key' };
+
+  const model = LIVE_CONFIG.brainModel || 'gemini-2.5-flash';
+  const cleanMime = String(mimeType || 'application/octet-stream').split(';')[0].trim();
+
+  for (const key of keys) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${key}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(20000),
+          body: JSON.stringify({
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { text: prompt },
+                  { inlineData: { mimeType: cleanMime, data: base64Data } }
+                ]
+              }
+            ],
+            generationConfig: { temperature: 0.2, maxOutputTokens: maxTokens }
+          })
+        }
+      );
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        console.warn('❌ Gemini multimodal HTTP', res.status, errBody.slice(0, 220));
+        continue;
+      }
+      const data = await res.json();
+      const text = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').trim();
+      if (text) return { ok: true, text };
+    } catch (err) {
+      console.warn('⚠️ שגיאת Gemini בפענוח מדיה:', err?.message || err);
+    }
+  }
+  return { ok: false, reason: 'gemini_decode_failed' };
+}
+
+async function analyzeInboundMediaWithGemini(msg) {
+  const msgType = String(msg?.type || '').toLowerCase();
+  const isAudioHint = msgType === 'ptt' || msgType === 'audio';
+  const isImageHint = msgType === 'image';
+  if (!msg?.hasMedia && !isAudioHint && !isImageHint) {
+    return null;
+  }
+
+  try {
+    const media = await Promise.race([
+      msg.downloadMedia(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('media_download_timeout')), 12000))
+    ]);
+    if (!media || !media.data) {
+      return {
+        kind: isAudioHint ? 'audio' : 'image',
+        ok: false,
+        text: isAudioHint ? '[הקלטה קולית - ההורדה נכשלה]' : '[תמונה - ההורדה נכשלה]'
+      };
+    }
+
+    const mime = String(media.mimetype || '').split(';')[0].trim().toLowerCase();
+    const isAudio = isAudioHint || mime.startsWith('audio/');
+    const isImage = isImageHint || mime.startsWith('image/');
+
+    if (!isAudio && !isImage) {
+      return {
+        kind: 'other',
+        ok: true,
+        text: `[קובץ מצורף מסוג ${mime || msgType || 'מדיה'}${msg.body ? ': ' + msg.body : ''}]`
+      };
+    }
+
+    const prompt = isAudio
+      ? [
+          'תמלל במדויק את ההקלטה הקולית (עברית או ערבית — תרגם וסכם בעברית ברורה).',
+          'חלץ מתוך ההקלטה בצורה מסודרת:',
+          '- פריטים וכמויות',
+          '- כתובת אתר / עיר / מיקום',
+          '- דרישת פריקה (מנוף / ידני) ומועד אספקה אם נאמרו.',
+          'החזר: 1) תמלול מלא של הנאמר, 2) סיכום קצר של הפריטים והכתובת.'
+        ].join('\n')
+      : [
+          'נתח את התמונה עבור ח. סבן חומרי בניין (1994):',
+          '1. אם זו רשימת חומרים בכתב יד ממחברת קבלן או תעודת משלוח — תעתק כל שורה, שם חומר וכמות בצורה מדויקת.',
+          '2. אם זה צילום של מוצר בנייה / אריזה / בלה / שק / מק"ט — זהה את שם המוצר, הסוג, האריזה או המק"ט לצורך בדיקה במילון_לוגסטי.',
+          msg.body ? `כיתוב שצורף על ידי הלקוח: "${msg.body}"` : ''
+        ].filter(Boolean).join('\n');
+
+    const decoded = await callGeminiWithInlineMedia({
+      base64Data: media.data,
+      mimeType: mime || (isAudio ? 'audio/ogg' : 'image/jpeg'),
+      prompt
+    });
+
+    if (!decoded.ok) {
+      return {
+        kind: isAudio ? 'audio' : 'image',
+        ok: false,
+        text: isAudio
+          ? '[הלקוח שלח הקלטה קולית שלא פוענחה אוטומטית]'
+          : `[הלקוח שלח תמונה שלא פוענחה אוטומטית${msg.body ? ' | כיתוב: ' + msg.body : ''}]`
+      };
+    }
+
+    return {
+      kind: isAudio ? 'audio' : 'image',
+      ok: true,
+      text: isAudio
+        ? `🎤 [תמלול ופירוש הקלטה קולית]:\n${decoded.text}`
+        : `🖼️ [פענוח תמונת שטח/רשימה]:\n${decoded.text}${msg.body ? '\nכיתוב מצורף: ' + msg.body : ''}`
+    };
+  } catch (err) {
+    console.warn('⚠️ כשל בהורדת/פענוח מדיה נכנסת:', err?.message || err);
+    return {
+      kind: isAudioHint ? 'audio' : 'image',
+      ok: false,
+      text: isAudioHint
+        ? '[הלקוח שלח הקלטה קולית - כשל זמני בפענוח]'
+        : '[הלקוח שלח תמונה - כשל זמני בפענוח]'
+    };
+  }
+}
+
+function isChameleonCommandText(phone, text) {
+  return (
+    isChameleonSimulator(phone) &&
+    /^(?:זיקית|תפקיד)\s+\S+$|^(?:איפוס זיקית|זיקית איפוס|מצב זיקית)$/i.test(String(text || '').trim())
+  );
+}
+
+async function flushDebounceQueue(chatId) {
+  const entry = debounceQueues.get(chatId);
+  if (!entry) return;
+  debounceQueues.delete(chatId);
+
+  const items = entry.items || [];
+  if (!items.length) return;
+  if (items.length > 1) {
+    console.log(`📦 [Debounce 2.5s] מאחד ${items.length} הודעות רצופות מאת ${chatId}`);
+  }
+
+  const textParts = [];
+  const parsedLocations = [];
+  const mediaFailures = [];
+  let hasDecodedContent = false;
+
+  for (const item of items) {
+    const m = item.msg;
+    const body = String(item.bodyStr || '').trim();
+    const loc = parse_shared_location(m);
+
+    if (loc) {
+      customerLocationContext.set(chatId, loc);
+      parsedLocations.push(loc);
+      hasDecodedContent = true;
+      textParts.push(`📍 [מיקום שטח משותף]: ${loc.summary}`);
+      if (body && !body.includes(loc.mapsUrl)) {
+        textParts.push(body);
+      }
+      continue;
+    }
+
+    if (m.hasMedia || m.type === 'ptt' || m.type === 'audio' || m.type === 'image') {
+      const mediaResult = await analyzeInboundMediaWithGemini(m);
+      if (mediaResult) {
+        if (mediaResult.ok) {
+          hasDecodedContent = true;
+          textParts.push(mediaResult.text);
+        } else {
+          mediaFailures.push(mediaResult.kind);
+          if (body) {
+            hasDecodedContent = true;
+            textParts.push(body);
+          } else {
+            textParts.push(mediaResult.text);
+          }
+        }
+        continue;
+      }
+    }
+
+    if (body) {
+      hasDecodedContent = true;
+      textParts.push(body);
+    }
+  }
+
+  const lastMsg = items[items.length - 1].msg;
+  const combinedText = textParts.join('\n\n').trim();
+
+  if (!hasDecodedContent && mediaFailures.length > 0) {
+    if (agentState.allMuted) return;
+    if (isHarelBlocked(lastMsg.from)) return;
+    const isVoiceOnly = mediaFailures.includes('audio');
+    const fallbackNotice = formatNoaWhatsAppReply({
+      emoji: isVoiceOnly ? '🎤' : '🖼️',
+      headline: isVoiceOnly ? 'קלטתי את ההודעה הקולית' : 'קיבלתי את התמונה',
+      body: isVoiceOnly
+        ? 'לא הצלחתי לפענח אוטומטית את ההקלטה כרגע.'
+        : 'לא הצלחתי לקרוא את פרטי התמונה אוטומטית כרגע.',
+      question: 'תוכל לכתוב לי במשפט קצר את החומרים, הכמויות והכתובת?'
+    });
+    await sendAsNoa(lastMsg.from, fallbackNotice, lastMsg);
+    return;
+  }
+
+  if (!combinedText) return;
+  await handleCustomerAgentMessage(lastMsg, {
+    combinedText,
+    parsedLocations,
+    mediaFailures
+  });
+}
+
+function enqueueCustomerMessage(msg) {
+  const chatId = String(msg.from || '');
+  if (!chatId) return;
+  const bodyStr = String(msg.body || '').trim();
+  const existing = debounceQueues.get(chatId);
+  if (existing && existing.timer) {
+    clearTimeout(existing.timer);
+  }
+  const items = existing ? existing.items : [];
+  items.push({ msg, bodyStr, receivedAt: Date.now() });
+  const timer = setTimeout(() => {
+    flushDebounceQueue(chatId).catch((err) => {
+      console.error('❌ שגיאה בעיבוד תור Debounce עבור ' + chatId + ':', err?.message || err);
+    });
+  }, DEBOUNCE_WINDOW_MS);
+  debounceQueues.set(chatId, { timer, items });
+}
+
+// ==============================================================================
+// טיפול בהודעות לקוחות ופקודות שליטה של ראמי
+// ==============================================================================
+async function resolveSenderPhone(msg) {
+  const { phone } = await resolveSenderIdentityAndMemory(msg);
+  return phone;
+}
+
+function buildPersonalFallbackReply(contactDoc, profile = null) {
+  const isMom = Boolean(contactDoc?.identity?.isMom || profile?.isMom);
+  const name = String(profile?.firstName || contactDoc?.identity?.displayName || '').trim();
+  if (isMom) {
+    return '❤️ שלום אמא היקרה! הודעתך הועברה מיד לראמי והוא יחזור אלייך בהקדם האפשרי. אפשר לרשום לי כאן כל בקשה ואמסור לו מיד.';
+  }
+  return `היי ${name || 'אחי'}! 👋 כאן נועה מהוואטסאפ של ראמי — העברתי לו את ההודעה שלך, במה אפשר לעזור?`;
+}
+
+async function handleCustomerAgentMessage(msg, intakeMeta = null) {
+  const fromStr = String(msg.from || '');
+  if (fromStr.includes('@g.us') || fromStr.endsWith('@newsletter') || fromStr.endsWith('@broadcast')) return;
+  if (agentState.allMuted) {
+    console.log('⏭️ [דולג - מושתק] allMuted=true | מאת: ' + msg.from);
+    return;
+  }
+
+  const { phone, contactDoc } = await resolveSenderIdentityAndMemory(msg, fromStr);
+  const directLoc = !intakeMeta ? parse_shared_location(msg) : null;
+  if (directLoc) {
+    customerLocationContext.set(fromStr, directLoc);
+  }
+  const effectiveLocation = directLoc || intakeMeta?.parsedLocations?.[0] || contactDoc?.conversation_state?.sharedLocation || null;
+
+  const rawBody = String(intakeMeta?.combinedText ?? msg.body ?? '').trim();
+  const text = rawBody || (directLoc ? `📍 [מיקום שטח משותף]: ${directLoc.summary}` : (msg.hasMedia || (msg.type && msg.type !== 'chat') ? `[הודעת ${msg.type || 'מדיה'} מהלקוח]` : ''));
+  if (!text) {
+    console.log('⏭️ [דולג - תוכן ריק] מאת: ' + msg.from);
+    return;
+  }
+
+  if (isBotMenuOrSystemMessage(text)) {
+    console.log('⏭️ [דולג - הודעת תפריט מערכת] מאת: ' + msg.from);
+    return;
+  }
+
+  if (isChameleonSimulator(phone)) {
+    const simReply = handleChameleonControl(phone, text);
+    if (simReply) {
+      await sendAsNoa(msg.from, simReply, msg);
+      return;
+    }
+  }
+
+  if (isHarelBlocked(phone) || isHarelBlocked(msg.from) || contactDoc?.identity?.isHarel) {
+    console.log('🛑 [דולג - חסימת הראל] ' + phone);
+    notifyRami(`👑 *הודעה מהראל [נחסם מענה אוטומטי]:*\n"${text}"`).catch(() => {});
+    return;
+  }
+
+  if (isMomContact(phone) || contactDoc?.identity?.isMom) {
+    notifyRami(`❤️ *הודעה מאמא (${phone}):*\n"${text}"`).catch(() => {});
+  }
+
+  let profile = isPersonalOnlyContact(contactDoc)
+    ? {
+        found: true,
+        tier: contactDoc.identity.isMom ? 'FAMILY_CORE' : 'PERSONAL_FRIENDS',
+        isMom: contactDoc.identity.isMom,
+        isFriend: contactDoc.identity.isFriend,
+        firstName: contactDoc.identity.displayName || (contactDoc.identity.isMom ? 'אמא' : 'חבר'),
+        customerName: contactDoc.identity.displayName || '',
+        toneRules: contactDoc.personal_context?.toneRules || ''
+      }
+    : await Promise.race([
+        callSabanBackend('find_customer', { phone, sender_phone: phone }).catch(() => ({ found: false })),
+        new Promise((resolve) => setTimeout(() => resolve({ found: false, timeout: true }), 5000))
+      ]);
+  profile = applyChameleonProfile(phone, profile);
+
+  if (isFriendContact(phone, profile)) {
+    profile = { ...profile, found: true, tier: 'PERSONAL_FRIENDS', isFriend: true };
+  }
+
+  if (String(profile.tier || '').toUpperCase() === 'HAREL') {
+    console.log('🛑 [דולג - פרופיל HAREL] ' + phone);
+    return;
+  }
+
+  const personalOnly = isPersonalOnlyContact(contactDoc, profile);
+
+  if (!personalOnly && profile?.found) {
+    const foundSites = Array.isArray(profile.sites) ? profile.sites.map((s) => String(s || '').trim()).filter(Boolean) : [];
+    const lastAddr = String(profile.lastAddress || '').trim();
+    if (profile.customerName && !contactDoc.identity.displayName) {
+      contactDoc.identity.displayName = String(profile.customerName).slice(0, 120);
+    }
+    contactDoc.identity.role = 'business';
+    if (profile.tier) contactDoc.identity.tier = String(profile.tier).slice(0, 64);
+    contactDoc.business_context = {
+      ...contactDoc.business_context,
+      customerNo: String(profile.customerNo || contactDoc.business_context.customerNo || '').slice(0, 64),
+      companyName: String(profile.customerName || contactDoc.business_context.companyName || '').slice(0, 160),
+      sites: Array.from(new Set([...(contactDoc.business_context.sites || []), ...foundSites, ...(lastAddr ? [lastAddr] : [])])).slice(0, 30)
+    };
+  }
+
+  const currentStage = getCustomerStage(msg.from) || contactDoc?.conversation_state?.stage || 'ROOT';
+  const isSimulatedChameleon = Boolean(chameleonState.get(onlyDigits(phone)));
+  const persistMemory = !isSimulatedChameleon;
+
+  const commitTurn = (replyText, nextStage, intent = '') => {
+    if (nextStage) setCustomerStage(msg.from, nextStage);
+    if (!persistMemory) return;
+    recordContactTurn(contactDoc, {
+      role: 'user',
+      text,
+      mediaSummary: intakeMeta?.parsedLocations?.length ? 'מיקום שטח' : '',
+      stage: nextStage || currentStage,
+      intent,
+      sharedLocation: effectiveLocation
+    });
+    if (replyText) {
+      recordContactTurn(contactDoc, {
+        role: 'assistant',
+        text: replyText,
+        stage: nextStage || currentStage,
+        intent
+      });
+    }
+  };
+
+  if (!personalOnly) {
+    const prodCmd = text.match(/^(?:מוצר|מילון\s*לוגסטי|פרטי\s*מוצר)\s+(.+)$/i);
+    if (prodCmd && prodCmd[1]) {
+      const rows = await fetchLogisticsCatalogRows(prodCmd[1].trim());
+      const reply = rows.length ? formatLogisticsProductRowCanvas(rows[0]) : 'לא נמצא מוצר תואם במילון_לוגסטי.';
+      await sendAsNoa(msg.from, reply, msg);
+      commitTurn(reply, currentStage, 'LOGISTICS_LOOKUP');
+      return;
+    }
+
+    const cleanMenuText = text
+      .replace(/[!?.،,؛:״"'()\[\]{}👋🏗️✨🙏]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (/^(0|תפריט|התחל|התחלה|חזור|חזרה|ראשי|שלום|היי|הי|אהלן|בוקר טוב|צהריים טובים|ערב טוב|סבן)$/i.test(cleanMenuText)) {
+      await sendMenuWithImage(msg.from, profile, msg);
+      commitTurn(buildDesignedMenuText(profile), 'ROOT', 'MENU');
+      return;
+    }
+
+    if (!currentStage || currentStage === 'ROOT') {
+      const normalizedDigit = cleanMenuText.replace(/[1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣7️⃣8️⃣9️⃣0️⃣]/g, (m) => m[0]).trim();
+      const routes = LIVE_CONFIG.menuConfig?.routes || [];
+      const matchedRoute = routes.find((r) => String(r.key || '').trim() === normalizedDigit);
+      if (matchedRoute) {
+        const nextSt = matchedRoute.stage || `STAGE_${matchedRoute.key}`;
+        const reply = matchedRoute.autoReply || matchedRoute.label;
+        await sendAsNoa(msg.from, reply, msg);
+        commitTurn(reply, nextSt, 'ROUTE_' + normalizedDigit);
+        return;
+      }
+    }
+  }
+
+  if (brainAvailable()) {
+    const storedLoc = !personalOnly ? (customerLocationContext.get(msg.from) || contactDoc?.conversation_state?.sharedLocation) : null;
+    const locNote = storedLoc && storedLoc.mapsUrl && !text.includes(storedLoc.mapsUrl)
+      ? `\n[מיקום שטח שמור של הלקוח: ${storedLoc.summary}]`
+      : '';
+    const stagePrefix = !personalOnly && currentStage && currentStage !== 'ROOT' ? `[מסלול פעיל: ${currentStage}] ` : '';
+    const reply = await runNoaAutonomousBrain(stagePrefix + text + locNote, profile, phone, msg.from, contactDoc);
+    if (reply) {
+      await sendAsNoa(msg.from, reply, msg);
+      commitTurn(reply, personalOnly ? 'PERSONAL' : currentStage, personalOnly ? 'PERSONAL_CHAT' : 'AI_REPLY');
+      return;
+    }
+    console.warn('⚠️ מוח AI לא החזיר תשובה עבור ' + phone + ' — שולח מענה חלופי');
+  } else {
+    console.warn('ℹ️ מוח AI לא זמין (חסר GEMINI_API_KEY / ANTHROPIC_API_KEY) — שולח מענה חלופי');
+  }
+
+  if (personalOnly) {
+    const personalFallback = buildPersonalFallbackReply(contactDoc, profile);
+    await sendAsNoa(msg.from, personalFallback, msg);
+    commitTurn(personalFallback, 'PERSONAL', 'PERSONAL_FALLBACK');
+    return;
+  }
+
+  if (intakeMeta?.mediaFailures?.length || (currentStage && currentStage !== 'ROOT')) {
+    const hasLoc = Boolean(intakeMeta?.parsedLocations?.length || directLoc);
+    const fallbackText = hasLoc
+      ? `קיבלתי את המיקום שלך 📍 (${(directLoc || intakeMeta.parsedLocations[0]).mapsUrl}) והפרטים נשמרו לשיגור. תוכל להוסיף רשימת חומרים או להמתין לראמי.`
+      : 'קיבלתי את הפנייה שלך ✅ הפרטים הועברו לטיפול הצוות.\n(לפתיחת התפריט הראשי השב *0*)';
+    await sendAsNoa(msg.from, fallbackText, msg);
+    commitTurn(fallbackText, currentStage, 'STAGE_FALLBACK');
+    return;
+  }
+
+  await sendMenuWithImage(msg.from, profile, msg);
+  commitTurn(buildDesignedMenuText(profile), 'ROOT', 'MENU_FALLBACK');
+}
+
+function isRamiSender(msg) {
+  if (!msg) return false;
+  if (msg.fromMe) return true;
+  const fromClean = onlyDigits(msg.from);
+  const authorClean = onlyDigits(msg.author);
+  return getRamiPhones().some((target) => {
+    if (!target) return false;
+    if (fromClean === target || authorClean === target) return true;
+    if (target.length >= 9) {
+      const suf = target.slice(-9);
+      return fromClean.endsWith(suf) || authorClean.endsWith(suf);
+    }
+    return false;
+  });
+}
+
+function isRamiCommand(bodyText) {
+  if (!bodyText || typeof bodyText !== 'string') return false;
+  const norm = bodyText.trim().toLowerCase().replace(/[,;?!.״"']+/g, ' ').replace(/\s+/g, ' ').trim();
+  return (
+    norm.startsWith('מוצר ') ||
+    norm.startsWith('חבר ') ||
+    norm.includes('השתקה') ||
+    norm.includes('ביטול השתקה') ||
+    norm.includes('חזרי לענות') ||
+    norm.includes('שחרר השתקה') ||
+    norm === 'unmute' ||
+    norm.includes('בוצע') ||
+    norm.includes('מסלול') ||
+    norm.includes('סרקי מייל') ||
+    norm.startsWith('נועה') ||
+    norm === 'מצב' ||
+    norm === 'סטטוס'
+  );
+}
+
+async function handleRamiControlCommand(msg) {
+  const textTrimmed = String(msg.body || '').trim();
+  const textNorm = textTrimmed.toLowerCase().replace(/[,;?!.״"']+/g, ' ').replace(/\s+/g, ' ').trim();
+  const replyTarget = (txt) => sendAsNoa(msg.from || getOwnerJid(), txt);
+
+  const prodMatch = textTrimmed.match(/^(?:מוצר|מילון\s*לוגסטי|פרטי\s*מוצר)\s+(.+)$/i);
+  if (prodMatch && prodMatch[1]) {
+    const rows = await fetchLogisticsCatalogRows(prodMatch[1].trim());
+    await replyTarget(rows.length ? formatLogisticsProductRowCanvas(rows[0]) : 'לא נמצא מוצר תואם במילון_לוגסטי.');
+    return true;
+  }
+
+  if (textNorm.includes('השתקה') && !textNorm.includes('ביטול') && !textNorm.includes('שחרר')) {
+    agentState.commandMode = 'manual_off';
+    agentState.allMuted = true;
+    saveAgentState();
+    await replyTarget('נועה במצב השתקה מלא (סדרנית צל שקטה). בקבוצות שקט מוחלט.');
+    return true;
+  }
+
+  if (
+    textNorm.includes('ביטול השתקה') ||
+    textNorm.includes('שחרר השתקה') ||
+    textNorm.includes('חזרי לענות') ||
+    textNorm === 'unmute'
+  ) {
+    agentState.commandMode = 'manual_on';
+    agentState.allMuted = false;
+    saveAgentState();
+    await replyTarget('ההשתקה בוטלה עבור שיחות פרטיות. בקבוצות נשמר שקט מוחלט תמיד.');
+    return true;
+  }
+
+  if (textNorm.startsWith('בוצע')) {
+    agentState.harelTasks = [];
+    saveAgentState();
+    await replyTarget('✅ כל המשימות סומנו כבוצעו ונסגרו במערכת.');
+    return true;
+  }
+
+  if (textNorm === 'מצב' || textNorm === 'סטטוס' || textNorm === 'נועה מצב') {
+    const { tools } = getBrainToolsRegistry();
+    await replyTarget(`🫡 *סטטוס נועה AI (v${LIVE_CONFIG.version}):*\n• מצב פיקוד: ${agentState.commandMode} (${LIVE_CONFIG.agentHours})\n• מודל פעיל: ${activeBrainProvider()} / ${LIVE_CONFIG.brainModel}\n• מפתחות Gemini זמינים: ${RAW_GEMINI_KEYS.length}\n• כלים רשומים: ${Object.keys(tools).length}`);
+    return true;
+  }
+
+  if (brainAvailable()) {
+    const reply = await runBrainLoop({
+      system: 'את נועה, העוזרת האישית והמבצעית של ראמי מסארווה. עני בקצרה ודיוק.',
+      circle: 'owner',
+      historyKey: 'owner',
+      userText: textTrimmed,
+      ctx: { phone: getOwnerPhone(), contactName: 'ראמי' }
+    });
+    if (reply) {
+      await replyTarget(reply);
+      return true;
+    }
+  }
+
+  await replyTarget('🫡 קיבלתי, ראמי. איך תרצה שאמשיך?');
+  return true;
+}
+
+// ==============================================================================
+// נתיבי Express ואתחול whatsapp-web.js
+// ==============================================================================
+const PORT = Number(process.env.BRIDGE_PORT || process.env.PORT || 3001);
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '25mb' }));
+app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+let latestQrDataUrl = '';
+let isNoaReady = false;
+let clientNoa = null;
+
+app.get('/health', (_req, res) => {
+  const { tools } = getBrainToolsRegistry();
+  res.json({
+    ok: true,
+    service: 'noa-server-2',
+    configVersion: LIVE_CONFIG.version,
+    isNoaReady,
+    allMuted: Boolean(agentState.allMuted),
+    commandMode: agentState.commandMode,
+    brainProvider: activeBrainProvider(),
+    brainModel: LIVE_CONFIG.brainModel,
+    brainAvailable: brainAvailable(),
+    fieldIntake: {
+      debounceWindowMs: DEBOUNCE_WINDOW_MS,
+      activeDebounceQueues: debounceQueues.size,
+      storedLocations: customerLocationContext.size,
+      multimodalGeminiReady: RAW_GEMINI_KEYS.length > 0
+    },
+    memoryEngine: {
+      contactsCount: listAllLocalContacts(500).length,
+      aliasesCount: Object.keys(memoryAliases.byKey || {}).length,
+      contactsDir: MEMORY_CONTACTS_DIR,
+      cloudSyncEnabled: Boolean(NOA_CONTACTS_API_URL && NOA_SERVER_SECRET)
+    },
+    menuImageSource: resolveMenuImageSource(),
+    mediaPoolCount: getMediaPool().length,
+    toolsCount: Object.keys(tools).length,
+    geminiKeysCount: RAW_GEMINI_KEYS.length,
+    gasEndpoint: gasConnectorInfo.gasExecUrl,
+    workerEndpoint: gasConnectorInfo.workerProxyUrl
+  });
+});
+
+app.get('/api/contacts', (req, res) => {
+  const limit = Math.min(200, Math.max(1, Number(req.query?.limit || 50)));
+  const contacts = listAllLocalContacts(limit);
+  res.json({ ok: true, count: contacts.length, contacts });
+});
+
+app.get('/api/contacts/:key', async (req, res) => {
+  const rawKey = String(req.params.key || '').trim();
+  if (!rawKey) return res.status(400).json({ ok: false, error: 'missing_key' });
+  let doc = readContactMemoryDisk(rawKey);
+  if (!doc) {
+    const cloudDoc = await fetchContactMemoryFromCloud(rawKey);
+    if (cloudDoc) {
+      doc = mergeContactMemoryDocs(null, cloudDoc, cloudDoc.phoneKey);
+      saveContactMemory(doc, { syncCloud: false });
+    }
+  }
+  if (!doc) return res.status(404).json({ ok: false, found: false, error: 'contact_not_found' });
+  return res.json({ ok: true, found: true, contact: doc });
+});
+
+app.post('/api/contacts/:key', async (req, res) => {
+  const rawKey = String(req.params.key || '').trim();
+  const phoneKey = resolveCanonicalKeyFromAliases([rawKey]) || normalizeContactPhoneKey(rawKey);
+  if (!phoneKey) return res.status(400).json({ ok: false, error: 'invalid_phone_key' });
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const existing = readContactMemoryDisk(phoneKey) || createEmptyContactMemory(phoneKey, [rawKey]);
+  const merged = mergeContactMemoryDocs(existing, { ...body, phoneKey }, phoneKey);
+  const saved = saveContactMemory(merged, { syncCloud: true });
+  return res.json({ ok: true, phoneKey: saved.phoneKey, contact: saved });
+});
+
+app.post('/api/mute', (req, res) => {
+  const nextMuted = Boolean(req.body?.allMuted);
+  agentState.allMuted = nextMuted;
+  if (req.body?.commandMode) {
+    agentState.commandMode = String(req.body.commandMode);
+  } else {
+    agentState.commandMode = nextMuted ? 'manual_off' : 'manual_on';
+  }
+  saveAgentState();
+  console.log(`🔔 מצב השתקה עודכן ידנית: allMuted=${agentState.allMuted} (${agentState.commandMode})`);
+  res.json({ ok: true, allMuted: agentState.allMuted, commandMode: agentState.commandMode });
+});
+
+app.get('/api/unmute', (_req, res) => {
+  agentState.allMuted = false;
+  agentState.commandMode = 'manual_on';
+  saveAgentState();
+  console.log('🔊 בוטלה השתקה דרך /api/unmute — נועה פעילה.');
+  res.json({ ok: true, allMuted: false, commandMode: agentState.commandMode });
+});
+
+app.post('/api/reload-config', async (_req, res) => {
+  const synced = await syncDynamicConfigFromCloud();
+  res.json({ ok: true, synced, version: LIVE_CONFIG.version });
+});
+
+app.get('/api/catalog', async (req, res) => {
+  const rows = await fetchLogisticsCatalogRows(String(req.query.q || ''));
+  res.json({ ok: true, count: rows.length, rows });
+});
+
+app.get('/api/ituran', async (_req, res) => {
+  const data = await callSabanBackend('getIturanPto', {});
+  res.json({ ok: Boolean(data?.ok), trucks: TRUCK_SPECS, data });
+});
+
+app.post('/api/send', async (req, res) => {
+  try {
+    const { jid, text } = req.body || {};
+    if (!jid || !text) return res.status(400).json({ ok: false, error: 'missing_jid_or_text' });
+    if (String(jid).includes('@g.us') || isHarelBlocked(jid)) {
+      return res.status(403).json({ ok: false, error: 'blocked_by_safety_policy' });
+    }
+    await sendAsNoa(jid, text);
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/qr', (_req, res) => {
+  res.json({ ok: true, ready: isNoaReady, qrDataUrl: latestQrDataUrl });
+});
+
+const IGNORED_WA_MSG_TYPES = new Set([
+  'e2e_notification',
+  'notification_template',
+  'protocol',
+  'revoked',
+  'call_log',
+  'gp2',
+  'ciphertext'
+]);
+
+function initWhatsAppClients() {
+  clientNoa = new Client({
+    authStrategy: new LocalAuth({ clientId: 'noa-saban-session' }),
+    puppeteer: {
+      headless: (process.env.HEADLESS || 'true') === 'true',
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+    }
+  });
+
+  clientNoa.on('qr', async (qr) => {
+    qrcodeTerminal.generate(qr, { small: true });
+    try {
+      latestQrDataUrl = await QRCode.toDataURL(qr);
+    } catch (_) {}
+  });
+
+  clientNoa.on('ready', () => {
+    isNoaReady = true;
+    console.log('✅ נועה AI מחוברת לוואטסאפ ומוכנה לעבודה!');
+    startNoaTasksEngine();
+  });
+
+  clientNoa.on('disconnected', (reason) => {
+    isNoaReady = false;
+    console.warn('⚠️ חיבור WhatsApp נותק:', reason);
+  });
+
+  clientNoa.on('auth_failure', (msg) => {
+    isNoaReady = false;
+    console.error('❌ אימות WhatsApp נכשל:', msg);
+  });
+
+  clientNoa.on('message', async (msg) => {
+    try {
+      if (!msg) return;
+      const fromStr = String(msg.from || '');
+      if (
+        fromStr.endsWith('@newsletter') ||
+        fromStr.endsWith('@broadcast') ||
+        fromStr.includes('@g.us') ||
+        IGNORED_WA_MSG_TYPES.has(String(msg.type || ''))
+      ) {
+        return;
+      }
+      const bodyStr = String(msg.body || '').trim();
+      const hasLoc = Boolean(msg.location && msg.location.latitude != null);
+      if (!bodyStr && !msg.hasMedia && !hasLoc && String(msg.type || 'chat') === 'chat') return;
+      if (msg.fromMe && recentOutgoingTexts.has(bodyStr.slice(0, 60))) return;
+
+      console.log(`📩 [נכנסת] מ-${msg.from} | סוג: ${msg.type || 'chat'} | "${(bodyStr || (hasLoc ? '[מיקום]' : '[מדיה]')).slice(0, 70)}"`);
+
+      if (isHarelBlocked(msg.from) || isHarelBlocked(msg.author)) {
+        console.log('🛑 [דולג - חסימת הראל] ' + msg.from);
+        return;
+      }
+      if (bodyStr && isBotMenuOrSystemMessage(bodyStr)) {
+        console.log('⏭️ [דולג - הודעת תפריט בוט] ' + msg.from);
+        return;
+      }
+
+      if (isRamiSender(msg) && isRamiCommand(bodyStr)) {
+        await handleRamiControlCommand(msg);
+        return;
+      }
+
+      if (isChameleonCommandText(msg.from, bodyStr)) {
+        await handleCustomerAgentMessage(msg);
+        return;
+      }
+
+      enqueueCustomerMessage(msg);
+    } catch (err) {
+      console.error('❌ שגיאה בטיפול בהודעה:', err.message);
+    }
+  });
+
+  clientNoa.initialize().catch((err) => {
+    console.error('❌ אתחול WhatsApp נכשל:', err.message);
+  });
+}
+
+app.listen(PORT, '0.0.0.0', async () => {
+  console.log(`🚀 שרת נועה AI מאוחד פעיל על פורט ${PORT} (v${LIVE_CONFIG.version})`);
+  await syncDynamicConfigFromCloud();
+  setInterval(() => {
+    void syncDynamicConfigFromCloud();
+  }, 60 * 1000);
+
+  if (process.env.DISABLE_WHATSAPP_BOOT !== 'true') {
+    initWhatsAppClients();
+  }
+});
