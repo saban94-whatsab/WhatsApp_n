@@ -23,33 +23,116 @@ export const BRANCH_HAHARASH_IMAGE_URL =
 export const BRANCH_HATALMID_IMAGE_URL =
   'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/talmed.jpg';
 
-export const WAZE_HAHARASH_URL =
-  'https://waze.com/ul?q=%D7%94%D7%97%D7%A8%D7%A9+10+%D7%94%D7%95%D7%93+%D7%94%D7%A9%D7%A8%D7%95%D7%9F&navigate=yes';
+export const WAZE_HAHARASH_URL = 'https://waze.com/ul?q=החרש%2010%20הוד%20השרון';
 
-export const WAZE_HATALMID_URL =
-  'https://waze.com/ul?q=%D7%94%D7%AA%D7%9C%D7%9E%D7%99%D7%93+6+%D7%94%D7%95%D7%93+%D7%94%D7%A9%D7%A8%D7%95%D7%9F&navigate=yes';
+export const WAZE_HATALMID_URL = 'https://waze.com/ul?q=התלמיד%206%20הוד%20השרון';
+
+export const SUB_ROUTE_BRANCHES_DELIVERY = {
+  stage: 'MENU_STAGE_4',
+  subRouteId: 'SUB_ROUTE_BRANCHES_DELIVERY',
+  buttonText: '🚚 הובלה רגילה להיום',
+  triggers: [
+    'כן',
+    'אשמח',
+    'סניפים',
+    'החרש 10',
+    'החרש',
+    'התלמיד 6',
+    'התלמיד',
+    'שעות',
+    'כתובת',
+    'הובלה',
+    'הובלה להיום',
+  ],
+  replyText: [
+    '📍 *סניפי ח. סבן חומרי בניין (1994) בע"מ — כתובות, שעות וניווט* 🏗️',
+    '',
+    'תודה על הבחירה! הנה פרטי הסניפים, שעות הפעילות וקישורי הניווט הישירים ל-Waze:',
+    '',
+    '🏗️ *1. סניף ראשי — החרש 10, הוד השרון* (BRANCH_HAHARASH)',
+    '⏰ *שעות פעילות:*',
+    "• ימים א' עד ה': 06:30 – 17:00",
+    '• יום שישי וערבי חג: 06:30 – 13:00',
+    '• יום שבת: סגור',
+    '🚗 *ניווט Waze לסניף החרש:*',
+    WAZE_HAHARASH_URL,
+    '',
+    '🏢 *2. סניף התלמיד — התלמיד 6, הוד השרון* (BRANCH_HATALMID)',
+    '⏰ *שעות פעילות:*',
+    "• ימים א' עד ה': 07:00 – 16:30",
+    '• יום שישי: 07:00 – 12:30',
+    '• יום שבת: סגור',
+    '🚗 *ניווט Waze לסניף התלמיד:*',
+    WAZE_HATALMID_URL,
+    '',
+    '━━━━━━━━━━━━━━━━━━━━━━━━',
+    '👉 השב *0️⃣* לחזרה לתפריט הראשי, או כתוב ישירות כאן מה שאתה צריך להובלה!',
+  ].join('\n'),
+  media: [
+    {
+      id: 'harash',
+      title: 'סניף החרש 10',
+      url: BRANCH_HAHARASH_IMAGE_URL,
+    },
+    {
+      id: 'talmed',
+      title: 'סניף התלמיד 6',
+      url: BRANCH_HATALMID_IMAGE_URL,
+    },
+  ],
+};
 
 export const DEFAULT_STAGE_4_SUB_QUESTIONS: NoaSubRouteQuestion[] = [
   {
     id: 'q_stage4_branches',
-    promptText: '📍 תרצה שאציג לך כתובות ושעות של כל סניף?',
+    promptText: '📍 תרצה שאציג לך כתובות ושעות של כל סניף או לתאם הובלה להיום?',
     buttons: [
       {
-        id: 'btn_branches_all',
-        label: 'כן, אשמח 👍',
-        triggers: ['כן', 'כן אשמח', 'אשמח', 'סניפים', 'כתובות', 'שעות'],
+        id: SUB_ROUTE_BRANCHES_DELIVERY.subRouteId,
+        subRouteId: SUB_ROUTE_BRANCHES_DELIVERY.subRouteId,
+        label: SUB_ROUTE_BRANCHES_DELIVERY.buttonText,
+        triggers: [...SUB_ROUTE_BRANCHES_DELIVERY.triggers],
         mediaCodes: ['BRANCH_HAHARASH', 'BRANCH_HATALMID'],
-        imageUrls: [BRANCH_HAHARASH_IMAGE_URL, BRANCH_HATALMID_IMAGE_URL],
+        imageUrls: SUB_ROUTE_BRANCHES_DELIVERY.media.map((m) => m.url),
+        media: SUB_ROUTE_BRANCHES_DELIVERY.media.map((m) => ({...m})),
+        replyText: SUB_ROUTE_BRANCHES_DELIVERY.replyText,
+      },
+      {
+        id: 'btn_branch_harash',
+        label: 'סניף החרש 10',
+        triggers: ['סניף החרש', 'סניף ראשי'],
+        mediaCodes: ['BRANCH_HAHARASH'],
+        imageUrls: [BRANCH_HAHARASH_IMAGE_URL],
+        media: [{id: 'harash', title: 'סניף החרש 10', url: BRANCH_HAHARASH_IMAGE_URL}],
+        wazeUrl: WAZE_HAHARASH_URL,
         replyText: [
-          '📍 *סניפי ח. סבן חומרי בניין בע"מ* 🏗️',
+          '🏗️ *סניף ראשי — החרש 10, הוד השרון* (BRANCH_HAHARASH)',
+          '⏰ *שעות פעילות:*',
+          "• ימים א' עד ה': 06:30 – 17:00",
+          '• יום שישי וערבי חג: 06:30 – 13:00',
+          '• יום שבת: סגור',
+          '📞 סידור והובלות: 077-2374865 | משרד: 09-7602010',
+          `🚗 *ניווט Waze לסניף החרש:*\n${WAZE_HAHARASH_URL}`,
           '',
-          '🏢 *סניף החרש 10, הוד השרון (ראשי ולוגיסטיקה):*',
-          "⏰ א'-ה': 06:30–17:00 | ו': 06:30–13:00",
-          `🚗 ניווט Waze: ${WAZE_HAHARASH_URL}`,
-          '',
-          '🏢 *סניף התלמיד 6, הוד השרון (אולם תצוגה ופגישות):*',
-          "⏰ א'-ה': 07:00–17:00 | ו': 07:00–13:00",
-          `🚗 ניווט Waze: ${WAZE_HATALMID_URL}`,
+          '👉 השב *0️⃣* לחזרה לתפריט הראשי.',
+        ].join('\n'),
+      },
+      {
+        id: 'btn_branch_talmid',
+        label: 'סניף התלמיד 6',
+        triggers: ['סניף התלמיד', 'אולם תצוגה'],
+        mediaCodes: ['BRANCH_HATALMID'],
+        imageUrls: [BRANCH_HATALMID_IMAGE_URL],
+        media: [{id: 'talmed', title: 'סניף התלמיד 6', url: BRANCH_HATALMID_IMAGE_URL}],
+        wazeUrl: WAZE_HATALMID_URL,
+        replyText: [
+          '🏢 *סניף התלמיד — התלמיד 6, הוד השרון* (BRANCH_HATALMID)',
+          '⏰ *שעות פעילות:*',
+          "• ימים א' עד ה': 07:00 – 16:30",
+          '• יום שישי: 07:00 – 12:30',
+          '• יום שבת: סגור',
+          '📞 ראמי: 050-8860896 | משרד: 09-7602010',
+          `🚗 *ניווט Waze לסניף התלמיד:*\n${WAZE_HATALMID_URL}`,
           '',
           '👉 השב *0️⃣* לחזרה לתפריט הראשי.',
         ].join('\n'),
@@ -60,38 +143,6 @@ export const DEFAULT_STAGE_4_SUB_QUESTIONS: NoaSubRouteQuestion[] = [
         triggers: ['לא', 'לא תודה', 'תודה', 'מספיק'],
         replyText:
           'בשמחה רבה! 🙏 אם תצטרך עזרה נוספת, השב *0️⃣* לחזרה לתפריט הראשי או כתוב לי ישירות.',
-      },
-      {
-        id: 'btn_branch_harash',
-        label: 'סניף החרש 10',
-        triggers: ['החרש', 'החרש 10', 'סניף החרש', 'סניף ראשי'],
-        mediaCodes: ['BRANCH_HAHARASH'],
-        imageUrls: [BRANCH_HAHARASH_IMAGE_URL],
-        wazeUrl: WAZE_HAHARASH_URL,
-        replyText: [
-          '🏢 *סניף החרש 10, הוד השרון — ח. סבן חומרי בניין בע"מ*',
-          "⏰ שעות פעילות: א'-ה' 06:30–17:00 | שישי 06:30–13:00",
-          '📞 סידור והובלות: 077-2374865 | משרד: 09-7602010',
-          `🚗 ניווט Waze: ${WAZE_HAHARASH_URL}`,
-          '',
-          '👉 השב *0️⃣* לחזרה לתפריט הראשי.',
-        ].join('\n'),
-      },
-      {
-        id: 'btn_branch_talmid',
-        label: 'סניף התלמיד 6',
-        triggers: ['התלמיד', 'התלמיד 6', 'סניף התלמיד', 'אולם תצוגה'],
-        mediaCodes: ['BRANCH_HATALMID'],
-        imageUrls: [BRANCH_HATALMID_IMAGE_URL],
-        wazeUrl: WAZE_HATALMID_URL,
-        replyText: [
-          '🏢 *סניף התלמיד 6, הוד השרון — ח. סבן (אולם תצוגה ופגישות)*',
-          "⏰ שעות פעילות: א'-ה' 07:00–17:00 | שישי 07:00–13:00",
-          '📞 ראמי: 050-8860896 | משרד: 09-7602010',
-          `🚗 ניווט Waze: ${WAZE_HATALMID_URL}`,
-          '',
-          '👉 השב *0️⃣* לחזרה לתפריט הראשי.',
-        ].join('\n'),
       },
     ],
   },

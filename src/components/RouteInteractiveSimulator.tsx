@@ -69,28 +69,34 @@ function resolveButtonImages(
     results.push({url: direct, label});
   };
 
+  for (const mediaItem of btn.media || []) {
+    if (mediaItem?.url) {
+      pushUnique(mediaItem.url, mediaItem.title || mediaItem.id || 'תמונת סניף');
+    }
+  }
+
   for (const code of btn.mediaCodes || []) {
     const poolHit = mediaPool.find((m) => m.code === code && m.url);
     if (poolHit) {
       const label =
         code === 'BRANCH_HAHARASH'
-          ? 'סניף החרש 10, הוד השרון'
+          ? 'סניף החרש 10'
           : code === 'BRANCH_HATALMID'
-            ? 'סניף התלמיד 6, הוד השרון'
+            ? 'סניף התלמיד 6'
             : poolHit.eventType || code;
       pushUnique(poolHit.url, label);
     } else if (code === 'BRANCH_HAHARASH') {
-      pushUnique(BRANCH_HAHARASH_IMAGE_URL, 'סניף החרש 10, הוד השרון');
+      pushUnique(BRANCH_HAHARASH_IMAGE_URL, 'סניף החרש 10');
     } else if (code === 'BRANCH_HATALMID') {
-      pushUnique(BRANCH_HATALMID_IMAGE_URL, 'סניף התלמיד 6, הוד השרון');
+      pushUnique(BRANCH_HATALMID_IMAGE_URL, 'סניף התלמיד 6');
     }
   }
 
   for (const rawUrl of btn.imageUrls || []) {
     const label = rawUrl.includes('harash')
-      ? 'סניף החרש 10, הוד השרון'
+      ? 'סניף החרש 10'
       : rawUrl.includes('talmed')
-        ? 'סניף התלמיד 6, הוד השרון'
+        ? 'סניף התלמיד 6'
         : 'תמונת סניף / מדיה';
     pushUnique(rawUrl, label);
   }
@@ -391,7 +397,14 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
         ? stage4Route.subQuestions[0]
         : null;
     const yesButton =
-      firstSubQ?.buttons.find((b) => /כן|אשמח/i.test(b.label)) || firstSubQ?.buttons[0] || null;
+      firstSubQ?.buttons.find(
+        (b) =>
+          b.id === 'SUB_ROUTE_BRANCHES_DELIVERY' ||
+          b.subRouteId === 'SUB_ROUTE_BRANCHES_DELIVERY',
+      ) ||
+      firstSubQ?.buttons.find((b) => /הובלה|כן|אשמח/i.test(b.label)) ||
+      firstSubQ?.buttons[0] ||
+      null;
 
     // Step 0: Fresh chat with welcome menu
     setMessages([buildMainMenuMessage()]);

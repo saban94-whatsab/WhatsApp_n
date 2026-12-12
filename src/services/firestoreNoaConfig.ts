@@ -134,11 +134,38 @@ export function subscribeNoaServerConfig(
         !hasStage4 && defaultStage4Route ? [...rawRoutes, defaultStage4Route] : rawRoutes;
       const hydratedRoutes = hydratedRoutesBase.map((route) => {
         const isStage4 = String(route.key || '').trim() === '4' || route.stage === 'STAGE_4';
-        if (isStage4 && (!Array.isArray(route.subQuestions) || route.subQuestions.length === 0)) {
+        if (!isStage4) return route;
+        const existingSubQs = Array.isArray(route.subQuestions) ? route.subQuestions : [];
+        const hasDeliverySubRoute = existingSubQs.some((q) =>
+          (q.buttons || []).some(
+            (b) =>
+              b.id === 'SUB_ROUTE_BRANCHES_DELIVERY' ||
+              b.subRouteId === 'SUB_ROUTE_BRANCHES_DELIVERY',
+          ),
+        );
+        if (existingSubQs.length === 0) {
           return {
             ...route,
             imageUrl: route.imageUrl || defaultStage4Route?.imageUrl,
             subQuestions: defaultStage4Route?.subQuestions || [],
+          };
+        }
+        if (
+          !hasDeliverySubRoute &&
+          existingSubQs[0]?.id === 'q_stage4_branches' &&
+          defaultStage4Route?.subQuestions?.[0]
+        ) {
+          const defaultDeliveryBtn = defaultStage4Route.subQuestions[0].buttons[0];
+          const updatedFirstQ = {
+            ...existingSubQs[0],
+            buttons: existingSubQs[0].buttons.map((b) =>
+              b.id === 'btn_branches_all' ? defaultDeliveryBtn : b,
+            ),
+          };
+          return {
+            ...route,
+            imageUrl: route.imageUrl || defaultStage4Route?.imageUrl,
+            subQuestions: [updatedFirstQ, ...existingSubQs.slice(1)],
           };
         }
         return route;

@@ -158,10 +158,23 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
     const preset = resolveBranchPresetMeta(code);
     const poolItem = mediaPool.find((m) => m.code === code);
     const resolvedUrl = toDirectMediaUrl(poolItem?.url || preset?.url || '');
+    const mediaId =
+      code === 'BRANCH_HAHARASH'
+        ? 'harash'
+        : code === 'BRANCH_HATALMID'
+          ? 'talmed'
+          : code.toLowerCase();
+    const mediaTitle =
+      code === 'BRANCH_HAHARASH'
+        ? 'סניף החרש 10'
+        : code === 'BRANCH_HATALMID'
+          ? 'סניף התלמיד 6'
+          : poolItem?.eventType || code;
 
     handleUpdateButton(qIndex, bIndex, (btn) => {
       const currentCodes = Array.isArray(btn.mediaCodes) ? btn.mediaCodes : [];
       const currentUrls = Array.isArray(btn.imageUrls) ? btn.imageUrls : [];
+      const currentMedia = Array.isArray(btn.media) ? btn.media : [];
       const exists = currentCodes.includes(code);
 
       if (exists) {
@@ -171,6 +184,9 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
           imageUrls: resolvedUrl
             ? currentUrls.filter((u) => toDirectMediaUrl(u) !== resolvedUrl)
             : currentUrls,
+          media: currentMedia.filter(
+            (m) => m.id !== mediaId && toDirectMediaUrl(m.url) !== resolvedUrl,
+          ),
         };
       }
 
@@ -178,10 +194,15 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
         resolvedUrl && !currentUrls.some((u) => toDirectMediaUrl(u) === resolvedUrl)
           ? [...currentUrls, resolvedUrl]
           : currentUrls;
+      const nextMedia =
+        resolvedUrl && !currentMedia.some((m) => toDirectMediaUrl(m.url) === resolvedUrl)
+          ? [...currentMedia, {id: mediaId, title: mediaTitle, url: resolvedUrl}]
+          : currentMedia;
       return {
         ...btn,
         mediaCodes: [...currentCodes, code],
         imageUrls: nextUrls,
+        media: nextMedia,
       };
     });
   };

@@ -1,13 +1,21 @@
 export type NoaBrainProvider = 'gemini' | 'claude';
 export type NoaCommandMode = 'scheduled' | 'manual_on' | 'manual_off';
 
+export interface NoaSubRouteMediaItem {
+  id: string;
+  title: string;
+  url: string;
+}
+
 export interface NoaSubRouteButton {
   id: string;
+  subRouteId?: string;
   label: string;
   replyText: string;
   triggers?: string[];
   mediaCodes?: string[];
   imageUrls?: string[];
+  media?: NoaSubRouteMediaItem[];
   wazeUrl?: string;
 }
 
