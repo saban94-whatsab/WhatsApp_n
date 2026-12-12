@@ -1,5 +1,5 @@
 import {NoaTaskItem} from '../types/noaServer';
-import {normalizePhoneKey} from './firestoreWorkspace';
+import {buildBridgeHeaders, normalizePhoneKey, resolveLocalBridgeUrl} from './firestoreWorkspace';
 import {sendWhatsAppMessage} from './whatsappApi';
 
 export type TaskChannelMode = 'auto' | 'local' | 'cloud';
@@ -67,7 +67,7 @@ export async function dispatchTaskToRamiWhatsApp(params: {
   const {task, ownerPhone, bridgeUrl, bridgeReachable, bridgeNoaReady, channelMode, isTest, isCheck} =
     params;
   const cardText = formatTaskWhatsAppCardClient(task, {isTest, isCheck});
-  const trimmedBridge = String(bridgeUrl || '').trim().replace(/\/+$/, '');
+  const trimmedBridge = resolveLocalBridgeUrl(bridgeUrl);
   const normalizedOwner = normalizePhoneKey(ownerPhone || '972508860896') || '972508860896';
 
   const postToBridge = async (
@@ -80,9 +80,10 @@ export async function dispatchTaskToRamiWhatsApp(params: {
     try {
       const res = await fetch(`${trimmedBridge}${endpoint}`, {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: buildBridgeHeaders(trimmedBridge, true),
         body: JSON.stringify(payload),
         signal: controller.signal,
+        cache: 'no-store',
       });
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok || data.ok === false) {

@@ -11,6 +11,7 @@ import {
   where,
 } from 'firebase/firestore';
 import {OperationType, db, handleFirestoreError} from '../firebase';
+import {sanitizeFirestorePayload} from './firestoreSanitizer';
 import {NoaRoutingConfig} from '../types/noaServer';
 import {
   BridgeLiveSnapshot,
@@ -337,46 +338,65 @@ export async function upsertWhatsappContactState(params: {
         lastPersonalNoteAt: '',
       };
 
-  const nextPayload = {
+  const safeDisplayName =
+    String(
+      params.displayName || base?.identity?.displayName || formatDisplayPhone(safePhoneKey) || safePhoneKey,
+    )
+      .trim()
+      .slice(0, 120) || safePhoneKey;
+
+  const rawSharedLocation = isPersonal ? null : (base?.conversation_state?.sharedLocation ?? null);
+  const safeSharedLocation =
+    rawSharedLocation &&
+    typeof rawSharedLocation === 'object' &&
+    typeof rawSharedLocation.lat === 'number' &&
+    typeof rawSharedLocation.lng === 'number'
+      ? sanitizeFirestorePayload({...rawSharedLocation})
+      : null;
+
+  const nextPayload = sanitizeFirestorePayload({
     rawIdentifiers: nextRawIds,
     identity: {
       phoneKey: safePhoneKey,
       rawIdentifiers: nextRawIds,
-      displayName: (params.displayName || base?.identity.displayName || formatDisplayPhone(safePhoneKey)).slice(0, 120),
+      displayName: safeDisplayName,
       role,
       tier: (
-        base?.identity.tier ||
+        base?.identity?.tier ||
         (params.isMom ? 'FAMILY_CORE' : params.isFriend ? 'PERSONAL_FRIENDS' : 'BUSINESS')
       ).slice(0, 64),
-      isMom: Boolean(params.isMom ?? base?.identity.isMom),
-      isFriend: Boolean(params.isFriend ?? base?.identity.isFriend),
-      isHarel: Boolean(params.isHarel ?? base?.identity.isHarel),
+      isMom: Boolean(params.isMom ?? base?.identity?.isMom),
+      isFriend: Boolean(params.isFriend ?? base?.identity?.isFriend),
+      isHarel: Boolean(params.isHarel ?? base?.identity?.isHarel),
     },
     business_context: businessContext,
     personal_context: personalContext,
     conversation_state: {
-      stage: (base?.conversation_state.stage || (isPersonal ? 'PERSONAL' : 'ROOT')).slice(0, 64),
-      lastIntent: (base?.conversation_state.lastIntent || '').slice(0, 120),
-      sharedLocation: isPersonal ? null : base?.conversation_state.sharedLocation || null,
+      stage: (base?.conversation_state?.stage || (isPersonal ? 'PERSONAL' : 'ROOT')).slice(0, 64),
+      lastIntent: (base?.conversation_state?.lastIntent || '').slice(0, 120),
+      sharedLocation: safeSharedLocation,
       lastSeenAt: nowIso,
-      messageCount: Math.max(base?.conversation_state.messageCount || 0, cappedTurns.length),
-      isMuted: typeof params.isMuted === 'boolean' ? params.isMuted : Boolean(base?.conversation_state.isMuted),
+      messageCount: Math.max(base?.conversation_state?.messageCount || 0, cappedTurns.length),
+      isMuted: typeof params.isMuted === 'boolean' ? params.isMuted : Boolean(base?.conversation_state?.isMuted),
     },
     recent_turns: cappedTurns,
     updatedAt: serverTimestamp(),
-  };
+  });
 
   try {
     const ref = doc(db, 'whatsapp_contacts', safePhoneKey);
     if (base && base.source === 'firestore') {
       await updateDoc(ref, nextPayload);
     } else {
-      await setDoc(ref, {
-        ownerId: base?.ownerId || params.uid,
-        phoneKey: safePhoneKey,
-        ...nextPayload,
-        createdAt: serverTimestamp(),
-      });
+      await setDoc(
+        ref,
+        sanitizeFirestorePayload({
+          ownerId: base?.ownerId || params.uid,
+          phoneKey: safePhoneKey,
+          ...nextPayload,
+          createdAt: serverTimestamp(),
+        }),
+      );
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -469,7 +489,7 @@ export async function createCalendarEventInFirestore(params: {
   };
 
   try {
-    await setDoc(doc(db, 'calendar_events', id), docPayload);
+    await setDoc(doc(db, 'calendar_events', id), sanitizeFirestorePayload(docPayload));
     const now = Date.now();
     return {
       id,
@@ -500,10 +520,13 @@ export async function updateCalendarEventStatusInFirestore(
 ): Promise<void> {
   const path = `calendar_events/${eventId}`;
   try {
-    await updateDoc(doc(db, 'calendar_events', eventId), {
-      status,
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(
+      doc(db, 'calendar_events', eventId),
+      sanitizeFirestorePayload({
+        status,
+        updatedAt: serverTimestamp(),
+      }),
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -576,20 +599,23 @@ export async function createNoaInquiryInFirestore(params: {
   const cleanPhoneKey = normalizePhoneKey(params.contactPhoneKey) || params.contactPhoneKey.trim();
 
   try {
-    await setDoc(doc(db, 'noa_inquiries', id), {
-      ownerId: params.uid,
-      contactPhoneKey: cleanPhoneKey.slice(0, 128),
-      conversationId: (params.conversationId || '').slice(0, 128),
-      contactName: params.contactName.trim().slice(0, 120) || formatDisplayPhone(cleanPhoneKey),
-      scope: params.scope,
-      category: params.category,
-      summary: params.summary.trim().slice(0, 1000),
-      status: params.status || 'handed_off',
-      assignee: (params.assignee || 'ראמי').slice(0, 80),
-      dueTime: (params.dueTime || '').slice(0, 64),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(
+      doc(db, 'noa_inquiries', id),
+      sanitizeFirestorePayload({
+        ownerId: params.uid,
+        contactPhoneKey: cleanPhoneKey.slice(0, 128),
+        conversationId: (params.conversationId || '').slice(0, 128),
+        contactName: params.contactName.trim().slice(0, 120) || formatDisplayPhone(cleanPhoneKey),
+        scope: params.scope,
+        category: params.category,
+        summary: params.summary.trim().slice(0, 1000),
+        status: params.status || 'handed_off',
+        assignee: (params.assignee || 'ראמי').slice(0, 80),
+        dueTime: (params.dueTime || '').slice(0, 64),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+    );
     return id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -602,10 +628,13 @@ export async function updateNoaInquiryStatusInFirestore(
 ): Promise<void> {
   const path = `noa_inquiries/${inquiryId}`;
   try {
-    await updateDoc(doc(db, 'noa_inquiries', inquiryId), {
-      status,
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(
+      doc(db, 'noa_inquiries', inquiryId),
+      sanitizeFirestorePayload({
+        status,
+        updatedAt: serverTimestamp(),
+      }),
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -634,7 +663,10 @@ export function buildGoogleCalendarTemplateUrl(ev: CalendarEventDoc): string {
   return `https://calendar.google.com/calendar/render?${qs.toString()}`;
 }
 
+export {sanitizeFirestorePayload};
+
 export const DEFAULT_LOCAL_BRIDGE_URL = 'http://localhost:3001';
+export const BRIDGE_URL_STORAGE_KEY = 'noa_bridge_url';
 
 export function normalizeBridgeUrlInput(raw?: string): string {
   let cleaned = String(raw || '').trim();
@@ -648,6 +680,37 @@ export function normalizeBridgeUrlInput(raw?: string): string {
   return cleaned;
 }
 
+export function getStoredBridgeUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw =
+      localStorage.getItem(BRIDGE_URL_STORAGE_KEY) ||
+      localStorage.getItem('NOA_PUBLIC_URL') ||
+      '';
+    return normalizeBridgeUrlInput(raw);
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredBridgeUrl(raw?: string): string {
+  const normalized = normalizeBridgeUrlInput(raw);
+  if (typeof window !== 'undefined') {
+    try {
+      if (normalized) {
+        localStorage.setItem(BRIDGE_URL_STORAGE_KEY, normalized);
+        localStorage.setItem('NOA_PUBLIC_URL', normalized);
+      } else {
+        localStorage.removeItem(BRIDGE_URL_STORAGE_KEY);
+        localStorage.removeItem('NOA_PUBLIC_URL');
+      }
+    } catch {
+      // Ignore storage quota/privacy restrictions
+    }
+  }
+  return normalized;
+}
+
 export function isLocalhostBridgeUrl(url: string): boolean {
   return /^http:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i.test(
     String(url || '').trim(),
@@ -659,7 +722,7 @@ export function isHttpsPageTargetingHttpLocal(url: string): boolean {
   return window.location.protocol === 'https:' && isLocalhostBridgeUrl(url);
 }
 
-function buildBridgeHeaders(url: string, withJsonBody = false): Record<string, string> {
+export function buildBridgeHeaders(url: string, withJsonBody = false): Record<string, string> {
   const headers: Record<string, string> = {Accept: 'application/json'};
   if (withJsonBody) {
     headers['Content-Type'] = 'application/json';
@@ -674,13 +737,18 @@ function buildBridgeHeaders(url: string, withJsonBody = false): Record<string, s
 export function resolveLocalBridgeUrl(configuredBridgeUrl?: string): string {
   const fromConfig = normalizeBridgeUrlInput(configuredBridgeUrl);
   if (fromConfig) return fromConfig;
+  const fromStorage = getStoredBridgeUrl();
+  if (fromStorage) return fromStorage;
   const env = (import.meta as unknown as {env?: Record<string, string | undefined>}).env || {};
   const fromEnv = normalizeBridgeUrlInput(env.VITE_NOA_PUBLIC_URL || env.VITE_NOA_BRIDGE_URL || '');
   if (fromEnv) return fromEnv;
   return DEFAULT_LOCAL_BRIDGE_URL;
 }
 
-export async function fetchLocalBridgeSnapshot(bridgeUrl?: string): Promise<BridgeLiveSnapshot> {
+export async function fetchLocalBridgeSnapshot(
+  bridgeUrl?: string,
+  externalSignal?: AbortSignal,
+): Promise<BridgeLiveSnapshot> {
   const checkedAt = new Date().toLocaleTimeString('he-IL', {hour: '2-digit', minute: '2-digit'});
   const trimmed = resolveLocalBridgeUrl(bridgeUrl);
   if (!trimmed) {
@@ -698,6 +766,14 @@ export async function fetchLocalBridgeSnapshot(bridgeUrl?: string): Promise<Brid
   }
 
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, {once: true});
+    }
+  }
   const timeout = setTimeout(() => controller.abort(), 3500);
   const reqHeaders = buildBridgeHeaders(trimmed, false);
 
@@ -705,6 +781,7 @@ export async function fetchLocalBridgeSnapshot(bridgeUrl?: string): Promise<Brid
     const res = await fetch(`${trimmed}/api/live-snapshot?limit=80`, {
       signal: controller.signal,
       headers: reqHeaders,
+      cache: 'no-store',
     });
 
     if (res.ok) {
@@ -805,6 +882,9 @@ export async function fetchLocalBridgeSnapshot(bridgeUrl?: string): Promise<Brid
     };
   } finally {
     clearTimeout(timeout);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 

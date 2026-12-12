@@ -7,6 +7,7 @@ import {
 } from 'firebase/firestore';
 import {DEFAULT_NOA_SERVER_CONFIG} from '../data/noaServerDefaults';
 import {OperationType, db, handleFirestoreError} from '../firebase';
+import {sanitizeFirestorePayload} from './firestoreSanitizer';
 import {
   NoaBrainProvider,
   NoaCommandMode,
@@ -185,10 +186,14 @@ export async function saveNoaServerConfig(params: {
   try {
     const ref = doc(db, CONFIG_COLLECTION, params.docId);
     if (params.existsInDb) {
-      const payload = buildConfigDocPayload(nextConfig, params.uid, params.userEmail, false);
+      const payload = sanitizeFirestorePayload(
+        buildConfigDocPayload(nextConfig, params.uid, params.userEmail, false),
+      );
       await setDoc(ref, payload, {merge: true});
     } else {
-      const payload = buildConfigDocPayload(nextConfig, params.uid, params.userEmail, true);
+      const payload = sanitizeFirestorePayload(
+        buildConfigDocPayload(nextConfig, params.uid, params.userEmail, true),
+      );
       await setDoc(ref, payload);
     }
   } catch (error) {

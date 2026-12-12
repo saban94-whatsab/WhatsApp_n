@@ -26,6 +26,11 @@ import {
   toDirectMediaUrl,
 } from '../data/noaServerDefaults';
 import {generateFullNoaServerMjs} from '../data/noaServerGenerator';
+import {
+  buildBridgeHeaders,
+  normalizeBridgeUrlInput,
+  setStoredBridgeUrl,
+} from '../services/firestoreWorkspace';
 import {TaskChannelMode, TaskWhatsAppDispatchResult} from '../services/taskSyncService';
 import {
   NoaMediaItem,
@@ -42,6 +47,7 @@ interface NoaServerStudioViewProps {
   docId: string;
   isSaving: boolean;
   onSaveConfig: (next: NoaServerConfig) => Promise<void>;
+  onUpdateBridgeUrl?: (rawUrl: string) => Promise<void>;
   taskChannelMode?: TaskChannelMode;
   onTaskChannelModeChange?: (mode: TaskChannelMode) => void;
   onCreateSyncedTask?: (task: {
@@ -94,6 +100,7 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
   docId,
   isSaving,
   onSaveConfig,
+  onUpdateBridgeUrl,
   taskChannelMode = 'auto',
   onTaskChannelModeChange,
   onCreateSyncedTask,
@@ -238,21 +245,29 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
   };
 
   const handleProbeBridge = async () => {
-    const base = draft.bridgeUrl.trim().replace(/\/+$/, '');
+    const base = normalizeBridgeUrlInput(draft.bridgeUrl);
     if (!base) {
       setBridgeStatus({
         checked: true,
         ok: false,
-        detail: 'הזן כתובת HTTPS פעילה של שרת נועה (למשל מנהרת Cloudflare / Ngrok).',
+        detail: 'הזן כתובת HTTPS פעילה של שרת נועה (למשל מנהרת Cloudflare / Ngrok) או http://localhost:3001.',
       });
       return;
     }
 
     setProbingBridge(true);
     try {
-      const res = await fetch(`${base}/health`, {headers: {Accept: 'application/json'}});
+      // שמור מיד ב-localStorage ובהגדרות השרת ועדכן את כל ה-polling לכתובת החדשה
+      setStoredBridgeUrl(base);
+      setDraft((prev) => ({...prev, bridgeUrl: base}));
+      if (onUpdateBridgeUrl) {
+        await onUpdateBridgeUrl(base);
+      }
+
+      const headers = buildBridgeHeaders(base, false);
+      const res = await fetch(`${base}/health`, {headers, cache: 'no-store'});
       if (!res.ok) {
-        setBridgeStatus({checked: true, ok: false, detail: `שרת הגשר החזיר שגיאה HTTP ${res.status}`});
+        setBridgeStatus({checked: true, ok: false, detail: `שרת הגשר (${base}) החזיר שגיאה HTTP ${res.status}`});
         return;
       }
       const data = (await res.json()) as {
@@ -264,7 +279,7 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
       let qrDataUrl: string | undefined;
       if (!data.isNoaReady) {
         try {
-          const qrRes = await fetch(`${base}/api/qr`);
+          const qrRes = await fetch(`${base}/api/qr`, {headers, cache: 'no-store'});
           if (qrRes.ok) {
             const qrJson = (await qrRes.json()) as {qrDataUrl?: string};
             qrDataUrl = qrJson.qrDataUrl;
@@ -278,15 +293,15 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
         checked: true,
         ok: true,
         detail: data.isNoaReady
-          ? `שרת נועה מחובר לוואטסאפ (${data.toolsCount || 0} כלים · ${data.mediaPoolCount || 0} פריטי מדיה)`
-          : 'השרת פעיל וממתין לסריקת QR לוואטסאפ',
+          ? `נשמר ומחובר (${base}) — שרת נועה מחובר לוואטסאפ (${data.toolsCount || 0} כלים · ${data.mediaPoolCount || 0} פריטי מדיה)`
+          : `נשמר ומחובר (${base}) — השרת פעיל וממתין לסריקת QR לוואטסאפ`,
         qrDataUrl,
       });
     } catch {
       setBridgeStatus({
         checked: true,
         ok: false,
-        detail: 'לא ניתן להגיע לכתובת השרת — ודא שכתובת ה-HTTPS זמינה עם CORS פתוח.',
+        detail: `הכתובת נשמרה (${base}), אך לא ניתן להגיע אליה כרגע — ודא שכתובת ה-HTTPS פעילה ושהשרת רץ.`,
       });
     } finally {
       setProbingBridge(false);
@@ -1878,13 +1893,13 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                   type="button"
                   onClick={() => void handleProbeBridge()}
                   disabled={probingBridge}
-                  className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <RefreshCw
                     className={`h-3.5 w-3.5 ${probingBridge ? 'animate-spin' : ''}`}
                     aria-hidden="true"
                   />
-                  <span>בדוק שרת חי (/health)</span>
+                  <span>{probingBridge ? 'שומר ובודק...' : 'שמור ובדוק חיבור'}</span>
                 </button>
               </div>
 

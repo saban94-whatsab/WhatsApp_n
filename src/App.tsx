@@ -1,6 +1,6 @@
 import {User, onAuthStateChanged, signOut} from 'firebase/auth';
 import {AlertCircle, LogOut, Plus} from 'lucide-react';
-import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {AuthGate} from './components/AuthGate';
 import {CloudApiSettingsView} from './components/CloudApiSettingsView';
 import {ContactDetailsPanel} from './components/ContactDetailsPanel';
@@ -38,6 +38,7 @@ import {
   createNoaInquiryInFirestore,
   fetchLocalBridgeSnapshot,
   formatDisplayPhone,
+  getStoredBridgeUrl,
   isGroupIdentifier,
   isHarelContactKey,
   isPersonalContactKey,
@@ -45,6 +46,7 @@ import {
   normalizePhoneKey,
   resolveLocalBridgeUrl,
   sendViaLocalBridge,
+  setStoredBridgeUrl,
   subscribeCalendarEvents,
   subscribeNoaInquiries,
   subscribeWhatsappContacts,
@@ -171,10 +173,16 @@ export default function App() {
   });
   const [isCheckingHealth, setIsCheckingHealth] = useState(false);
 
-  const [noaConfig, setNoaConfig] = useState<NoaServerConfig>(DEFAULT_NOA_SERVER_CONFIG);
+  const [noaConfig, setNoaConfig] = useState<NoaServerConfig>(() => ({
+    ...DEFAULT_NOA_SERVER_CONFIG,
+    bridgeUrl: getStoredBridgeUrl() || DEFAULT_NOA_SERVER_CONFIG.bridgeUrl,
+  }));
   const [noaConfigExistsInDb, setNoaConfigExistsInDb] = useState(false);
   const [noaConfigDocId, setNoaConfigDocId] = useState(PRIMARY_NOA_CONFIG_ID);
   const [isSavingNoaConfig, setIsSavingNoaConfig] = useState(false);
+  const [bridgeUrlOverride, setBridgeUrlOverride] = useState<string>(() => getStoredBridgeUrl());
+  const bridgeAbortRef = useRef<AbortController | null>(null);
+  const bridgeRequestGenRef = useRef<number>(0);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
@@ -288,7 +296,18 @@ export default function App() {
       uid,
       isAdminUser,
       ({config, existsInDb, docId}) => {
-        setNoaConfig(config);
+        const storedLocalUrl = getStoredBridgeUrl();
+        const remoteNormalized = normalizeBridgeUrlInput(config.bridgeUrl);
+        // Never allow a stale Firestore cache snapshot to overwrite a freshly saved localStorage tunnel URL
+        const effectiveBridgeUrl = storedLocalUrl || remoteNormalized;
+        if (!storedLocalUrl && remoteNormalized) {
+          setStoredBridgeUrl(remoteNormalized);
+          setBridgeUrlOverride(remoteNormalized);
+        }
+        setNoaConfig({
+          ...config,
+          bridgeUrl: effectiveBridgeUrl,
+        });
         setNoaConfigExistsInDb(existsInDb);
         setNoaConfigDocId(docId);
       },
@@ -299,16 +318,28 @@ export default function App() {
   }, [authReady, uid, isAdminUser]);
 
   const resolvedBridgeUrl = useMemo(
-    () => resolveLocalBridgeUrl(noaConfig.bridgeUrl),
-    [noaConfig.bridgeUrl],
+    () => resolveLocalBridgeUrl(bridgeUrlOverride || noaConfig.bridgeUrl),
+    [bridgeUrlOverride, noaConfig.bridgeUrl],
   );
 
-  // Safe local bridge polling (checks configured bridgeUrl -> VITE_NOA_PUBLIC_URL -> http://localhost:3001)
+  // Safe local bridge polling with AbortController + generation guard so old tunnel URLs never overwrite state
   const refreshBridge = useCallback(
     async (overrideUrl?: string) => {
+      const targetUrl =
+        overrideUrl !== undefined
+          ? resolveLocalBridgeUrl(overrideUrl)
+          : resolvedBridgeUrl;
+
+      bridgeAbortRef.current?.abort();
+      const controller = new AbortController();
+      bridgeAbortRef.current = controller;
+      const requestGen = ++bridgeRequestGenRef.current;
+
       setIsRefreshingBridge(true);
-      const targetUrl = overrideUrl !== undefined ? resolveLocalBridgeUrl(overrideUrl) : resolvedBridgeUrl;
-      const snap = await fetchLocalBridgeSnapshot(targetUrl);
+      const snap = await fetchLocalBridgeSnapshot(targetUrl, controller.signal);
+      if (requestGen !== bridgeRequestGenRef.current) {
+        return;
+      }
       setBridgeSnapshot(snap);
       setIsRefreshingBridge(false);
     },
@@ -317,10 +348,27 @@ export default function App() {
 
   const handleUpdateBridgeUrl = useCallback(
     async (rawUrl: string) => {
-      const normalized = normalizeBridgeUrlInput(rawUrl);
+      const normalized = setStoredBridgeUrl(rawUrl);
+      // Cancel any in-flight poll against the old trycloudflare URL immediately
+      bridgeAbortRef.current?.abort();
+      bridgeRequestGenRef.current += 1;
+
+      setBridgeUrlOverride(normalized);
       const nextConfig: NoaServerConfig = {...noaConfig, bridgeUrl: normalized};
       setNoaConfig(nextConfig);
       setSendError(null);
+      setBridgeSnapshot({
+        reachable: false,
+        checkedAt: '',
+        isNoaReady: false,
+        allMuted: false,
+        commandMode: 'unknown',
+        contacts: [],
+        inquiries: [],
+        chatMutes: {},
+      });
+
+      const probePromise = refreshBridge(normalized);
       if (uid) {
         await saveNoaServerConfig({
           docId: noaConfigDocId,
@@ -329,10 +377,10 @@ export default function App() {
           existsInDb: noaConfigExistsInDb,
           config: nextConfig,
         }).catch(() => {
-          setSyncWarning('שמירת כתובת השרת המקומי נתקלה בשגיאה זמנית.');
+          setSyncWarning('שמירת כתובת השרת המקומי ל-Firestore נתקלה בשגיאה זמנית (הכתובת נשמרה מקומית).');
         });
       }
-      await refreshBridge(normalized);
+      await probePromise;
     },
     [noaConfig, noaConfigDocId, noaConfigExistsInDb, refreshBridge, uid, user?.email],
   );
@@ -355,12 +403,15 @@ export default function App() {
 
   useEffect(() => {
     if (!authReady || !uid) return;
-    void refreshBridge();
+    void refreshBridge(resolvedBridgeUrl);
     const timer = setInterval(() => {
-      void refreshBridge();
+      void refreshBridge(resolvedBridgeUrl);
     }, 20000);
-    return () => clearInterval(timer);
-  }, [authReady, uid, refreshBridge]);
+    return () => {
+      clearInterval(timer);
+      bridgeAbortRef.current?.abort();
+    };
+  }, [authReady, uid, resolvedBridgeUrl, refreshBridge]);
 
   // Merged live inquiries (Firestore + local bridge fallback)
   const mergedInquiries = useMemo(() => {
@@ -1183,14 +1234,25 @@ export default function App() {
   const handleSaveNoaConfigSafe = async (next: NoaServerConfig) => {
     if (!uid) return;
     setIsSavingNoaConfig(true);
+    const normalizedBridge = setStoredBridgeUrl(next.bridgeUrl);
+    const normalizedNext: NoaServerConfig = {...next, bridgeUrl: normalizedBridge};
+    if (normalizedBridge !== bridgeUrlOverride) {
+      bridgeAbortRef.current?.abort();
+      bridgeRequestGenRef.current += 1;
+      setBridgeUrlOverride(normalizedBridge);
+    }
+    setNoaConfig(normalizedNext);
     try {
       await saveNoaServerConfig({
         docId: noaConfigDocId,
         uid,
-        userEmail: user.email || '',
+        userEmail: user?.email || '',
         existsInDb: noaConfigExistsInDb,
-        config: next,
+        config: normalizedNext,
       });
+      if (normalizedBridge !== resolvedBridgeUrl) {
+        void refreshBridge(normalizedBridge);
+      }
     } catch {
       setSyncWarning('שמירת הגדרות השרת נתקלה בשגיאה זמנית.');
     } finally {
@@ -1566,12 +1628,12 @@ export default function App() {
           tasks={noaConfig.tasks}
           chats={unifiedChats}
           bridgeSnapshot={bridgeSnapshot}
-          bridgeUrl={noaConfig.bridgeUrl}
+          bridgeUrl={resolvedBridgeUrl}
           isRefreshingBridge={isRefreshingBridge}
           syncWarning={syncWarning}
           taskChannelMode={taskChannelMode}
           onTaskChannelModeChange={setTaskChannelMode}
-          onRefreshBridge={refreshBridge}
+          onRefreshBridge={() => refreshBridge(resolvedBridgeUrl)}
           onCreateInquiry={async (payload) => {
             if (!uid) return;
             await createNoaInquiryInFirestore({uid, ...payload});
@@ -1613,11 +1675,12 @@ export default function App() {
         />
       ) : activeTab === 'studio' ? (
         <NoaServerStudioView
-          serverConfig={noaConfig}
+          serverConfig={{...noaConfig, bridgeUrl: bridgeUrlOverride || noaConfig.bridgeUrl}}
           existsInDb={noaConfigExistsInDb}
           docId={noaConfigDocId}
           isSaving={isSavingNoaConfig}
           onSaveConfig={handleSaveNoaConfigSafe}
+          onUpdateBridgeUrl={handleUpdateBridgeUrl}
           taskChannelMode={taskChannelMode}
           onTaskChannelModeChange={setTaskChannelMode}
           onCreateSyncedTask={handleCreateSyncedTask}

@@ -11,6 +11,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {OperationType, db, handleFirestoreError} from '../firebase';
+import {sanitizeFirestorePayload} from './firestoreSanitizer';
 import {
   ConversationStatus,
   DeliveryLogEntry,
@@ -234,21 +235,24 @@ export async function createConversationInFirestore(params: {
 
     const preview = params.messageText.slice(0, 500);
 
-    batch.set(convRef, {
-      ownerId: params.uid,
-      contactName: params.contactName.trim().slice(0, 120) || 'לקוח',
-      phone: sanitizePhone(params.phone),
-      status: 'open',
-      unreadCount: 0,
-      windowOpen: params.windowOpen,
-      windowExpiresLabel: params.windowExpiresLabel.slice(0, 120),
-      lastMessagePreview: preview,
-      lastMessageAt: params.timestampLabel.slice(0, 32),
-      notes: '',
-      channelLabel: params.deliveryChannelUsed === 'local' ? 'שרת מקומי' : 'WhatsApp Cloud',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    batch.set(
+      convRef,
+      sanitizeFirestorePayload({
+        ownerId: params.uid,
+        contactName: params.contactName.trim().slice(0, 120) || 'לקוח',
+        phone: sanitizePhone(params.phone),
+        status: 'open',
+        unreadCount: 0,
+        windowOpen: params.windowOpen,
+        windowExpiresLabel: params.windowExpiresLabel.slice(0, 120),
+        lastMessagePreview: preview,
+        lastMessageAt: params.timestampLabel.slice(0, 32),
+        notes: '',
+        channelLabel: params.deliveryChannelUsed === 'local' ? 'שרת מקומי' : 'WhatsApp Cloud',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+    );
 
     const msgPayload: Record<string, unknown> = {
       ownerId: params.uid,
@@ -262,17 +266,20 @@ export async function createConversationInFirestore(params: {
     };
     if (params.wamid) msgPayload.wamid = params.wamid.slice(0, 256);
     if (params.templateName) msgPayload.templateName = params.templateName.slice(0, 128);
-    batch.set(msgRef, msgPayload);
+    batch.set(msgRef, sanitizeFirestorePayload(msgPayload));
 
-    batch.set(logRef, {
-      ownerId: params.uid,
-      conversationId: convId,
-      timestampLabel: params.timestampLabel.slice(0, 32),
-      event: params.logEvent.slice(0, 120),
-      status: params.logStatus,
-      detail: params.logDetail.slice(0, 500),
-      createdAt: serverTimestamp(),
-    });
+    batch.set(
+      logRef,
+      sanitizeFirestorePayload({
+        ownerId: params.uid,
+        conversationId: convId,
+        timestampLabel: params.timestampLabel.slice(0, 32),
+        event: params.logEvent.slice(0, 120),
+        status: params.logStatus,
+        detail: params.logDetail.slice(0, 500),
+        createdAt: serverTimestamp(),
+      }),
+    );
 
     await batch.commit();
     return convId;
@@ -313,14 +320,17 @@ export async function appendMessageInFirestore(params: {
     const msgRef = doc(db, 'conversations', convId, 'messages', msgId);
     const logRef = doc(db, 'conversations', convId, 'logs', logId);
 
-    batch.update(convRef, {
-      lastMessagePreview: params.text.slice(0, 500),
-      lastMessageAt: params.timestampLabel.slice(0, 32),
-      windowOpen: params.windowOpen,
-      windowExpiresLabel: params.windowExpiresLabel.slice(0, 120),
-      unreadCount: Math.max(0, Math.min(9999, params.unreadCount)),
-      updatedAt: serverTimestamp(),
-    });
+    batch.update(
+      convRef,
+      sanitizeFirestorePayload({
+        lastMessagePreview: params.text.slice(0, 500),
+        lastMessageAt: params.timestampLabel.slice(0, 32),
+        windowOpen: params.windowOpen,
+        windowExpiresLabel: params.windowExpiresLabel.slice(0, 120),
+        unreadCount: Math.max(0, Math.min(9999, params.unreadCount)),
+        updatedAt: serverTimestamp(),
+      }),
+    );
 
     const msgPayload: Record<string, unknown> = {
       ownerId: params.uid,
@@ -334,17 +344,20 @@ export async function appendMessageInFirestore(params: {
     };
     if (params.wamid) msgPayload.wamid = params.wamid.slice(0, 256);
     if (params.templateName) msgPayload.templateName = params.templateName.slice(0, 128);
-    batch.set(msgRef, msgPayload);
+    batch.set(msgRef, sanitizeFirestorePayload(msgPayload));
 
-    batch.set(logRef, {
-      ownerId: params.uid,
-      conversationId: convId,
-      timestampLabel: params.timestampLabel.slice(0, 32),
-      event: params.logEvent.slice(0, 120),
-      status: params.logStatus,
-      detail: params.logDetail.slice(0, 500),
-      createdAt: serverTimestamp(),
-    });
+    batch.set(
+      logRef,
+      sanitizeFirestorePayload({
+        ownerId: params.uid,
+        conversationId: convId,
+        timestampLabel: params.timestampLabel.slice(0, 32),
+        event: params.logEvent.slice(0, 120),
+        status: params.logStatus,
+        detail: params.logDetail.slice(0, 500),
+        createdAt: serverTimestamp(),
+      }),
+    );
 
     await batch.commit();
   } catch (error) {
@@ -358,10 +371,13 @@ export async function updateConversationStatusInFirestore(
 ): Promise<void> {
   const path = `conversations/${conversationId}`;
   try {
-    await updateDoc(doc(db, 'conversations', conversationId), {
-      status,
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(
+      doc(db, 'conversations', conversationId),
+      sanitizeFirestorePayload({
+        status,
+        updatedAt: serverTimestamp(),
+      }),
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -373,10 +389,13 @@ export async function updateConversationNotesInFirestore(
 ): Promise<void> {
   const path = `conversations/${conversationId}`;
   try {
-    await updateDoc(doc(db, 'conversations', conversationId), {
-      notes: notes.slice(0, 2000),
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(
+      doc(db, 'conversations', conversationId),
+      sanitizeFirestorePayload({
+        notes: notes.slice(0, 2000),
+        updatedAt: serverTimestamp(),
+      }),
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -387,10 +406,13 @@ export async function markConversationReadInFirestore(
 ): Promise<void> {
   const path = `conversations/${conversationId}`;
   try {
-    await updateDoc(doc(db, 'conversations', conversationId), {
-      unreadCount: 0,
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(
+      doc(db, 'conversations', conversationId),
+      sanitizeFirestorePayload({
+        unreadCount: 0,
+        updatedAt: serverTimestamp(),
+      }),
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
