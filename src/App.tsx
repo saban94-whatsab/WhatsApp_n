@@ -42,6 +42,7 @@ import {
   isHarelContactKey,
   isPersonalContactKey,
   normalizePhoneKey,
+  resolveLocalBridgeUrl,
   sendViaLocalBridge,
   subscribeCalendarEvents,
   subscribeNoaInquiries,
@@ -63,6 +64,7 @@ import {
   CalendarEventDoc,
   CalendarEventStatus,
   ContextScope,
+  DeliveryChannelMode,
   InquiryCategory,
   InquiryStatus,
   NoaInquiryDoc,
@@ -129,8 +131,19 @@ export default function App() {
 
   const [bridgeSnapshot, setBridgeSnapshot] = useState<BridgeLiveSnapshot>(EMPTY_BRIDGE_SNAPSHOT);
   const [isRefreshingBridge, setIsRefreshingBridge] = useState(false);
-  const [deliveryChannel, setDeliveryChannel] = useState<'meta' | 'bridge'>('meta');
+  const [deliveryChannel, setDeliveryChannel] = useState<DeliveryChannelMode>(() => {
+    try {
+      const saved = localStorage.getItem('noa_delivery_channel');
+      if (saved === 'auto' || saved === 'local' || saved === 'cloud') return saved;
+    } catch {
+      // Ignore storage restrictions
+    }
+    return 'auto';
+  });
   const [taskChannelMode, setTaskChannelMode] = useState<TaskChannelMode>('auto');
+  const [optimisticMessagesByChat, setOptimisticMessagesByChat] = useState<
+    Record<string, UnifiedTimelineMessage[]>
+  >({});
 
   const [selectedChatKey, setSelectedChatKey] = useState<string>('');
   const [highlightedEvent, setHighlightedEvent] = useState<CalendarEventDoc | null>(null);
@@ -284,28 +297,43 @@ export default function App() {
     );
   }, [authReady, uid, isAdminUser]);
 
-  // Safe local bridge polling fallback when bridgeUrl is configured
+  const resolvedBridgeUrl = useMemo(
+    () => resolveLocalBridgeUrl(noaConfig.bridgeUrl),
+    [noaConfig.bridgeUrl],
+  );
+
+  // Safe local bridge polling (checks configured bridgeUrl -> VITE_NOA_PUBLIC_URL -> http://localhost:3001)
   const refreshBridge = useCallback(async () => {
-    const url = noaConfig.bridgeUrl?.trim();
-    if (!url) {
-      setBridgeSnapshot(EMPTY_BRIDGE_SNAPSHOT);
-      return;
-    }
     setIsRefreshingBridge(true);
-    const snap = await fetchLocalBridgeSnapshot(url);
+    const snap = await fetchLocalBridgeSnapshot(resolvedBridgeUrl);
     setBridgeSnapshot(snap);
     setIsRefreshingBridge(false);
-  }, [noaConfig.bridgeUrl]);
+  }, [resolvedBridgeUrl]);
+
+  const handleDeliveryChannelChange = useCallback(
+    (nextChannel: DeliveryChannelMode) => {
+      setDeliveryChannel(nextChannel);
+      setSendError(null);
+      try {
+        localStorage.setItem('noa_delivery_channel', nextChannel);
+      } catch {
+        // Ignore storage restrictions
+      }
+      if (nextChannel === 'local' || nextChannel === 'auto') {
+        void refreshBridge();
+      }
+    },
+    [refreshBridge],
+  );
 
   useEffect(() => {
     if (!authReady || !uid) return;
     void refreshBridge();
-    if (!noaConfig.bridgeUrl?.trim()) return;
     const timer = setInterval(() => {
       void refreshBridge();
     }, 20000);
     return () => clearInterval(timer);
-  }, [authReady, uid, noaConfig.bridgeUrl, refreshBridge]);
+  }, [authReady, uid, refreshBridge]);
 
   // Merged live inquiries (Firestore + local bridge fallback)
   const mergedInquiries = useMemo(() => {
@@ -523,7 +551,7 @@ export default function App() {
     };
   }, [authReady, uid, isAdminUser, activeChat?.conversationId]);
 
-  // Merge Firestore messages + Contact Memory recent_turns for the active chat
+  // Merge Firestore messages + Contact Memory recent_turns + optimistic local sends for the active chat
   const mergedTimelineMessages: UnifiedTimelineMessage[] = useMemo(() => {
     const base: UnifiedTimelineMessage[] = activeMessages.map((m) => ({
       ...m,
@@ -540,11 +568,26 @@ export default function App() {
       const sig = `${direction}|${turn.text.trim().slice(0, 80)}`;
       if (seen.has(sig)) return;
       seen.add(sig);
+      const hasMedia = Boolean(
+        turn.imageUrl ||
+          turn.mediaUrl ||
+          turn.base64 ||
+          turn.attachment?.url ||
+          turn.attachment?.imageUrl ||
+          turn.productCard?.imageUrl,
+      );
       memoryExtras.push({
         id: `mem_turn_${idx}_${turn.timestamp || idx}`,
         direction,
-        type: 'text',
+        type: hasMedia ? 'image' : 'text',
         text: turn.text,
+        caption: turn.caption,
+        imageUrl: turn.imageUrl,
+        mediaUrl: turn.mediaUrl,
+        base64: turn.base64,
+        mimeType: turn.mimeType,
+        attachment: turn.attachment,
+        productCard: turn.productCard,
         mediaSummary: turn.mediaSummary,
         timestamp: formatShortTime(turn.timestamp),
         status: direction === 'outbound' ? 'delivered' : 'read',
@@ -552,8 +595,20 @@ export default function App() {
       });
     });
 
-    return [...base, ...memoryExtras];
-  }, [activeMessages, activeChat?.contactMemory?.recent_turns]);
+    const optList = activeChat?.phoneKey
+      ? optimisticMessagesByChat[activeChat.phoneKey] || []
+      : [];
+    const optimisticExtras: UnifiedTimelineMessage[] = [];
+    for (const opt of optList) {
+      const sig = `${opt.direction}|${opt.text.trim().slice(0, 80)}`;
+      // Keep failed optimistic bubbles visible so the operator sees the exact error even if Firestore failed/skipped
+      if (opt.status !== 'failed' && seen.has(sig)) continue;
+      seen.add(sig);
+      optimisticExtras.push(opt);
+    }
+
+    return [...base, ...memoryExtras, ...optimisticExtras];
+  }, [activeMessages, activeChat?.contactMemory?.recent_turns, activeChat?.phoneKey, optimisticMessagesByChat]);
 
   const activeLinkedEvents = useMemo(() => {
     if (!activeChat) return [];
@@ -666,21 +721,50 @@ export default function App() {
       return;
     }
 
-    setIsSending(true);
-    setSendError(null);
+    const useLocalBridge =
+      deliveryChannel === 'local' || (deliveryChannel === 'auto' && bridgeSnapshot.reachable);
+    const channelUsed: 'local' | 'cloud' = useLocalBridge ? 'local' : 'cloud';
+    const chatKey = activeChat.phoneKey;
+    const optimisticId = `opt_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     const timestamp = formatNowTime();
     const nowIso = new Date().toISOString();
+
+    // Immediately show the outgoing message bubble in the thread
+    setOptimisticMessagesByChat((prev) => ({
+      ...prev,
+      [chatKey]: [
+        ...(prev[chatKey] || []),
+        {
+          id: optimisticId,
+          direction: 'outbound',
+          type: 'text',
+          text,
+          timestamp,
+          status: 'queued',
+          deliveryChannelUsed: channelUsed,
+          origin: 'optimistic',
+        },
+      ],
+    }));
+
+    setIsSending(true);
+    setSendError(null);
 
     let sendOk = false;
     let wamid: string | undefined;
     let modeLabel: 'live' | 'preview' = 'preview';
     let errorMsg: string | undefined;
+    let usedEndpoint = resolvedBridgeUrl;
 
-    if (deliveryChannel === 'bridge' && bridgeSnapshot.reachable && noaConfig.bridgeUrl) {
-      const bridgeRes = await sendViaLocalBridge(noaConfig.bridgeUrl, activeChat.phoneKey, text);
+    if (useLocalBridge) {
+      const bridgeRes = await sendViaLocalBridge(resolvedBridgeUrl, activeChat.phoneKey, text);
       sendOk = bridgeRes.ok;
+      usedEndpoint = bridgeRes.endpoint;
       modeLabel = bridgeRes.ok ? 'live' : 'preview';
       errorMsg = bridgeRes.error;
+      if (bridgeRes.ok && !bridgeSnapshot.reachable) {
+        void refreshBridge();
+      }
     } else {
       const targetPhone = activeChat.phoneKey.startsWith('lid_')
         ? activeChat.displayPhone
@@ -696,6 +780,24 @@ export default function App() {
       errorMsg = res.error;
     }
 
+    const finalStatus = sendOk ? (modeLabel === 'live' ? 'sent' : 'queued') : 'failed';
+
+    // Update the optimistic bubble immediately with real delivery result or detailed error
+    setOptimisticMessagesByChat((prev) => ({
+      ...prev,
+      [chatKey]: (prev[chatKey] || []).map((m) =>
+        m.id === optimisticId
+          ? {
+              ...m,
+              wamid,
+              status: finalStatus,
+              errorMessage: sendOk ? undefined : errorMsg || 'שליחת ההודעה נכשלה',
+              deliveryChannelUsed: channelUsed,
+            }
+          : m,
+      ),
+    }));
+
     if (!sendOk) {
       setSendError(errorMsg || 'שליחת ההודעה נכשלה');
     }
@@ -709,25 +811,26 @@ export default function App() {
           messageType: 'text',
           text,
           wamid,
-          status: sendOk ? (modeLabel === 'live' ? 'sent' : 'queued') : 'failed',
+          status: finalStatus,
+          errorMessage: sendOk ? undefined : errorMsg,
+          deliveryChannelUsed: channelUsed,
           timestampLabel: timestamp,
           windowOpen: activeChat.windowOpen,
           windowExpiresLabel: activeChat.windowExpiresLabel,
           unreadCount: activeChat.unreadCount,
-          logEvent:
-            deliveryChannel === 'bridge'
-              ? sendOk
-                ? 'bridge.send.live'
-                : 'bridge.send.error'
-              : sendOk
-                ? modeLabel === 'live'
-                  ? 'messages.send.live'
-                  : 'messages.send.preview'
-                : 'messages.send.error',
+          logEvent: useLocalBridge
+            ? sendOk
+              ? 'bridge.send.live'
+              : 'bridge.send.error'
+            : sendOk
+              ? modeLabel === 'live'
+                ? 'messages.send.live'
+                : 'messages.send.preview'
+              : 'messages.send.error',
           logStatus: sendOk ? (modeLabel === 'live' ? 'ok' : 'pending') : 'error',
           logDetail: sendOk
-            ? deliveryChannel === 'bridge'
-              ? 'נשלח ישירות דרך שרת noa_server_2.mjs המקומי'
+            ? useLocalBridge
+              ? `נשלח ישירות דרך השרת המקומי (${usedEndpoint})`
               : modeLabel === 'live'
                 ? `נשלח דרך Meta Graph API (${wamid})`
                 : 'נשמר ב-Firestore במצב תצוגה'
@@ -741,31 +844,45 @@ export default function App() {
           messageText: text,
           messageType: 'text',
           wamid,
-          status: sendOk ? (modeLabel === 'live' ? 'sent' : 'queued') : 'failed',
+          status: finalStatus,
+          errorMessage: sendOk ? undefined : errorMsg,
+          deliveryChannelUsed: channelUsed,
           timestampLabel: timestamp,
           windowOpen: true,
-          windowExpiresLabel: 'חלון 24ש׳ פעיל',
-          logEvent: deliveryChannel === 'bridge' ? 'bridge.send.live' : 'messages.send.live',
+          windowExpiresLabel: useLocalBridge ? 'מחובר לשרת מקומי' : 'חלון 24ש׳ פעיל',
+          logEvent: useLocalBridge
+            ? sendOk
+              ? 'bridge.send.live'
+              : 'bridge.send.error'
+            : sendOk
+              ? 'messages.send.live'
+              : 'messages.send.error',
           logStatus: sendOk ? 'ok' : 'error',
-          logDetail: sendOk ? 'נשלח מהקנבס של נועה' : errorMsg || 'שגיאת שליחה',
+          logDetail: sendOk
+            ? useLocalBridge
+              ? `נשלח דרך השרת המקומי (${usedEndpoint})`
+              : 'נשלח מהקנבס של נועה'
+            : errorMsg || 'שגיאת שליחה',
         });
       }
 
-      await upsertWhatsappContactState({
-        uid,
-        phoneKey: activeChat.phoneKey,
-        existing: activeChat.contactMemory,
-        displayName: activeChat.contactName,
-        scope: activeChat.scope,
-        isMom: activeChat.isMom,
-        isFriend: activeChat.isFriend,
-        isHarel: activeChat.isHarel,
-        appendTurn: {
-          role: 'assistant',
-          text,
-          timestamp: nowIso,
-        },
-      });
+      if (sendOk) {
+        await upsertWhatsappContactState({
+          uid,
+          phoneKey: activeChat.phoneKey,
+          existing: activeChat.contactMemory,
+          displayName: activeChat.contactName,
+          scope: activeChat.scope,
+          isMom: activeChat.isMom,
+          isFriend: activeChat.isFriend,
+          isHarel: activeChat.isHarel,
+          appendTurn: {
+            role: 'assistant',
+            text,
+            timestamp: nowIso,
+          },
+        });
+      }
     } catch {
       setSyncWarning('ההודעה טופלה אך שמירת ההיסטוריה ב-Firestore נתקלה בשגיאה זמנית.');
     } finally {
@@ -904,8 +1021,8 @@ export default function App() {
         isHarel: activeChat.isHarel,
         isMuted: nextMuted,
       });
-      if (bridgeSnapshot.reachable && noaConfig.bridgeUrl) {
-        await toggleChatMuteOnLocalBridge(noaConfig.bridgeUrl, activeChat.phoneKey, nextMuted);
+      if (bridgeSnapshot.reachable && resolvedBridgeUrl) {
+        await toggleChatMuteOnLocalBridge(resolvedBridgeUrl, activeChat.phoneKey, nextMuted);
         void refreshBridge();
       }
     } catch {
@@ -1130,7 +1247,7 @@ export default function App() {
       dispatchTaskToRamiWhatsApp({
         task: nextTask,
         ownerPhone: noaConfig.ownerPhone || '972508860896',
-        bridgeUrl: noaConfig.bridgeUrl,
+        bridgeUrl: resolvedBridgeUrl,
         bridgeReachable: bridgeSnapshot.reachable,
         bridgeNoaReady: bridgeSnapshot.isNoaReady,
         channelMode: taskChannelMode,
@@ -1147,7 +1264,7 @@ export default function App() {
     return dispatchTaskToRamiWhatsApp({
       task,
       ownerPhone: noaConfig.ownerPhone || '972508860896',
-      bridgeUrl: noaConfig.bridgeUrl,
+      bridgeUrl: resolvedBridgeUrl,
       bridgeReachable: bridgeSnapshot.reachable,
       bridgeNoaReady: bridgeSnapshot.isNoaReady,
       channelMode: taskChannelMode,
@@ -1331,8 +1448,13 @@ export default function App() {
               isSending={isSending}
               sendError={sendError}
               bridgeReachable={bridgeSnapshot.reachable}
+              bridgeIsNoaReady={bridgeSnapshot.isNoaReady}
+              bridgeUrlResolved={resolvedBridgeUrl}
+              bridgeStatusError={bridgeSnapshot.error}
+              isRefreshingBridge={isRefreshingBridge}
+              onRefreshBridge={() => void refreshBridge()}
               deliveryChannel={deliveryChannel}
-              onDeliveryChannelChange={setDeliveryChannel}
+              onDeliveryChannelChange={handleDeliveryChannelChange}
               highlightedEvent={
                 highlightedEvent && activeChat?.phoneKey === highlightedEvent.contactPhoneKey
                   ? highlightedEvent

@@ -144,7 +144,20 @@ function normalizeContactDoc(
         .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
         .map((t) => ({
           role: t.role === 'assistant' ? 'assistant' : 'user',
-          text: String(t.text || ''),
+          text: String(t.text || t.caption || ''),
+          caption: typeof t.caption === 'string' && t.caption ? t.caption : undefined,
+          imageUrl: typeof t.imageUrl === 'string' && t.imageUrl ? t.imageUrl : undefined,
+          mediaUrl: typeof t.mediaUrl === 'string' && t.mediaUrl ? t.mediaUrl : undefined,
+          base64: typeof t.base64 === 'string' && t.base64 ? t.base64 : undefined,
+          mimeType: typeof t.mimeType === 'string' && t.mimeType ? t.mimeType : undefined,
+          attachment:
+            t.attachment && typeof t.attachment === 'object'
+              ? (t.attachment as ContactMemoryTurn['attachment'])
+              : undefined,
+          productCard:
+            t.productCard && typeof t.productCard === 'object'
+              ? (t.productCard as ContactMemoryTurn['productCard'])
+              : undefined,
           mediaSummary: typeof t.mediaSummary === 'string' ? t.mediaSummary : '',
           timestamp: String(t.timestamp || ''),
         }))
@@ -621,9 +634,22 @@ export function buildGoogleCalendarTemplateUrl(ev: CalendarEventDoc): string {
   return `https://calendar.google.com/calendar/render?${qs.toString()}`;
 }
 
-export async function fetchLocalBridgeSnapshot(bridgeUrl: string): Promise<BridgeLiveSnapshot> {
+export const DEFAULT_LOCAL_BRIDGE_URL = 'http://localhost:3001';
+
+export function resolveLocalBridgeUrl(configuredBridgeUrl?: string): string {
+  const fromConfig = String(configuredBridgeUrl || '').trim().replace(/\/+$/, '');
+  if (fromConfig) return fromConfig;
+  const env = (import.meta as unknown as {env?: Record<string, string | undefined>}).env || {};
+  const fromEnv = String(env.VITE_NOA_PUBLIC_URL || env.VITE_NOA_BRIDGE_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (fromEnv) return fromEnv;
+  return DEFAULT_LOCAL_BRIDGE_URL;
+}
+
+export async function fetchLocalBridgeSnapshot(bridgeUrl?: string): Promise<BridgeLiveSnapshot> {
   const checkedAt = new Date().toLocaleTimeString('he-IL', {hour: '2-digit', minute: '2-digit'});
-  const trimmed = String(bridgeUrl || '').trim().replace(/\/+$/, '');
+  const trimmed = resolveLocalBridgeUrl(bridgeUrl);
   if (!trimmed) {
     return {
       reachable: false,
@@ -748,14 +774,16 @@ export async function fetchLocalBridgeSnapshot(bridgeUrl: string): Promise<Bridg
 }
 
 export async function sendViaLocalBridge(
-  bridgeUrl: string,
+  bridgeUrl: string | undefined,
   phoneKey: string,
   text: string,
-): Promise<{ok: boolean; error?: string}> {
-  const trimmed = String(bridgeUrl || '').trim().replace(/\/+$/, '');
-  if (!trimmed) return {ok: false, error: 'לא הוגדרה כתובת שרת מקומי'};
+  options?: {imageUrl?: string; caption?: string; productLabel?: string},
+): Promise<{ok: boolean; endpoint: string; sentAsImage?: boolean; error?: string}> {
+  const trimmed = resolveLocalBridgeUrl(bridgeUrl);
+  const endpoint = `${trimmed}/api/send`;
+  if (!trimmed) return {ok: false, endpoint, error: 'לא הוגדרה כתובת שרת מקומי'};
   if (isGroupIdentifier(phoneKey)) {
-    return {ok: false, error: 'חסימת בטיחות: שליחה לקבוצות חסומה הרמטית'};
+    return {ok: false, endpoint, error: 'חסימת בטיחות: שליחה לקבוצות חסומה הרמטית'};
   }
 
   const jid = phoneKey.startsWith('lid_')
@@ -763,23 +791,51 @@ export async function sendViaLocalBridge(
     : `${normalizePhoneKey(phoneKey)}@c.us`;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const timeout = setTimeout(() => controller.abort(), 9000);
   try {
-    const res = await fetch(`${trimmed}/api/send`, {
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({jid, text}),
+      body: JSON.stringify({
+        jid,
+        text,
+        ...(options?.imageUrl ? {imageUrl: options.imageUrl, caption: options.caption || text} : {}),
+        ...(options?.productLabel ? {productLabel: options.productLabel} : {}),
+      }),
       signal: controller.signal,
     });
-    const data = (await res.json().catch(() => ({}))) as {ok?: boolean; error?: string};
-    if (!res.ok || !data.ok) {
-      return {ok: false, error: data.error || `HTTP ${res.status}`};
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        endpoint,
+        error: `השרת המקומי (${endpoint}) החזיר תשובה שאינה JSON (HTTP ${res.status}). ודא שכתובת השרת תקינה.`,
+      };
     }
-    return {ok: true};
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      sentAsImage?: boolean;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        endpoint,
+        error: data.error
+          ? `שגיאת שרת מקומי (${endpoint}): ${data.error}`
+          : `השרת המקומי (${endpoint}) החזיר שגיאה HTTP ${res.status}`,
+      };
+    }
+    return {ok: true, endpoint, sentAsImage: Boolean(data.sentAsImage)};
   } catch (err) {
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    const rawDetail = err instanceof Error ? err.message : 'שגיאת רשת';
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'שגיאת חיבור לשרת המקומי',
+      endpoint,
+      error: isTimeout
+        ? `השרת המקומי (${endpoint}) לא הגיב בזמן (Timeout 9 שניות). בדוק ש-noa_server_2.mjs פועל.`
+        : `לא ניתן להתחבר לשרת המקומי (${endpoint}) — ${rawDetail}. ודא ש-noa_server_2.mjs רץ או הגדר NOA_PUBLIC_URL בהגדרות השרת.`,
     };
   } finally {
     clearTimeout(timeout);

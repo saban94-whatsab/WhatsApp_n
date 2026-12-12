@@ -1,9 +1,12 @@
+import {MessageAttachment, ProductCardPayload} from './whatsapp';
+
 export type ContactRole = 'business' | 'family' | 'friend' | 'owner' | 'blocked' | 'unknown';
 export type ContextScope = 'business' | 'personal';
 export type UnifiedChatFilter = 'all' | 'business' | 'personal' | 'open_inquiries';
 export type CalendarEventStatus = 'scheduled' | 'confirmed' | 'completed' | 'cancelled';
 export type InquiryCategory = 'handoff' | 'order' | 'task' | 'callback';
 export type InquiryStatus = 'open' | 'handed_off' | 'done' | 'muted';
+export type DeliveryChannelMode = 'auto' | 'local' | 'cloud';
 
 export interface SharedLocationInfo {
   lat?: number;
@@ -17,6 +20,13 @@ export interface SharedLocationInfo {
 export interface ContactMemoryTurn {
   role: 'user' | 'assistant';
   text: string;
+  caption?: string;
+  imageUrl?: string;
+  mediaUrl?: string;
+  base64?: string;
+  mimeType?: string;
+  attachment?: MessageAttachment;
+  productCard?: ProductCardPayload;
   mediaSummary?: string;
   timestamp: string;
 }

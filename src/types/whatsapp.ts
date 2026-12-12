@@ -4,16 +4,50 @@ export type MessageDirection = 'inbound' | 'outbound';
 
 export type MessageDeliveryStatus = 'queued' | 'sent' | 'delivered' | 'read' | 'failed';
 
+export interface MessageAttachment {
+  type?: 'image' | 'audio' | 'video' | 'document' | string;
+  url?: string;
+  imageUrl?: string;
+  mediaUrl?: string;
+  base64?: string;
+  mimeType?: string;
+  caption?: string;
+  filename?: string;
+}
+
+export interface ProductCardPayload {
+  title?: string;
+  name?: string;
+  sku?: string;
+  pkg?: string;
+  unit?: string;
+  weight?: string;
+  price?: string;
+  caption?: string;
+  imageUrl?: string;
+  mediaUrl?: string;
+  base64?: string;
+  mimeType?: string;
+}
+
 export interface WhatsAppMessage {
   id: string;
   wamid?: string;
   direction: MessageDirection;
-  type: 'text' | 'template';
+  type: 'text' | 'template' | 'image';
   text: string;
+  caption?: string;
+  imageUrl?: string;
+  mediaUrl?: string;
+  base64?: string;
+  mimeType?: string;
+  attachment?: MessageAttachment;
+  productCard?: ProductCardPayload;
   templateName?: string;
   timestamp: string;
   status: MessageDeliveryStatus;
   errorMessage?: string;
+  deliveryChannelUsed?: 'local' | 'cloud';
 }
 
 export interface DeliveryLogEntry {

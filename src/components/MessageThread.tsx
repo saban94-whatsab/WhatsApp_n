@@ -6,29 +6,36 @@ import {
   Check,
   CheckCheck,
   Clock,
+  Cloud,
   ExternalLink,
   FileText,
   Image as ImageIcon,
   MapPin,
   Mic,
+  Package,
   PanelLeftOpen,
+  RefreshCw,
   Send,
+  Server,
   ShieldAlert,
   UserCheck,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import React, {useEffect, useMemo, useRef, useState} from 'react';
-import {CalendarEventDoc, UnifiedChatSummary} from '../types/noaWorkspace';
+import {toDirectMediaUrl} from '../data/noaServerDefaults';
+import {CalendarEventDoc, DeliveryChannelMode, UnifiedChatSummary} from '../types/noaWorkspace';
 import {
   ConversationStatus,
   MessageDeliveryStatus,
+  ProductCardPayload,
   WhatsAppMessage,
   WhatsAppTemplate,
 } from '../types/whatsapp';
 
 export interface UnifiedTimelineMessage extends WhatsAppMessage {
   mediaSummary?: string;
-  origin?: 'firestore' | 'memory';
+  origin?: 'firestore' | 'memory' | 'optimistic';
 }
 
 interface MessageThreadProps {
@@ -38,8 +45,13 @@ interface MessageThreadProps {
   isSending: boolean;
   sendError: string | null;
   bridgeReachable: boolean;
-  deliveryChannel: 'meta' | 'bridge';
-  onDeliveryChannelChange: (channel: 'meta' | 'bridge') => void;
+  bridgeIsNoaReady: boolean;
+  bridgeUrlResolved: string;
+  bridgeStatusError?: string;
+  isRefreshingBridge: boolean;
+  onRefreshBridge: () => void;
+  deliveryChannel: DeliveryChannelMode;
+  onDeliveryChannelChange: (channel: DeliveryChannelMode) => void;
   highlightedEvent: CalendarEventDoc | null;
   linkedEvents: CalendarEventDoc[];
   onClearHighlightedEvent: () => void;
@@ -56,6 +68,69 @@ interface MessageThreadProps {
 
 const MAPS_URL_REGEX = /(https?:\/\/(?:www\.)?(?:maps\.google\.com|google\.com\/maps|maps\.app\.goo\.gl)[^\s)]*)/i;
 
+function normalizeSafeImageSrc(raw?: string, mimeType?: string): string | null {
+  const value = String(raw || '').trim();
+  if (!value) return null;
+  if (/^data:image\/[a-z0-9.+-]+;base64,/i.test(value)) {
+    return value;
+  }
+  if (/^blob:/i.test(value) || value.startsWith('/')) {
+    return value;
+  }
+  if (/^https?:\/\//i.test(value)) {
+    return toDirectMediaUrl(value);
+  }
+  // Support raw base64 payload without data URI prefix
+  const compact = value.replace(/\s+/g, '');
+  if (compact.length >= 64 && /^[A-Za-z0-9+/=]+$/.test(compact)) {
+    const safeMime =
+      mimeType && /^image\/[a-z0-9.+-]+$/i.test(mimeType.trim())
+        ? mimeType.trim()
+        : 'image/jpeg';
+    return `data:${safeMime};base64,${compact}`;
+  }
+  return null;
+}
+
+function resolveBubbleMedia(msg: UnifiedTimelineMessage): {
+  imageSrc: string | null;
+  altText: string;
+  caption: string;
+  productCard: ProductCardPayload | null;
+} {
+  const card = msg.productCard || null;
+  const att = msg.attachment || null;
+  const mime = msg.mimeType || card?.mimeType || att?.mimeType;
+
+  const rawCandidate =
+    msg.imageUrl ||
+    msg.mediaUrl ||
+    card?.imageUrl ||
+    card?.mediaUrl ||
+    card?.base64 ||
+    att?.imageUrl ||
+    att?.mediaUrl ||
+    att?.url ||
+    att?.base64 ||
+    msg.base64;
+
+  const imageSrc = normalizeSafeImageSrc(rawCandidate, mime);
+  const altText =
+    card?.title ||
+    card?.name ||
+    att?.filename ||
+    msg.caption?.slice(0, 80) ||
+    'תמונה מצורפת בשיחה';
+  const caption = String(msg.caption || card?.caption || att?.caption || '').trim();
+
+  return {
+    imageSrc,
+    altText,
+    caption,
+    productCard: card,
+  };
+}
+
 function renderStatusIcon(status: MessageDeliveryStatus) {
   switch (status) {
     case 'read':
@@ -63,9 +138,9 @@ function renderStatusIcon(status: MessageDeliveryStatus) {
     case 'delivered':
       return <CheckCheck className="h-3.5 w-3.5 text-slate-400" aria-label="נמסר" />;
     case 'sent':
-      return <Check className="h-3.5 w-3.5 text-slate-400" aria-label="נשלח" />;
+      return <Check className="h-3.5 w-3.5 text-emerald-700" aria-label="נשלח" />;
     case 'queued':
-      return <Clock className="h-3.5 w-3.5 text-amber-600" aria-label="בתור מקומי" />;
+      return <Clock className="h-3.5 w-3.5 text-amber-600" aria-label="שולח" />;
     case 'failed':
       return <AlertCircle className="h-3.5 w-3.5 text-red-600" aria-label="שגיאת שליחה" />;
   }
@@ -82,23 +157,79 @@ function formatTemplatePreview(template: WhatsAppTemplate, params: string[]): st
 
 function detectMessageKind(msg: UnifiedTimelineMessage): {
   isVoice: boolean;
-  isImage: boolean;
+  isImageDecode: boolean;
   mapsUrl: string | null;
   isSystemMenu: boolean;
 } {
   const t = msg.text || '';
   const sum = msg.mediaSummary || '';
   const isVoice = /🎤|\[תמלול|הקלטה קולית|ptt/i.test(`${t} ${sum}`);
-  const isImage = /🖼️|\[פענוח תמונה|תמונה שצורפה/i.test(`${t} ${sum}`);
+  const isImageDecode = /\[פענוח תמונה|תמונה שצורפה/i.test(`${t} ${sum}`);
   const mapMatch = t.match(MAPS_URL_REGEX);
   const isSystemMenu = /ח\. סבן חומרי בניין.*בחר מסלול|השב בספרה 1, 2 או 3/i.test(t);
   return {
     isVoice,
-    isImage,
+    isImageDecode,
     mapsUrl: mapMatch ? mapMatch[1] : null,
     isSystemMenu,
   };
 }
+
+interface LightboxPayload {
+  src: string;
+  alt: string;
+  caption?: string;
+  productTitle?: string;
+}
+
+interface BubbleImagePreviewProps {
+  src: string;
+  alt: string;
+  caption?: string;
+  productTitle?: string;
+  onZoom: (payload: LightboxPayload) => void;
+}
+
+const BubbleImagePreview: React.FC<BubbleImagePreviewProps> = ({
+  src,
+  alt,
+  caption,
+  productTitle,
+  onZoom,
+}) => {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  // Zero broken-image icon: silently collapse when image fails to load
+  if (!src || failed) return null;
+
+  return (
+    <div className="group relative mb-2 overflow-hidden rounded-lg border border-black/8 bg-slate-100">
+      <button
+        type="button"
+        onClick={() => onZoom({src, alt, caption, productTitle})}
+        aria-label={`הגדל תמונה: ${alt}`}
+        className="block w-full cursor-zoom-in text-right focus-visible:outline-2 focus-visible:outline-emerald-600"
+      >
+        <img
+          src={src}
+          alt={alt}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          onError={() => setFailed(true)}
+          className="max-h-72 w-full object-cover transition-transform duration-200 group-hover:scale-[1.015]"
+        />
+        <span className="pointer-events-none absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-md bg-slate-900/75 px-2 py-1 text-[11px] font-medium text-white opacity-90 transition-opacity group-hover:opacity-100">
+          <ZoomIn className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>הגדל</span>
+        </span>
+      </button>
+    </div>
+  );
+};
 
 const EVENT_STATUS_LABELS: Record<CalendarEventDoc['status'], string> = {
   scheduled: 'מתוכנן',
@@ -114,6 +245,11 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
   isSending,
   sendError,
   bridgeReachable,
+  bridgeIsNoaReady,
+  bridgeUrlResolved,
+  bridgeStatusError,
+  isRefreshingBridge,
+  onRefreshBridge,
   deliveryChannel,
   onDeliveryChannelChange,
   highlightedEvent,
@@ -139,6 +275,7 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
   const [templateParams, setTemplateParams] = useState<string[]>(
     templates[0]?.sampleParams || [],
   );
+  const [lightboxImage, setLightboxImage] = useState<LightboxPayload | null>(null);
   const timelineEndRef = useRef<HTMLDivElement>(null);
 
   const isCustomTemplate = selectedTemplateName === '__custom__' || templates.length === 0;
@@ -166,15 +303,31 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
     }
   }, [templates, selectedTemplateName]);
 
-  const canSendFreeText = Boolean(chat && (chat.windowOpen || deliveryChannel === 'bridge'));
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxImage(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxImage]);
+
+  const effectiveRoute: 'local' | 'cloud' =
+    deliveryChannel === 'local'
+      ? 'local'
+      : deliveryChannel === 'auto' && bridgeReachable
+        ? 'local'
+        : 'cloud';
+
+  const canSendFreeText = Boolean(chat && (chat.windowOpen || effectiveRoute === 'local'));
 
   useEffect(() => {
-    if (chat && !chat.windowOpen && deliveryChannel !== 'bridge') {
+    if (chat && !chat.windowOpen && effectiveRoute !== 'local') {
       setComposerMode('template');
     } else {
       setComposerMode('text');
     }
-  }, [chat?.key, chat?.windowOpen, deliveryChannel]);
+  }, [chat?.key, chat?.windowOpen, effectiveRoute]);
 
   useEffect(() => {
     timelineEndRef.current?.scrollIntoView({behavior: 'smooth'});
@@ -216,7 +369,7 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
           בחר שיחה בקנבס של נועה AI
         </p>
         <p className="mt-1.5 max-w-sm text-sm text-slate-500">
-          כאן מוצגים תמלולי הקלטות קוליות, פענוחי תמונות, מיקומי שטח וזיכרון לקוח מבודד בין עסקי לאישי.
+          כאן מוצגים תמונות מוצרים, תמלולי הקלטות קוליות, מיקומי שטח וזיכרון לקוח מבודד בין עסקי לאישי.
         </p>
       </section>
     );
@@ -399,16 +552,31 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
             <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
               <p className="text-sm font-medium text-slate-900">אין עדיין היסטוריית הודעות לשיחה זו</p>
               <p className="mt-1 text-xs text-slate-500">
-                ניתן לשלוח הודעה דרך הערוץ הפעיל או תבנית Meta מאושרת, והתור יישמר מיד בזיכרון האישי/עסקי.
+                ניתן לשלוח הודעה דרך השרת המקומי או Cloud API, וההיסטוריה תתעדכן מיד בבועת השיחה.
               </p>
             </div>
           ) : (
             messages.map((msg) => {
               const isOutbound = msg.direction === 'outbound';
               const meta = detectMessageKind(msg);
+              const media = resolveBubbleMedia(msg);
+              const rawDisplayText = media.caption || msg.text || '';
               const cleanedText = meta.mapsUrl
-                ? msg.text.replace(meta.mapsUrl, '').trim()
-                : msg.text;
+                ? rawDisplayText.replace(meta.mapsUrl, '').trim()
+                : rawDisplayText;
+              const secondaryText =
+                media.caption && msg.text && msg.text.trim() !== media.caption.trim()
+                  ? (meta.mapsUrl ? msg.text.replace(meta.mapsUrl, '').trim() : msg.text.trim())
+                  : '';
+              const cardTitle = media.productCard?.title || media.productCard?.name || '';
+              const cardMetaParts = media.productCard
+                ? [
+                    media.productCard.sku ? `מק"ט ${media.productCard.sku}` : '',
+                    media.productCard.pkg || media.productCard.unit || '',
+                    media.productCard.weight || '',
+                    media.productCard.price || '',
+                  ].filter(Boolean)
+                : [];
 
               return (
                 <div
@@ -417,11 +585,13 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                 >
                   <div
                     className={`max-w-[88%] rounded-xl px-4 py-3 text-sm leading-relaxed sm:max-w-[78%] ${
-                      meta.isSystemMenu
-                        ? 'border border-slate-200 bg-slate-100/90 text-slate-800'
-                        : isOutbound
-                          ? 'border border-emerald-200/90 bg-[#E7F6EC] text-slate-900'
-                          : 'border border-slate-200 bg-white text-slate-900'
+                      msg.status === 'failed'
+                        ? 'border border-red-200 bg-red-50/70 text-slate-900'
+                        : meta.isSystemMenu
+                          ? 'border border-slate-200 bg-slate-100/90 text-slate-800'
+                          : isOutbound
+                            ? 'border border-emerald-200/90 bg-[#E7F6EC] text-slate-900'
+                            : 'border border-slate-200 bg-white text-slate-900'
                     }`}
                   >
                     {msg.type === 'template' && msg.templateName && (
@@ -438,15 +608,49 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                       </div>
                     )}
 
-                    {meta.isImage && (
+                    {meta.isImageDecode && !media.imageSrc && (
                       <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
                         <ImageIcon className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
                         <span>פענוח תמונה מהשטח (Gemini)</span>
                       </div>
                     )}
 
+                    {/* Bubble image (attachment / imageUrl / mediaUrl / base64 / productCard) with silent onError fallback */}
+                    {media.imageSrc && (
+                      <BubbleImagePreview
+                        src={media.imageSrc}
+                        alt={media.altText}
+                        caption={cleanedText || undefined}
+                        productTitle={cardTitle || undefined}
+                        onZoom={setLightboxImage}
+                      />
+                    )}
+
+                    {/* Product card structured header when productCard exists */}
+                    {media.productCard && (cardTitle || cardMetaParts.length > 0) && (
+                      <div className="mb-1.5 border-b border-black/8 pb-1.5">
+                        {cardTitle && (
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                            <Package className="h-3.5 w-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+                            <span>{cardTitle}</span>
+                          </div>
+                        )}
+                        {cardMetaParts.length > 0 && (
+                          <p className="mt-0.5 text-[11px] text-slate-600 tabular-nums">
+                            {cardMetaParts.join(' · ')}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
                     {cleanedText && (
                       <p className="whitespace-pre-wrap break-words">{cleanedText}</p>
+                    )}
+
+                    {secondaryText && (
+                      <p className="mt-1 whitespace-pre-wrap break-words text-xs text-slate-700">
+                        {secondaryText}
+                      </p>
                     )}
 
                     {meta.mapsUrl && (
@@ -464,15 +668,32 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                       </a>
                     )}
 
+                    {msg.status === 'failed' && msg.errorMessage && (
+                      <div className="mt-2 flex items-start gap-1.5 rounded-md border border-red-200 bg-white/90 px-2.5 py-1.5 text-[11px] text-red-700">
+                        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" aria-hidden="true" />
+                        <span className="break-words">{msg.errorMessage}</span>
+                      </div>
+                    )}
+
                     <div className="mt-2 flex items-center justify-between gap-3 text-[11px] text-slate-500 tabular-nums">
-                      <span className="text-[10px] text-slate-400">
+                      <span className="text-[10px] text-slate-500">
                         {msg.origin === 'memory'
                           ? 'זיכרון נועה'
                           : isOutbound
-                            ? 'נועה / צוות'
+                            ? msg.deliveryChannelUsed === 'local'
+                              ? 'נועה · שרת מקומי'
+                              : msg.deliveryChannelUsed === 'cloud'
+                                ? 'נועה · Cloud API'
+                                : 'נועה / צוות'
                             : chat.contactName}
                       </span>
                       <div className="flex items-center gap-1.5">
+                        {isOutbound && msg.status === 'queued' && (
+                          <span className="text-[10px] text-amber-700">שולח...</span>
+                        )}
+                        {isOutbound && msg.status === 'failed' && (
+                          <span className="text-[10px] font-medium text-red-700">נכשל</span>
+                        )}
                         <span>{msg.timestamp}</span>
                         {isOutbound && renderStatusIcon(msg.status)}
                       </div>
@@ -492,9 +713,9 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
           role="alert"
           className="mx-4 mb-2 flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 sm:mx-6"
         >
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <AlertCircle className="h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
-            <span>{sendError}</span>
+            <span className="break-words">{sendError}</span>
           </div>
           <button
             type="button"
@@ -508,7 +729,7 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
 
       {/* Composer */}
       <div className="border-t border-slate-200 bg-white p-4">
-        <div className="mx-auto max-w-2xl space-y-3">
+        <div className="mx-auto max-w-2xl space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="inline-flex rounded-lg bg-slate-100 p-1">
               <button
@@ -538,38 +759,128 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
             </div>
 
             <div className="flex items-center gap-2 text-xs">
-              <span className="text-slate-500">ערוץ שליחה:</span>
-              <div className="inline-flex rounded-lg bg-slate-100 p-0.5">
+              <span className="text-slate-500 whitespace-nowrap">ערוץ שליחה:</span>
+              <div
+                role="radiogroup"
+                aria-label="בחירת ערוץ שליחה"
+                className="inline-flex rounded-lg bg-slate-100 p-0.5"
+              >
                 <button
                   type="button"
-                  onClick={() => onDeliveryChannelChange('meta')}
-                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                    deliveryChannel === 'meta'
+                  role="radio"
+                  aria-checked={deliveryChannel === 'auto'}
+                  onClick={() => onDeliveryChannelChange('auto')}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    deliveryChannel === 'auto'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Cloud API
+                  אוטומטי
                 </button>
                 <button
                   type="button"
-                  onClick={() => onDeliveryChannelChange('bridge')}
-                  disabled={!bridgeReachable}
-                  title={
-                    bridgeReachable
-                      ? 'שליחה ישירה דרך שרת noa_server_2.mjs המקומי'
-                      : 'שרת מקומי לא מחובר כרגע'
-                  }
-                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                    deliveryChannel === 'bridge'
-                      ? 'bg-white text-emerald-800 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900 disabled:opacity-40'
+                  role="radio"
+                  aria-checked={deliveryChannel === 'local'}
+                  onClick={() => onDeliveryChannelChange('local')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    deliveryChannel === 'local'
+                      ? 'bg-emerald-700 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  שרת מקומי
+                  <Server className="h-3 w-3" aria-hidden="true" />
+                  <span>שרת מקומי</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={deliveryChannel === 'cloud'}
+                  onClick={() => onDeliveryChannelChange('cloud')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    deliveryChannel === 'cloud'
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Cloud className="h-3 w-3" aria-hidden="true" />
+                  <span>Cloud API</span>
                 </button>
               </div>
             </div>
+          </div>
+
+          {/* Live Routing Status Strip (clean unboxed text metadata with explicit status label) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-y border-slate-100 py-1.5 text-[11px] text-slate-600">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              {effectiveRoute === 'local' ? (
+                <>
+                  <Server
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      bridgeReachable ? 'text-emerald-600' : 'text-amber-600'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="font-medium text-slate-800">
+                    {deliveryChannel === 'auto' ? 'אוטומטי ← שרת מקומי' : 'מנותב לשרת מקומי'}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-300">
+                    ·
+                  </span>
+                  <span dir="ltr" className="font-mono text-[11px] text-slate-500 truncate max-w-[230px]">
+                    {bridgeUrlResolved}/api/send
+                  </span>
+                  <span aria-hidden="true" className="text-slate-300">
+                    ·
+                  </span>
+                  <span
+                    className={
+                      bridgeReachable
+                        ? bridgeIsNoaReady
+                          ? 'font-medium text-emerald-700'
+                          : 'font-medium text-amber-700'
+                        : 'font-medium text-red-700'
+                    }
+                  >
+                    {bridgeReachable
+                      ? bridgeIsNoaReady
+                        ? 'מחובר (WhatsApp מוכן)'
+                        : 'מחובר (ממתין לסריקת QR)'
+                      : 'השרת לא מגיב כרגע'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Cloud className="h-3.5 w-3.5 shrink-0 text-slate-600" aria-hidden="true" />
+                  <span className="font-medium text-slate-800">
+                    {deliveryChannel === 'auto' ? 'אוטומטי ← Cloud API' : 'מנותב ל-Cloud API'}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-300">
+                    ·
+                  </span>
+                  <span className="text-slate-500">
+                    {bridgeReachable
+                      ? 'שרת מקומי זמין למעבר מיידי'
+                      : bridgeStatusError
+                        ? `שרת מקומי לא זמין (${bridgeUrlResolved})`
+                        : `שרת מקומי לא זמין (${bridgeUrlResolved})`}
+                  </span>
+                </>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={onRefreshBridge}
+              disabled={isRefreshingBridge}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-emerald-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${isRefreshingBridge ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{isRefreshingBridge ? 'בודק...' : 'בדוק שרת מקומי'}</span>
+            </button>
           </div>
 
           {composerMode === 'text' ? (
@@ -588,7 +899,9 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                 placeholder={
                   safetyLocked
                     ? 'השליחה חסומה מטעמי בטיחות'
-                    : 'כתוב הודעת WhatsApp... (Enter לשליחה, Shift+Enter לשורה חדשה)'
+                    : effectiveRoute === 'local'
+                      ? 'כתוב הודעה לשליחה דרך השרת המקומי... (Enter לשליחה)'
+                      : 'כתוב הודעת WhatsApp דרך Cloud API... (Enter לשליחה)'
                 }
                 aria-label="תוכן הודעה לשליחה"
                 className="min-h-[44px] flex-1 resize-none rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:bg-white focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
@@ -706,6 +1019,64 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
           )}
         </div>
       </div>
+
+      {/* Lightbox Modal for Bubble Images */}
+      {lightboxImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxImage.productTitle || lightboxImage.alt}
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-white/10 bg-slate-900 text-white shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3">
+              <p className="truncate text-sm font-medium text-white">
+                {lightboxImage.productTitle || lightboxImage.alt}
+              </p>
+              <div className="flex items-center gap-2 shrink-0">
+                {/^https?:\/\//i.test(lightboxImage.src) && (
+                  <a
+                    href={lightboxImage.src}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/15 px-2.5 text-xs font-medium text-slate-200 hover:bg-white/10 whitespace-nowrap"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>פתח מקור</span>
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setLightboxImage(null)}
+                  aria-label="סגירת תצוגת תמונה"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 text-slate-200 hover:bg-white/10"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-1 items-center justify-center overflow-auto bg-black/40 p-4">
+              <img
+                src={lightboxImage.src}
+                alt={lightboxImage.alt}
+                referrerPolicy="no-referrer"
+                className="max-h-[70vh] max-w-full rounded-lg object-contain"
+              />
+            </div>
+
+            {lightboxImage.caption && (
+              <div className="border-t border-white/10 px-4 py-3 text-xs leading-relaxed text-slate-200 whitespace-pre-wrap">
+                {lightboxImage.caption}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </section>
   );
 };

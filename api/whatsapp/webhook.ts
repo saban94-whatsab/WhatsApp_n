@@ -753,6 +753,7 @@ interface CloudSendResult {
   previewText: string;
   messageType: 'text' | 'interactive' | 'image';
   sentAsImage?: boolean;
+  mediaUrl?: string;
   nextStage?: string;
 }
 
@@ -1169,6 +1170,7 @@ async function sendCloudImageWithCaption(
           previewText: finalCaption,
           messageType: 'image',
           sentAsImage: true,
+          mediaUrl: verified.directUrl,
           nextStage: opts.nextStage,
         };
       }
@@ -2440,8 +2442,16 @@ async function processMetaWebhookPayload(
             direction: 'outbound',
             type: sendResult.messageType,
             text: sendResult.previewText.slice(0, 4096),
+            ...(sendResult.mediaUrl
+              ? {
+                  imageUrl: sendResult.mediaUrl.slice(0, 1024),
+                  mediaUrl: sendResult.mediaUrl.slice(0, 1024),
+                  caption: sendResult.previewText.slice(0, 1024),
+                }
+              : {}),
             timestampLabel: outTime,
             status: 'sent',
+            deliveryChannelUsed: 'cloud',
             createdAt: fieldValue.serverTimestamp(),
           });
           outBatch.update(convRef, {

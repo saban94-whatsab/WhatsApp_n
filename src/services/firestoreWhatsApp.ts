@@ -104,20 +104,46 @@ export function subscribeConversationMessages(
     (snapshot) => {
       const rows = snapshot.docs.map((d) => {
         const data = d.data();
+        const rawType = String(data.type || 'text');
+        const msgType: 'text' | 'template' | 'image' =
+          rawType === 'template' ? 'template' : rawType === 'image' ? 'image' : 'text';
+        const attachment =
+          data.attachment && typeof data.attachment === 'object'
+            ? (data.attachment as WhatsAppMessage['attachment'])
+            : undefined;
+        const productCard =
+          data.productCard && typeof data.productCard === 'object'
+            ? (data.productCard as WhatsAppMessage['productCard'])
+            : undefined;
         return {
           createdAtMs: toMillis(data.createdAt),
           msg: {
             id: d.id,
             wamid: typeof data.wamid === 'string' && data.wamid ? data.wamid : undefined,
             direction: (data.direction as MessageDirection) || 'outbound',
-            type: (data.type as 'text' | 'template') || 'text',
-            text: String(data.text || ''),
+            type: msgType,
+            text: String(data.text || data.caption || ''),
+            caption: typeof data.caption === 'string' && data.caption ? data.caption : undefined,
+            imageUrl: typeof data.imageUrl === 'string' && data.imageUrl ? data.imageUrl : undefined,
+            mediaUrl: typeof data.mediaUrl === 'string' && data.mediaUrl ? data.mediaUrl : undefined,
+            base64: typeof data.base64 === 'string' && data.base64 ? data.base64 : undefined,
+            mimeType: typeof data.mimeType === 'string' && data.mimeType ? data.mimeType : undefined,
+            attachment,
+            productCard,
             templateName:
               typeof data.templateName === 'string' && data.templateName
                 ? data.templateName
                 : undefined,
             timestamp: String(data.timestampLabel || ''),
             status: (data.status as MessageDeliveryStatus) || 'sent',
+            errorMessage:
+              typeof data.errorMessage === 'string' && data.errorMessage
+                ? data.errorMessage
+                : undefined,
+            deliveryChannelUsed:
+              data.deliveryChannelUsed === 'local' || data.deliveryChannelUsed === 'cloud'
+                ? data.deliveryChannelUsed
+                : undefined,
           } satisfies WhatsAppMessage,
         };
       });
@@ -180,10 +206,14 @@ export async function createConversationInFirestore(params: {
   contactName: string;
   phone: string;
   messageText: string;
-  messageType: 'text' | 'template';
+  messageType: 'text' | 'template' | 'image';
+  imageUrl?: string;
+  caption?: string;
   templateName?: string;
   wamid?: string;
   status: MessageDeliveryStatus;
+  errorMessage?: string;
+  deliveryChannelUsed?: 'local' | 'cloud';
   timestampLabel: string;
   windowOpen: boolean;
   windowExpiresLabel: string;
@@ -215,7 +245,7 @@ export async function createConversationInFirestore(params: {
       lastMessagePreview: preview,
       lastMessageAt: params.timestampLabel.slice(0, 32),
       notes: '',
-      channelLabel: 'WhatsApp Cloud',
+      channelLabel: params.deliveryChannelUsed === 'local' ? 'שרת מקומי' : 'WhatsApp Cloud',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -232,6 +262,13 @@ export async function createConversationInFirestore(params: {
     };
     if (params.wamid) msgPayload.wamid = params.wamid.slice(0, 256);
     if (params.templateName) msgPayload.templateName = params.templateName.slice(0, 128);
+    if (params.imageUrl) {
+      msgPayload.imageUrl = params.imageUrl.slice(0, 1024);
+      msgPayload.mediaUrl = params.imageUrl.slice(0, 1024);
+    }
+    if (params.caption) msgPayload.caption = params.caption.slice(0, 1024);
+    if (params.errorMessage) msgPayload.errorMessage = params.errorMessage.slice(0, 500);
+    if (params.deliveryChannelUsed) msgPayload.deliveryChannelUsed = params.deliveryChannelUsed;
     batch.set(msgRef, msgPayload);
 
     batch.set(logRef, {
@@ -255,11 +292,15 @@ export async function appendMessageInFirestore(params: {
   uid: string;
   conversationId: string;
   direction: MessageDirection;
-  messageType: 'text' | 'template';
+  messageType: 'text' | 'template' | 'image';
   text: string;
+  imageUrl?: string;
+  caption?: string;
   templateName?: string;
   wamid?: string;
   status: MessageDeliveryStatus;
+  errorMessage?: string;
+  deliveryChannelUsed?: 'local' | 'cloud';
   timestampLabel: string;
   windowOpen: boolean;
   windowExpiresLabel: string;
@@ -300,6 +341,13 @@ export async function appendMessageInFirestore(params: {
     };
     if (params.wamid) msgPayload.wamid = params.wamid.slice(0, 256);
     if (params.templateName) msgPayload.templateName = params.templateName.slice(0, 128);
+    if (params.imageUrl) {
+      msgPayload.imageUrl = params.imageUrl.slice(0, 1024);
+      msgPayload.mediaUrl = params.imageUrl.slice(0, 1024);
+    }
+    if (params.caption) msgPayload.caption = params.caption.slice(0, 1024);
+    if (params.errorMessage) msgPayload.errorMessage = params.errorMessage.slice(0, 500);
+    if (params.deliveryChannelUsed) msgPayload.deliveryChannelUsed = params.deliveryChannelUsed;
     batch.set(msgRef, msgPayload);
 
     batch.set(logRef, {
