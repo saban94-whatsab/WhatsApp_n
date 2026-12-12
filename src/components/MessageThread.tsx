@@ -169,7 +169,7 @@ function detectMessageKind(msg: UnifiedTimelineMessage): {
   const isVoice = /🎤|\[תמלול|הקלטה קולית|ptt/i.test(`${t} ${sum}`);
   const isImageDecode = /\[פענוח תמונה|תמונה שצורפה/i.test(`${t} ${sum}`);
   const mapMatch = t.match(MAPS_URL_REGEX);
-  const isSystemMenu = /ח\. סבן חומרי בניין.*בחר מסלול|השב בספרה 1, 2 או 3/i.test(t);
+  const isSystemMenu = /ח\. סבן חומרי בניין.*בחר מסלול|השב בספרה 1, 2(?:, 3 או 4| או 3)|מוקדי קשר וחיוג — ח\. סבן/i.test(t);
   return {
     isVoice,
     isImageDecode,

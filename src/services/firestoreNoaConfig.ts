@@ -121,6 +121,36 @@ export function subscribeNoaServerConfig(
         DEFAULT_NOA_SERVER_CONFIG.tasks,
       );
 
+      const defaultStage4Route = DEFAULT_NOA_SERVER_CONFIG.menuConfig.routes.find(
+        (r) => r.key === '4' || r.stage === 'STAGE_4',
+      );
+      const rawRoutes = Array.isArray(parsedMenu.routes)
+        ? parsedMenu.routes
+        : DEFAULT_NOA_SERVER_CONFIG.menuConfig.routes;
+      const hasStage4 = rawRoutes.some(
+        (r) => String(r.key || '').trim() === '4' || r.stage === 'STAGE_4',
+      );
+      const hydratedRoutes =
+        !hasStage4 && defaultStage4Route ? [...rawRoutes, defaultStage4Route] : rawRoutes;
+
+      const defaultStage4Media = DEFAULT_NOA_SERVER_CONFIG.mediaPool.find(
+        (m) => m.code === 'MENU_STAGE_4',
+      );
+      const rawMedia = Array.isArray(parsedMedia)
+        ? parsedMedia
+        : DEFAULT_NOA_SERVER_CONFIG.mediaPool;
+      const hydratedMedia =
+        defaultStage4Media && !rawMedia.some((m) => m.code === 'MENU_STAGE_4')
+          ? [...rawMedia, defaultStage4Media]
+          : rawMedia;
+
+      const mergedFooter =
+        parsedMenu.footer &&
+        parsedMenu.footer.includes('1, 2 או 3') &&
+        !parsedMenu.footer.includes('4')
+          ? DEFAULT_NOA_SERVER_CONFIG.menuConfig.footer
+          : parsedMenu.footer || DEFAULT_NOA_SERVER_CONFIG.menuConfig.footer;
+
       onData({
         existsInDb: true,
         docId,
@@ -143,6 +173,8 @@ export function subscribeNoaServerConfig(
           menuConfig: {
             ...DEFAULT_NOA_SERVER_CONFIG.menuConfig,
             ...parsedMenu,
+            footer: mergedFooter,
+            routes: hydratedRoutes,
             replyCardStyle: {
               ...DEFAULT_NOA_SERVER_CONFIG.menuConfig.replyCardStyle,
               ...(parsedMenu.replyCardStyle || {}),
@@ -152,7 +184,7 @@ export function subscribeNoaServerConfig(
             ...DEFAULT_NOA_SERVER_CONFIG.routingConfig,
             ...parsedRouting,
           },
-          mediaPool: Array.isArray(parsedMedia) ? parsedMedia : DEFAULT_NOA_SERVER_CONFIG.mediaPool,
+          mediaPool: hydratedMedia,
           toolsConfig: Array.isArray(parsedTools) ? parsedTools : DEFAULT_NOA_SERVER_CONFIG.toolsConfig,
           tasks: Array.isArray(parsedTasks) ? parsedTasks : DEFAULT_NOA_SERVER_CONFIG.tasks,
           updatedBy: String(d.updatedBy || ''),

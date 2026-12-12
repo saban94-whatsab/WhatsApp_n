@@ -764,8 +764,8 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                           </button>
                         )}
                       </div>
-                      <input
-                        type="text"
+                      <textarea
+                        rows={route.autoReply.includes('\n') ? 5 : 2}
                         value={route.autoReply}
                         onChange={(e) =>
                           updateDraft((p) => {
@@ -775,8 +775,35 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                           })
                         }
                         placeholder="הודעת מענה אוטומטית בבחירת מסלול זה..."
-                        className="h-9 w-full rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-800"
+                        className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs leading-relaxed text-slate-800 focus:border-emerald-600 focus:outline-none"
                       />
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="url"
+                          dir="ltr"
+                          value={route.imageUrl || ''}
+                          onChange={(e) =>
+                            updateDraft((p) => {
+                              const routes = [...p.menuConfig.routes];
+                              routes[idx] = {...routes[idx], imageUrl: e.target.value.trim() || undefined};
+                              return {...p, menuConfig: {...p.menuConfig, routes}};
+                            })
+                          }
+                          placeholder="כתובת תמונה מצורפת למסלול (אופציונלי — נשלח כתמונה + כיתוב)"
+                          className="h-9 min-w-[200px] flex-1 rounded-md border border-slate-200 bg-white px-2.5 font-mono text-[11px] text-slate-700"
+                        />
+                        {route.imageUrl && (
+                          <img
+                            src={toDirectMediaUrl(route.imageUrl)}
+                            alt={route.label || `תמונת מסלול ${route.key}`}
+                            referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              e.currentTarget.style.display = 'none';
+                            }}
+                            className="h-9 w-12 rounded-md border border-slate-200 object-cover bg-white shrink-0"
+                          />
+                        )}
+                      </div>
                     </div>
                   ))}
                 </div>

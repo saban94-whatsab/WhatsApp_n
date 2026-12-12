@@ -207,6 +207,54 @@ function formatNoaWhatsAppReply({ emoji, headline = '', bullets = [], body = '',
 }
 globalThis.formatNoaWhatsAppReply = formatNoaWhatsAppReply;
 
+const MENU_STAGE_4_IMAGE_URL =
+  'https://raw.githubusercontent.com/saban94-whatsab/WhatsApp_n/refs/heads/main/public/MENU_STAGE_4.JPG';
+
+const MENU_STAGE_4 = {
+  id: 'STAGE_4',
+  triggers: ['4', '4️⃣', 'התקשר', 'ראמי', 'ח.סבן', 'ח. סבן', 'סידור', 'טלפון', 'חיוג'],
+  menuLabel: '4️⃣ *התקשר לראמי ומוקדי ח.סבן* 📞',
+  imageUrl: MENU_STAGE_4_IMAGE_URL,
+  replyText: [
+    '📞 *מוקדי קשר וחיוג — ח. סבן חומרי בניין (1994) בע"מ* 🏗️',
+    '',
+    '📱 *נייד ראמי (התקשר לראמי):*',
+    '050-8860896',
+    '',
+    '🚚 *סידור והובלות:*',
+    '077-2374865',
+    '',
+    '🏢 *משרד / ח. סבן:*',
+    '09-7602010',
+    '',
+    '👉 השב *0️⃣* לחזרה לתפריט הראשי או כתוב ישירות מה צריך לסידור.'
+  ].join('\\n')
+};
+
+function handleStage4AndZero(rawInput = '', { onBackToMainMenu } = {}) {
+  const clean = String(rawInput || '').trim();
+  const cleanDigits = clean.replace(/[\\uFE0F\\u20E3]/g, '').trim();
+
+  if (clean === '0' || clean === '0️⃣' || cleanDigits === '0' || /תפריט|חזרה/i.test(clean)) {
+    return typeof onBackToMainMenu === 'function' ? onBackToMainMenu() : { stage: 'ROOT', backToMenu: true };
+  }
+
+  if (
+    clean === '4' ||
+    clean === '4️⃣' ||
+    cleanDigits === '4' ||
+    /התקשר|ראמי|ח\\.?\\s*סבן|סידור|טלפון|חיוג/i.test(clean)
+  ) {
+    return {
+      stage: MENU_STAGE_4.id,
+      text: MENU_STAGE_4.replyText,
+      imageUrl: MENU_STAGE_4.imageUrl
+    };
+  }
+
+  return null;
+}
+
 function buildDesignedMenuText(profile) {
   const menu = LIVE_CONFIG.menuConfig || {};
   const name = String((profile && (profile.firstName || profile.customerName)) || '').trim();
@@ -215,16 +263,31 @@ function buildDesignedMenuText(profile) {
     ? String(menu.greetingKnown || 'שלום {{name}} 👋').replace('{{name}}', name)
     : String(menu.greetingGuest || 'שלום רב 👋');
   const sep = menu.separator || '━━━━━━━━━━━━━━━━━━━━━━━━━━━━';
-  const routes = Array.isArray(menu.routes) ? menu.routes : [];
+  const rawRoutes = Array.isArray(menu.routes) ? [...menu.routes] : [];
+  const hasStage4 = rawRoutes.some((r) => String(r.key || '').trim() === '4' || r.stage === MENU_STAGE_4.id);
+  if (!hasStage4) {
+    rawRoutes.push({
+      key: '4',
+      emoji: '4️⃣',
+      label: '*התקשר לראמי ומוקדי ח.סבן* 📞',
+      stage: MENU_STAGE_4.id,
+      autoReply: MENU_STAGE_4.replyText,
+      imageUrl: MENU_STAGE_4.imageUrl
+    });
+  }
+  const footer =
+    menu.footer && menu.footer.includes('1, 2 או 3') && !menu.footer.includes('4')
+      ? '👉 *השב בספרה 1, 2, 3 או 4* (0 / 0️⃣ לחזרה לתפריט)'
+      : menu.footer || '👉 *השב בספרה 1, 2, 3 או 4* (0 / 0️⃣ לחזרה לתפריט)';
 
   return [
     menu.title || 'ברוך הבא ל-*ח. סבן חומרי בניין (1994)* 🏗️',
     greeting,
     menu.subtitle || 'איך אוכל לעזור לך היום? בחר מסלול:',
     sep,
-    ...routes.map((r) => \`\${r.emoji || ''} \${r.label || ''}\`.trim()),
+    ...rawRoutes.map((r) => \`\${r.emoji || ''} \${r.label || ''}\`.trim()),
     sep,
-    menu.footer || '👉 *השב בספרה 1, 2 או 3* (0 לחזרה לתפריט)'
+    footer
   ].filter(Boolean).join('\\n');
 }
 
@@ -2982,21 +3045,56 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
       .replace(/[!?.،,؛:״"'()\\[\\]{}👋🏗️✨🙏]+/g, ' ')
       .replace(/\\s+/g, ' ')
       .trim();
-    if (/^(0|תפריט|התחל|התחלה|חזור|חזרה|ראשי|שלום|היי|הי|אהלן|בוקר טוב|צהריים טובים|ערב טוב|סבן)$/i.test(cleanMenuText)) {
+    const cleanMenuNoKeycap = cleanMenuText.replace(/[\\uFE0F\\u20E3]/g, '').trim();
+
+    if (/^(0|0️⃣|תפריט|התחל|התחלה|חזור|חזרה|ראשי|שלום|היי|הי|אהלן|בוקר טוב|צהריים טובים|ערב טוב|סבן)$/i.test(cleanMenuNoKeycap)) {
       await sendMenuWithImage(msg.from, profile, msg);
       commitTurn(buildDesignedMenuText(profile), 'ROOT', 'MENU');
       return;
     }
 
+    const stage4Match = handleStage4AndZero(text, {
+      onBackToMainMenu: () => ({ stage: 'ROOT', backToMenu: true })
+    });
+    if (stage4Match?.backToMenu) {
+      await sendMenuWithImage(msg.from, profile, msg);
+      commitTurn(buildDesignedMenuText(profile), 'ROOT', 'MENU');
+      return;
+    }
+    if (stage4Match?.stage === MENU_STAGE_4.id) {
+      const routes = LIVE_CONFIG.menuConfig?.routes || [];
+      const customStage4 = routes.find((r) => String(r.key || '').trim() === '4' || r.stage === MENU_STAGE_4.id);
+      const stage4Reply = customStage4?.autoReply || stage4Match.text;
+      const stage4Image = customStage4?.imageUrl || stage4Match.imageUrl || MENU_STAGE_4.imageUrl;
+      const sentRes = await sendImageWithCaptionAsNoa(msg.from, {
+        candidates: stage4Image ? [{ type: 'url', value: toDirectMediaUrl(stage4Image), source: 'menu_stage_4' }] : [],
+        caption: stage4Reply,
+        productLabel: 'מוקדי קשר וחיוג ח. סבן',
+        originalMsg: msg
+      });
+      commitTurn(sentRes.caption || stage4Reply, MENU_STAGE_4.id, 'ROUTE_4');
+      return;
+    }
+
     if (!currentStage || currentStage === 'ROOT') {
-      const normalizedDigit = cleanMenuText.replace(/[1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣7️⃣8️⃣9️⃣0️⃣]/g, (m) => m[0]).trim();
+      const normalizedDigit = cleanMenuNoKeycap.trim();
       const routes = LIVE_CONFIG.menuConfig?.routes || [];
       const matchedRoute = routes.find((r) => String(r.key || '').trim() === normalizedDigit);
       if (matchedRoute) {
         const nextSt = matchedRoute.stage || \`STAGE_\${matchedRoute.key}\`;
         const reply = matchedRoute.autoReply || matchedRoute.label;
-        await sendAsNoa(msg.from, reply, msg);
-        commitTurn(reply, nextSt, 'ROUTE_' + normalizedDigit);
+        if (matchedRoute.imageUrl) {
+          const sentRes = await sendImageWithCaptionAsNoa(msg.from, {
+            candidates: [{ type: 'url', value: toDirectMediaUrl(matchedRoute.imageUrl), source: 'menu_route_' + normalizedDigit }],
+            caption: reply,
+            productLabel: matchedRoute.label || 'מסלול ' + normalizedDigit,
+            originalMsg: msg
+          });
+          commitTurn(sentRes.caption || reply, nextSt, 'ROUTE_' + normalizedDigit);
+        } else {
+          await sendAsNoa(msg.from, reply, msg);
+          commitTurn(reply, nextSt, 'ROUTE_' + normalizedDigit);
+        }
         return;
       }
     }

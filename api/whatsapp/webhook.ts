@@ -97,6 +97,7 @@ interface LiveRouteConfig {
   label?: string;
   stage?: string;
   autoReply?: string;
+  imageUrl?: string;
 }
 
 interface LiveNoaConfig {
@@ -209,6 +210,56 @@ const oidcTokenStorage = new AsyncLocalStorage<string>();
 let cachedOidcDb: CloudFirestore | null = null;
 let cachedOidcKey = '';
 
+const MENU_STAGE_4_IMAGE_URL =
+  'https://raw.githubusercontent.com/saban94-whatsab/WhatsApp_n/refs/heads/main/public/MENU_STAGE_4.JPG';
+
+const MENU_STAGE_4 = {
+  id: 'STAGE_4',
+  triggers: ['4', '4️⃣', 'התקשר', 'ראמי', 'ח.סבן', 'ח. סבן', 'סידור', 'טלפון', 'חיוג'],
+  menuLabel: '4️⃣ *התקשר לראמי ומוקדי ח.סבן* 📞',
+  imageUrl: MENU_STAGE_4_IMAGE_URL,
+  replyText: [
+    '📞 *מוקדי קשר וחיוג — ח. סבן חומרי בניין (1994) בע"מ* 🏗️',
+    '',
+    '📱 *נייד ראמי (התקשר לראמי):*',
+    '050-8860896',
+    '',
+    '🚚 *סידור והובלות:*',
+    '077-2374865',
+    '',
+    '🏢 *משרד / ח. סבן:*',
+    '09-7602010',
+    '',
+    '👉 השב *0️⃣* לחזרה לתפריט הראשי או כתוב ישירות מה צריך לסידור.',
+  ].join('\n'),
+} as const;
+
+function handleStage4AndZero(
+  rawInput = '',
+): {stage: string; text: string; imageUrl?: string; backToMenu?: boolean} | null {
+  const clean = String(rawInput || '').trim();
+  const cleanDigits = clean.replace(/[\uFE0F\u20E3]/g, '').trim();
+
+  if (clean === '0' || clean === '0️⃣' || cleanDigits === '0' || /תפריט|חזרה/i.test(clean)) {
+    return {stage: 'ROOT', text: '', backToMenu: true};
+  }
+
+  if (
+    clean === '4' ||
+    clean === '4️⃣' ||
+    cleanDigits === '4' ||
+    /התקשר|ראמי|ח\.?\s*סבן|סידור|טלפון|חיוג/i.test(clean)
+  ) {
+    return {
+      stage: MENU_STAGE_4.id,
+      text: MENU_STAGE_4.replyText,
+      imageUrl: MENU_STAGE_4.imageUrl,
+    };
+  }
+
+  return null;
+}
+
 const DEFAULT_ROUTES: LiveRouteConfig[] = [
   {
     key: '1',
@@ -233,6 +284,14 @@ const DEFAULT_ROUTES: LiveRouteConfig[] = [
     stage: 'RAMI_PRIVATE',
     autoReply:
       '👨‍💼 *מסלול 3: פנייה פרטית לראמי*\n\nבמה אפשר לעזור? כתוב לי בקצרה את נושא הפנייה ואעביר לראמי.',
+  },
+  {
+    key: '4',
+    emoji: '4️⃣',
+    label: '*התקשר לראמי ומוקדי ח.סבן* 📞',
+    stage: MENU_STAGE_4.id,
+    autoReply: MENU_STAGE_4.replyText,
+    imageUrl: MENU_STAGE_4.imageUrl,
   },
 ];
 
@@ -1250,6 +1309,12 @@ async function sendInteractiveButtons(
 function getEffectiveRoutes(liveConfig: LiveNoaConfig): LiveRouteConfig[] {
   const routes = liveConfig.menuConfig?.routes;
   if (Array.isArray(routes) && routes.length > 0) {
+    const hasStage4 = routes.some(
+      (r) => String(r.key || '').trim() === '4' || r.stage === MENU_STAGE_4.id,
+    );
+    if (!hasStage4) {
+      return [...routes, DEFAULT_ROUTES[3]];
+    }
     return routes;
   }
   return DEFAULT_ROUTES;
@@ -1260,6 +1325,7 @@ function buttonIdForRoute(route: LiveRouteConfig, index: number): string {
   if (k === '1') return 'menu_order';
   if (k === '2') return 'menu_assist';
   if (k === '3') return 'menu_rami';
+  if (k === '4') return 'menu_stage_4';
   return `menu_route_${k}`;
 }
 
@@ -1278,7 +1344,7 @@ async function sendNoaWelcomeMenu(
     : greetingTemplate;
   const title = menu.title || 'ברוך הבא ל-*ח. סבן חומרי בניין (1994)* 🏗️';
   const subtitle = menu.subtitle || 'איך אוכל לעזור לך היום?';
-  const bodyText = `${greeting}\n${title}\n\n${subtitle}`;
+  const bodyText = `${greeting}\n${title}\n\n${subtitle}\n\n${MENU_STAGE_4.menuLabel} — השב *4* או *4️⃣*\n(השב *0* / *0️⃣* לחזרה לתפריט)`;
 
   const routes = getEffectiveRoutes(liveConfig);
   const buttons = routes.slice(0, 3).map((route, idx) => {
@@ -1302,10 +1368,8 @@ async function sendNoaWelcomeMenu(
 function resolveRouteMatch(
   buttonOrKey: string,
   liveConfig: LiveNoaConfig,
-): {buttonId: string; stage: string; replyText: string} | null {
-  const norm = buttonOrKey
-    .replace(/[1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣7️⃣8️⃣9️⃣0️⃣]/g, (m) => m[0])
-    .trim();
+): {buttonId: string; stage: string; replyText: string; imageUrl?: string} | null {
+  const norm = buttonOrKey.replace(/[\uFE0F\u20E3]/g, '').trim();
   const routes = getEffectiveRoutes(liveConfig);
 
   for (let i = 0; i < routes.length; i += 1) {
@@ -1326,9 +1390,24 @@ function resolveRouteMatch(
           r.autoReply ||
           defaultRoute?.autoReply ||
           `נבחר *${r.label || `מסלול ${key}`}*. במה נוכל לעזור?`,
+        imageUrl: r.imageUrl || defaultRoute?.imageUrl,
       };
     }
   }
+
+  const stage4Check = handleStage4AndZero(buttonOrKey);
+  if (stage4Check && stage4Check.stage === MENU_STAGE_4.id) {
+    const customStage4 = routes.find(
+      (r) => String(r.key || '').trim() === '4' || r.stage === MENU_STAGE_4.id,
+    );
+    return {
+      buttonId: 'menu_stage_4',
+      stage: MENU_STAGE_4.id,
+      replyText: customStage4?.autoReply || stage4Check.text,
+      imageUrl: customStage4?.imageUrl || stage4Check.imageUrl || MENU_STAGE_4.imageUrl,
+    };
+  }
+
   return null;
 }
 
@@ -1342,6 +1421,8 @@ function stageForButtonId(buttonId: string, liveConfig: LiveNoaConfig = {}): str
       return 'ASSISTED_ORDER';
     case 'menu_rami':
       return 'RAMI_PRIVATE';
+    case 'menu_stage_4':
+      return MENU_STAGE_4.id;
     default:
       return 'ROOT';
   }
@@ -1360,6 +1441,15 @@ async function handleButtonClick(
 
   const matched = resolveRouteMatch(buttonId, liveConfig);
   if (matched) {
+    if (matched.imageUrl) {
+      return sendCloudImageWithCaption(from, {
+        candidates: [matched.imageUrl],
+        caption: matched.replyText,
+        productLabel: matched.stage === MENU_STAGE_4.id ? 'מוקדי קשר וחיוג ח. סבן' : matched.stage,
+        extraBlocked,
+        nextStage: matched.stage,
+      });
+    }
     return sendCloudText(from, matched.replyText, extraBlocked, matched.stage);
   }
 
@@ -2028,14 +2118,19 @@ async function processMetaWebhookPayload(
                 .replace(/\s+/g, ' ')
                 .trim()
             : '';
+        const cleanBodyNoKeycap = cleanBody.replace(/[\uFE0F\u20E3]/g, '').trim();
+        const stage4ZeroCheck = !isButtonReply && cleanBody ? handleStage4AndZero(cleanBody) : null;
         const isMenuGreeting = Boolean(
-          cleanBody &&
-            /^(?:0|תפריט|התחל|חזור|חזרה|ראשי|שלום|היי|הי|אהלן|בוקר טוב|צהריים טובים|ערב טוב|סבן|ח\.?\s*סבן)$/i.test(
-              cleanBody,
-            ),
+          stage4ZeroCheck?.backToMenu ||
+            (cleanBodyNoKeycap &&
+              /^(?:0|תפריט|התחל|חזור|חזרה|ראשי|שלום|היי|הי|אהלן|בוקר טוב|צהריים טובים|ערב טוב|סבן)$/i.test(
+                cleanBodyNoKeycap,
+              )),
         );
         const digitRouteMatch =
-          !isButtonReply && cleanBody ? resolveRouteMatch(cleanBody, liveConfig) : null;
+          !isButtonReply && !isMenuGreeting && cleanBody
+            ? resolveRouteMatch(cleanBody, liveConfig)
+            : null;
 
         if (!existingSnap.empty) {
           const convDoc = existingSnap.docs[0];
@@ -2232,7 +2327,7 @@ async function processMetaWebhookPayload(
         } else if (
           !personalOnly &&
           digitRouteMatch &&
-          (!effectiveStage || effectiveStage === 'ROOT') &&
+          (digitRouteMatch.stage === MENU_STAGE_4.id || !effectiveStage || effectiveStage === 'ROOT') &&
           !debounceQueues.has(targetConvId)
         ) {
           pendingCloudActions.push({

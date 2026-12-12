@@ -10,6 +10,57 @@ export function toDirectMediaUrl(rawUrl: string): string {
   return u;
 }
 
+export const MENU_STAGE_4_IMAGE_URL =
+  'https://raw.githubusercontent.com/saban94-whatsab/WhatsApp_n/refs/heads/main/public/MENU_STAGE_4.JPG';
+
+export const MENU_STAGE_4 = {
+  id: 'STAGE_4',
+  triggers: ['4', '4️⃣', 'התקשר', 'ראמי', 'ח.סבן', 'ח. סבן', 'סידור', 'טלפון', 'חיוג'],
+  menuLabel: '4️⃣ *התקשר לראמי ומוקדי ח.סבן* 📞',
+  imageUrl: MENU_STAGE_4_IMAGE_URL,
+  replyText: [
+    '📞 *מוקדי קשר וחיוג — ח. סבן חומרי בניין (1994) בע"מ* 🏗️',
+    '',
+    '📱 *נייד ראמי (התקשר לראמי):*',
+    '050-8860896',
+    '',
+    '🚚 *סידור והובלות:*',
+    '077-2374865',
+    '',
+    '🏢 *משרד / ח. סבן:*',
+    '09-7602010',
+    '',
+    '👉 השב *0️⃣* לחזרה לתפריט הראשי או כתוב ישירות מה צריך לסידור.',
+  ].join('\n'),
+} as const;
+
+export function handleStage4AndZero<T = null>(
+  rawInput = '',
+  {onBackToMainMenu}: {onBackToMainMenu?: () => T} = {},
+): {stage: string; text: string; imageUrl: string} | T | null {
+  const clean = String(rawInput || '').trim();
+  const cleanDigits = clean.replace(/[\uFE0F\u20E3]/g, '').trim();
+
+  if (clean === '0' || clean === '0️⃣' || cleanDigits === '0' || /תפריט|חזרה/i.test(clean)) {
+    return typeof onBackToMainMenu === 'function' ? onBackToMainMenu() : null;
+  }
+
+  if (
+    clean === '4' ||
+    clean === '4️⃣' ||
+    cleanDigits === '4' ||
+    /התקשר|ראמי|ח\.?\s*סבן|סידור|טלפון|חיוג/i.test(clean)
+  ) {
+    return {
+      stage: MENU_STAGE_4.id,
+      text: MENU_STAGE_4.replyText,
+      imageUrl: MENU_STAGE_4.imageUrl,
+    };
+  }
+
+  return null;
+}
+
 export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
   version: 1,
   brainProvider: 'gemini',
@@ -39,7 +90,7 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
     greetingGuest: 'שלום רב 👋',
     subtitle: 'איך אוכל לעזור לך היום? בחר מסלול:',
     separator: '━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
-    footer: '👉 *השב בספרה 1, 2 או 3* (0 לחזרה לתפריט)',
+    footer: '👉 *השב בספרה 1, 2, 3 או 4* (0 / 0️⃣ לחזרה לתפריט)',
     menuImageUrl: 'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/welcom.jpeg',
     routes: [
       {
@@ -65,6 +116,14 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
         stage: 'RAMI_PRIVATE_MENU',
         autoReply:
           '👨‍💼 *מסלול 3: פנייה פרטית לראמי* — השב 1 לקביעת פגישה בסניף התלמיד 6 או 2 לפתיחת משימה.',
+      },
+      {
+        key: '4',
+        emoji: '4️⃣',
+        label: '*התקשר לראמי ומוקדי ח.סבן* 📞',
+        stage: MENU_STAGE_4.id,
+        autoReply: MENU_STAGE_4.replyText,
+        imageUrl: MENU_STAGE_4.imageUrl,
       },
     ],
     replyCardStyle: {
@@ -112,6 +171,13 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
       url: 'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/welcom.jpeg',
       active: true,
       triggers: 'תפריט, פתיחה, שלום',
+    },
+    {
+      code: 'MENU_STAGE_4',
+      eventType: 'חיוג',
+      url: MENU_STAGE_4_IMAGE_URL,
+      active: true,
+      triggers: '4, 4️⃣, התקשר, ראמי, ח.סבן, ח. סבן, סידור, טלפון, חיוג',
     },
     {
       code: 'SUCCESS_ORDER',

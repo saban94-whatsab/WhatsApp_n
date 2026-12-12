@@ -7,6 +7,7 @@ export interface NoaMenuRoute {
   label: string;
   stage: string;
   autoReply: string;
+  imageUrl?: string;
 }
 
 export interface NoaReplyCardStyle {
