@@ -504,8 +504,11 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
     }
   };
 
-  const handleSendTextInput = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSendTextInput = (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     const raw = composerInput.trim();
     if (!raw) return;
     clearTimers();
@@ -841,25 +844,28 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
             </div>
 
             {/* Interactive Phone Composer */}
-            <form
-              onSubmit={handleSendTextInput}
-              className="flex items-center gap-1.5 border-t border-slate-300/70 bg-[#f0f2f5] px-2.5 py-2"
-            >
+            <div className="flex items-center gap-1.5 border-t border-slate-300/70 bg-[#f0f2f5] px-2.5 py-2">
               <input
                 type="text"
                 value={composerInput}
                 onChange={(e) => setComposerInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    handleSendTextInput(e);
+                  }
+                }}
                 placeholder="הקלד 4, 0, כן, סניף החרש 10..."
                 className="h-8 flex-1 rounded-full border border-slate-200 bg-white px-3 text-xs text-slate-800 focus:border-emerald-500 focus:outline-none"
               />
               <button
-                type="submit"
+                type="button"
+                onClick={handleSendTextInput}
                 aria-label="שלח הודעת סימולציה"
                 className="flex h-8 w-8 items-center justify-center rounded-full bg-[#00a884] text-white hover:bg-[#008f6f] shrink-0"
               >
                 <Send className="h-3.5 w-3.5" />
               </button>
-            </form>
+            </div>
           </>
         )}
       </div>

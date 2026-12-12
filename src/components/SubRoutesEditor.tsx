@@ -70,7 +70,11 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [expandedButtonKey, setExpandedButtonKey] = useState<string | null>(null);
 
-  const handleAddQuestion = () => {
+  const handleAddQuestion = (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     if (subQuestions.length >= MAX_SUB_QUESTIONS) return;
     const isSecond = subQuestions.length === 1;
     const newQ: NoaSubRouteQuestion = {
@@ -89,7 +93,7 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
                 '📍 *סניפי ח. סבן חומרי בניין בע"מ* 🏗️',
                 '🏢 החרש 10, הוד השרון — א\'-ה\' 06:30–17:00',
                 `🚗 Waze: ${WAZE_HAHARASH_URL}`,
-                '🏢 התלמיד 6, הוד השרון — א\'-ה\' 07:00–17:00',
+                '🏢 התלמיד 6, הוד השרון — א\'-ה\' 07:00–16:30',
                 `🚗 Waze: ${WAZE_HATALMID_URL}`,
               ].join('\n'),
           mediaCodes: isSecond ? [] : ['BRANCH_HAHARASH', 'BRANCH_HATALMID'],
@@ -107,7 +111,11 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
     setExpanded(true);
   };
 
-  const handleRemoveQuestion = (qIndex: number) => {
+  const handleRemoveQuestion = (qIndex: number, e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     onChangeSubQuestions(subQuestions.filter((_, idx) => idx !== qIndex));
   };
 
@@ -118,7 +126,11 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
     onChangeSubQuestions(subQuestions.map((q, idx) => (idx === qIndex ? updater(q) : q)));
   };
 
-  const handleAddButton = (qIndex: number) => {
+  const handleAddButton = (qIndex: number, e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     const target = subQuestions[qIndex];
     if (!target || target.buttons.length >= MAX_BUTTONS_PER_QUESTION) return;
     const nextBtn: NoaSubRouteButton = {
@@ -136,7 +148,11 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
     setExpandedButtonKey(`${target.id}:${nextBtn.id}`);
   };
 
-  const handleRemoveButton = (qIndex: number, bIndex: number) => {
+  const handleRemoveButton = (qIndex: number, bIndex: number, e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     handleUpdateQuestion(qIndex, (q) => ({
       ...q,
       buttons: q.buttons.filter((_, idx) => idx !== bIndex),
@@ -154,7 +170,16 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
     }));
   };
 
-  const toggleMediaCodeOnButton = (qIndex: number, bIndex: number, code: string) => {
+  const toggleMediaCodeOnButton = (
+    qIndex: number,
+    bIndex: number,
+    code: string,
+    e?: React.SyntheticEvent,
+  ) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     const preset = resolveBranchPresetMeta(code);
     const poolItem = mediaPool.find((m) => m.code === code);
     const resolvedUrl = toDirectMediaUrl(poolItem?.url || preset?.url || '');
@@ -214,7 +239,11 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"
-          onClick={() => setExpanded((prev) => !prev)}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setExpanded((prev) => !prev);
+          }}
           className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-emerald-700 transition-colors"
         >
           <MessageSquarePlus className="h-3.5 w-3.5 text-emerald-600" />
@@ -233,7 +262,11 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
           {onTestRouteInSimulator && (
             <button
               type="button"
-              onClick={() => onTestRouteInSimulator(route.key)}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onTestRouteInSimulator(route.key);
+              }}
               className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-700 hover:border-emerald-300 hover:text-emerald-700 whitespace-nowrap shrink-0"
             >
               <Play className="h-3 w-3" />
@@ -278,7 +311,7 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={() => handleRemoveQuestion(qIdx)}
+                    onClick={(e) => handleRemoveQuestion(qIdx, e)}
                     className="inline-flex items-center gap-1 text-[11px] text-rose-600 hover:text-rose-700 whitespace-nowrap shrink-0"
                     title="מחק שאלת המשך"
                   >
@@ -311,7 +344,7 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
                     <button
                       type="button"
                       disabled={question.buttons.length >= MAX_BUTTONS_PER_QUESTION}
-                      onClick={() => handleAddButton(qIdx)}
+                      onClick={(e) => handleAddButton(qIdx, e)}
                       className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:border-emerald-300 hover:text-emerald-700 disabled:opacity-45 whitespace-nowrap shrink-0"
                     >
                       <Plus className="h-3 w-3" />
@@ -325,12 +358,18 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
                       const btnKey = `${question.id}:${btn.id || bIdx}`;
                       const isOpen = expandedButtonKey === btnKey;
                       const mediaCount =
-                        (btn.mediaCodes?.length || 0) || (btn.imageUrls?.length || 0);
+                        (btn.media?.length || 0) ||
+                        (btn.mediaCodes?.length || 0) ||
+                        (btn.imageUrls?.length || 0);
                       return (
                         <button
                           key={btnKey}
                           type="button"
-                          onClick={() => setExpandedButtonKey(isOpen ? null : btnKey)}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setExpandedButtonKey(isOpen ? null : btnKey);
+                          }}
                           className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                             isOpen
                               ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
@@ -372,7 +411,7 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
                           </span>
                           <button
                             type="button"
-                            onClick={() => handleRemoveButton(qIdx, bIdx)}
+                            onClick={(e) => handleRemoveButton(qIdx, bIdx, e)}
                             className="inline-flex items-center gap-1 text-[11px] text-rose-600 hover:text-rose-700"
                           >
                             <Trash2 className="h-3 w-3" />
@@ -446,14 +485,16 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
                             <div className="flex items-center gap-1">
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
                                   handleUpdateButton(qIdx, bIdx, (b) => ({
                                     ...b,
                                     replyText: b.replyText.includes('waze.com')
                                       ? b.replyText
                                       : `${b.replyText}\n🚗 ניווט Waze החרש 10: ${WAZE_HAHARASH_URL}`,
-                                  }))
-                                }
+                                  }));
+                                }}
                                 className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:border-emerald-300 hover:text-emerald-700"
                               >
                                 <MapPin className="h-2.5 w-2.5" />
@@ -461,14 +502,16 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
                               </button>
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
                                   handleUpdateButton(qIdx, bIdx, (b) => ({
                                     ...b,
                                     replyText: b.replyText.includes(WAZE_HATALMID_URL)
                                       ? b.replyText
                                       : `${b.replyText}\n🚗 ניווט Waze התלמיד 6: ${WAZE_HATALMID_URL}`,
-                                  }))
-                                }
+                                  }));
+                                }}
                                 className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:border-emerald-300 hover:text-emerald-700"
                               >
                                 <MapPin className="h-2.5 w-2.5" />
@@ -488,7 +531,7 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
                                 <button
                                   key={code}
                                   type="button"
-                                  onClick={() => toggleMediaCodeOnButton(qIdx, bIdx, code)}
+                                  onClick={(e) => toggleMediaCodeOnButton(qIdx, bIdx, code, e)}
                                   className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                                     active
                                       ? 'border-emerald-600 bg-emerald-600 text-white'
@@ -516,7 +559,9 @@ export const SubRoutesEditor: React.FC<SubRoutesEditorProps> = ({
                                   <button
                                     key={item.code}
                                     type="button"
-                                    onClick={() => toggleMediaCodeOnButton(qIdx, bIdx, item.code)}
+                                    onClick={(e) =>
+                                      toggleMediaCodeOnButton(qIdx, bIdx, item.code, e)
+                                    }
                                     className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                                       active
                                         ? 'border-emerald-600 bg-emerald-600 text-white'

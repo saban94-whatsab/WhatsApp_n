@@ -322,7 +322,18 @@ export default function App() {
     [bridgeUrlOverride, noaConfig.bridgeUrl],
   );
 
-  // Safe local bridge polling with AbortController + generation guard so old tunnel URLs never overwrite state
+  const [isStudioEditing, setIsStudioEditing] = useState(false);
+  const [isContactEditing, setIsContactEditing] = useState(false);
+  const isEditingPaused = isStudioEditing || isContactEditing;
+  const isEditingPausedRef = useRef(false);
+  isEditingPausedRef.current = isEditingPaused;
+
+  const studioServerConfig = useMemo<NoaServerConfig>(
+    () => ({...noaConfig, bridgeUrl: bridgeUrlOverride || noaConfig.bridgeUrl}),
+    [noaConfig, bridgeUrlOverride],
+  );
+
+  // Safe local bridge polling with AbortController + generation guard + strict try/catch so network errors never crash React
   const refreshBridge = useCallback(
     async (overrideUrl?: string) => {
       const targetUrl =
@@ -336,12 +347,19 @@ export default function App() {
       const requestGen = ++bridgeRequestGenRef.current;
 
       setIsRefreshingBridge(true);
-      const snap = await fetchLocalBridgeSnapshot(targetUrl, controller.signal);
-      if (requestGen !== bridgeRequestGenRef.current) {
-        return;
+      try {
+        const snap = await fetchLocalBridgeSnapshot(targetUrl, controller.signal);
+        if (requestGen !== bridgeRequestGenRef.current) {
+          return;
+        }
+        setBridgeSnapshot(snap);
+      } catch {
+        // fetchLocalBridgeSnapshot handles network errors internally; extra guard prevents unhandled rejection
+      } finally {
+        if (requestGen === bridgeRequestGenRef.current) {
+          setIsRefreshingBridge(false);
+        }
       }
-      setBridgeSnapshot(snap);
-      setIsRefreshingBridge(false);
     },
     [resolvedBridgeUrl],
   );
@@ -403,15 +421,20 @@ export default function App() {
 
   useEffect(() => {
     if (!authReady || !uid) return;
+    if (isEditingPaused) {
+      // Pause background live-snapshot polling completely while the user is actively editing forms
+      return;
+    }
     void refreshBridge(resolvedBridgeUrl);
     const timer = setInterval(() => {
+      if (isEditingPausedRef.current) return;
       void refreshBridge(resolvedBridgeUrl);
     }, 20000);
     return () => {
       clearInterval(timer);
       bridgeAbortRef.current?.abort();
     };
-  }, [authReady, uid, resolvedBridgeUrl, refreshBridge]);
+  }, [authReady, uid, resolvedBridgeUrl, refreshBridge, isEditingPaused]);
 
   // Merged live inquiries (Firestore + local bridge fallback)
   const mergedInquiries = useMemo(() => {
@@ -1231,8 +1254,12 @@ export default function App() {
     }
   };
 
-  const handleSaveNoaConfigSafe = async (next: NoaServerConfig) => {
-    if (!uid) return;
+  const handleSaveNoaConfigSafe = async (
+    next: NoaServerConfig,
+  ): Promise<{ok: boolean; error?: string}> => {
+    if (!uid) {
+      return {ok: false, error: 'נדרש חיבור משתמש פעיל כדי לשמור הגדרות.'};
+    }
     setIsSavingNoaConfig(true);
     const normalizedBridge = setStoredBridgeUrl(next.bridgeUrl);
     const normalizedNext: NoaServerConfig = {...next, bridgeUrl: normalizedBridge};
@@ -1253,8 +1280,14 @@ export default function App() {
       if (normalizedBridge !== resolvedBridgeUrl) {
         void refreshBridge(normalizedBridge);
       }
-    } catch {
-      setSyncWarning('שמירת הגדרות השרת נתקלה בשגיאה זמנית.');
+      return {ok: true};
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'שמירת הגדרות השרת נתקלה בשגיאה זמנית.';
+      setSyncWarning(msg);
+      return {ok: false, error: msg};
     } finally {
       setIsSavingNoaConfig(false);
     }
@@ -1575,6 +1608,7 @@ export default function App() {
             notes={activeConversationSummary?.notes || ''}
             health={health}
             linkedEvents={activeLinkedEvents}
+            onEditingStateChange={setIsContactEditing}
             onUpdateNotes={(notes) => {
               if (!activeChat?.conversationId) return;
               void updateConversationNotesInFirestore(activeChat.conversationId, notes).catch(
@@ -1675,12 +1709,13 @@ export default function App() {
         />
       ) : activeTab === 'studio' ? (
         <NoaServerStudioView
-          serverConfig={{...noaConfig, bridgeUrl: bridgeUrlOverride || noaConfig.bridgeUrl}}
+          serverConfig={studioServerConfig}
           existsInDb={noaConfigExistsInDb}
           docId={noaConfigDocId}
           isSaving={isSavingNoaConfig}
           onSaveConfig={handleSaveNoaConfigSafe}
           onUpdateBridgeUrl={handleUpdateBridgeUrl}
+          onEditingStateChange={setIsStudioEditing}
           bridgeReachable={bridgeSnapshot.reachable}
           bridgeUrlResolved={resolvedBridgeUrl}
           taskChannelMode={taskChannelMode}

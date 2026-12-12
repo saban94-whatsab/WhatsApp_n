@@ -17,7 +17,7 @@ import {
   Users,
   Wrench,
 } from 'lucide-react';
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   DEFAULT_NOA_SERVER_CONFIG,
   buildDynamicBridgeSnippet,
@@ -48,8 +48,9 @@ interface NoaServerStudioViewProps {
   existsInDb: boolean;
   docId: string;
   isSaving: boolean;
-  onSaveConfig: (next: NoaServerConfig) => Promise<void>;
+  onSaveConfig: (next: NoaServerConfig) => Promise<{ok: boolean; error?: string} | void>;
   onUpdateBridgeUrl?: (rawUrl: string) => Promise<void>;
+  onEditingStateChange?: (isEditing: boolean) => void;
   bridgeReachable?: boolean;
   bridgeUrlResolved?: string;
   taskChannelMode?: TaskChannelMode;
@@ -87,6 +88,7 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
   isSaving,
   onSaveConfig,
   onUpdateBridgeUrl,
+  onEditingStateChange,
   bridgeReachable = false,
   bridgeUrlResolved,
   taskChannelMode = 'auto',
@@ -97,11 +99,20 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
 }) => {
   const [draft, setDraft] = useState<NoaServerConfig>(serverConfig);
   const [activeSection, setActiveSection] = useState<StudioSection>('menu');
-  const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [saveNotice, setSaveNotice] = useState<{ok: boolean; text: string} | null>(null);
+  const [isSavingLocal, setIsSavingLocal] = useState(false);
+  const [pendingRemoteConfig, setPendingRemoteConfig] = useState<NoaServerConfig | null>(null);
   const [taskActionNotice, setTaskActionNotice] = useState<{ok: boolean; text: string} | null>(null);
   const [runningStudioTaskTest, setRunningStudioTaskTest] = useState(false);
   const [checkingStudioTaskId, setCheckingStudioTaskId] = useState<string | null>(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const hasUnsavedChangesRef = useRef(false);
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
+  const isSavingLocalRef = useRef(false);
+  isSavingLocalRef.current = isSavingLocal;
+  const lastHydratedSigRef = useRef<string>(
+    `${docId}:${serverConfig.version}:${serverConfig.updatedAtMs || 0}:${serverConfig.bridgeUrl || ''}`,
+  );
 
   // Simulator & live local server route sync state
   const [simTriggerRoute, setSimTriggerRoute] = useState<{key: string; nonce: number} | null>(null);
@@ -145,10 +156,29 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
   const [copiedSnippet, setCopiedSnippet] = useState(false);
   const [copiedFullServer, setCopiedFullServer] = useState(false);
 
+  // Isolate editing draft from background polling & Firestore snapshots:
+  // NEVER overwrite draft while user has unsaved edits or is actively saving.
   useEffect(() => {
+    const nextSig = `${docId}:${serverConfig.version}:${serverConfig.updatedAtMs || 0}:${serverConfig.bridgeUrl || ''}`;
+    if (nextSig === lastHydratedSigRef.current) return;
+
+    if (hasUnsavedChangesRef.current || isSavingLocalRef.current) {
+      setPendingRemoteConfig(serverConfig);
+      return;
+    }
+
+    lastHydratedSigRef.current = nextSig;
     setDraft(serverConfig);
-    setHasUnsavedChanges(false);
-  }, [serverConfig]);
+    setPendingRemoteConfig(null);
+  }, [docId, serverConfig]);
+
+  // Pause parent background live-snapshot polling while editing/saving in Studio
+  useEffect(() => {
+    onEditingStateChange?.(hasUnsavedChanges || isSavingLocal || probingBridge);
+    return () => {
+      onEditingStateChange?.(false);
+    };
+  }, [hasUnsavedChanges, isSavingLocal, probingBridge, onEditingStateChange]);
 
   const effectiveBridgeUrl = useMemo(
     () => resolveLocalBridgeUrl(draft.bridgeUrl || bridgeUrlResolved),
@@ -157,24 +187,34 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
 
   const pushRoutesToLocalServer = async (configToSync: NoaServerConfig) => {
     setRoutesSyncState({status: 'syncing'});
-    const res = await syncRoutesToLocalBridge(effectiveBridgeUrl, {
-      menuConfig: configToSync.menuConfig,
-      mediaPool: configToSync.mediaPool,
-      version: configToSync.version,
-    });
-    if (res.ok) {
+    try {
+      const res = await syncRoutesToLocalBridge(effectiveBridgeUrl, {
+        menuConfig: configToSync.menuConfig,
+        mediaPool: configToSync.mediaPool,
+        version: configToSync.version,
+      });
+      if (res.ok) {
+        setRoutesSyncState({
+          status: 'synced',
+          detail: `${res.routesCount ?? configToSync.menuConfig.routes.length} מסלולים עודכנו בזיכרון השרת (${res.endpoint})`,
+          updatedAt:
+            res.updatedAt ||
+            new Date().toLocaleTimeString('he-IL', {hour: '2-digit', minute: '2-digit'}),
+        });
+        return res;
+      }
       setRoutesSyncState({
-        status: 'synced',
-        detail: `${res.routesCount ?? configToSync.menuConfig.routes.length} מסלולים עודכנו בזיכרון השרת (${res.endpoint})`,
-        updatedAt: res.updatedAt || new Date().toLocaleTimeString('he-IL', {hour: '2-digit', minute: '2-digit'}),
+        status: 'offline',
+        detail:
+          res.error ||
+          'השרת המקומי אינו זמין כרגע — ההגדרות נשמרו ב-Firestore ויסונכרנו בהפעלה הבאה.',
       });
       return res;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'שגיאת תקשורת מול השרת המקומי';
+      setRoutesSyncState({status: 'offline', detail});
+      return {ok: false, endpoint: effectiveBridgeUrl, error: detail};
     }
-    setRoutesSyncState({
-      status: 'offline',
-      detail: res.error || 'השרת המקומי אינו זמין כרגע — ההגדרות נשמרו ב-Firestore ויסונכרנו בהפעלה הבאה.',
-    });
-    return res;
   };
 
   const updateDraft = (updater: (prev: NoaServerConfig) => NoaServerConfig) => {
@@ -183,38 +223,90 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     setSaveNotice(null);
   };
 
-  const handleSave = async () => {
-    await onSaveConfig(draft);
-    setHasUnsavedChanges(false);
-    const syncRes = await pushRoutesToLocalServer(draft);
-    setSaveNotice(
-      syncRes.ok
-        ? 'ההגדרות נשמרו ב-Firestore וסונכרנו מיידית עם השרת המקומי ✅'
-        : 'ההגדרות נשמרו ב-Firestore (מצב לא מקוון מול השרת המקומי — יסונכרנו אוטומטית כשהשרת זמין).',
-    );
-    setTimeout(() => setSaveNotice(null), 5000);
+  const handleSave = async (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (isSaving || isSavingLocal) return;
+
+    setIsSavingLocal(true);
+    setSaveNotice(null);
+    try {
+      const cloudRes = await onSaveConfig(draft);
+      if (cloudRes && cloudRes.ok === false) {
+        setSaveNotice({
+          ok: false,
+          text: `שמירה לענן נכשלה: ${cloudRes.error || 'בדוק חיבור אינטרנט ונסה שוב.'}`,
+        });
+        return;
+      }
+
+      setHasUnsavedChanges(false);
+      setPendingRemoteConfig(null);
+      const syncRes = await pushRoutesToLocalServer(draft);
+      setSaveNotice({
+        ok: true,
+        text: syncRes.ok
+          ? 'ההגדרות נשמרו ב-Firestore וסונכרנו מיידית עם השרת המקומי ✅'
+          : 'ההגדרות נשמרו ב-Firestore בהצלחה ✅ (השרת המקומי במצב לא מקוון — יסתנכרן אוטומטית בהפעלה הבאה).',
+      });
+      setTimeout(() => setSaveNotice(null), 5000);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'שגיאה לא צפויה בשמירה';
+      setSaveNotice({ok: false, text: `שגיאה בשמירת ההגדרות: ${msg}`});
+    } finally {
+      setIsSavingLocal(false);
+    }
   };
 
-  const handleResetDefaults = () => {
+  const handleApplyRemoteUpdate = (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (!pendingRemoteConfig) return;
+    lastHydratedSigRef.current = `${docId}:${pendingRemoteConfig.version}:${pendingRemoteConfig.updatedAtMs || 0}:${pendingRemoteConfig.bridgeUrl || ''}`;
+    setDraft(pendingRemoteConfig);
+    setPendingRemoteConfig(null);
+    setHasUnsavedChanges(false);
+    setSaveNotice({ok: true, text: 'נטענה הגרסה העדכנית ביותר מהענן.'});
+    setTimeout(() => setSaveNotice(null), 3500);
+  };
+
+  const handleResetDefaults = (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     setDraft({
       ...DEFAULT_NOA_SERVER_CONFIG,
       version: draft.version,
       updatedBy: draft.updatedBy,
     });
     setHasUnsavedChanges(true);
-    setSaveNotice('נטענה תבנית ברירת המחדל מהשרת — לחצו ״שמירה וסנכרון לשרת״ לאישור.');
+    setSaveNotice({
+      ok: true,
+      text: 'נטענה תבנית ברירת המחדל מהשרת — לחצו ״שמירה וסנכרון לשרת״ לאישור.',
+    });
   };
 
   const configEndpointUrl = useMemo(() => {
     const rawOrigin = typeof window !== 'undefined' ? window.location.origin : '';
     const isNonApiPreviewHost =
       !rawOrigin ||
-      /localhost|127\.0\.0\.1|\.run\.app$/i.test(new URL(rawOrigin, 'https://wts-app-noa.vercel.app').hostname);
+      /localhost|127\.0\.0\.1|\.run\.app$/i.test(
+        new URL(rawOrigin, 'https://wts-app-noa.vercel.app').hostname,
+      );
     const origin = isNonApiPreviewHost ? 'https://wts-app-noa.vercel.app' : rawOrigin;
     return `${origin}/api/noa/config?configId=${encodeURIComponent(docId)}`;
   }, [docId]);
 
-  const handleDownloadJson = () => {
+  const handleDownloadJson = (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     const blob = new Blob([JSON.stringify(draft, null, 2)], {type: 'application/json'});
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -224,7 +316,11 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const handleDownloadFullServerMjs = () => {
+  const handleDownloadFullServerMjs = (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     const code = generateFullNoaServerMjs(draft, configEndpointUrl);
     const blob = new Blob([code], {type: 'text/javascript;charset=utf-8'});
     const url = URL.createObjectURL(blob);
@@ -233,7 +329,10 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     a.download = 'noa_server_2.mjs';
     a.click();
     URL.revokeObjectURL(url);
-    setSaveNotice('קובץ השרת המלא noa_server_2.mjs הורד למחשב עם כל העריכות שלך והסנכרון הדינאמי.');
+    setSaveNotice({
+      ok: true,
+      text: 'קובץ השרת המלא noa_server_2.mjs הורד למחשב עם כל העריכות שלך והסנכרון הדינאמי.',
+    });
     setTimeout(() => setSaveNotice(null), 4000);
   };
 
@@ -327,7 +426,11 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     }
   };
 
-  const addRoute = () => {
+  const addRoute = (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     const nextKey = String(draft.menuConfig.routes.length + 1);
     const nextRoute: NoaMenuRoute = {
       key: nextKey,
@@ -345,8 +448,11 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     }));
   };
 
-  const addMediaItem = (e: React.FormEvent) => {
-    e.preventDefault();
+  const addMediaItem = (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     if (!newMediaCode.trim() || !newMediaUrl.trim()) return;
     const item: NoaMediaItem = {
       code: newMediaCode.trim().toUpperCase(),
@@ -365,8 +471,11 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     setNewMediaTriggers('');
   };
 
-  const addTask = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const addTask = async (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     if (!newTaskTitle.trim()) return;
     setTaskActionNotice(null);
     const titleVal = newTaskTitle.trim();
@@ -375,21 +484,28 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     const placeVal = newTaskPlace.trim();
 
     if (onCreateSyncedTask) {
-      const res = await onCreateSyncedTask({
-        kind: newTaskKind,
-        title: titleVal,
-        dow: dowVal,
-        dueTime: timeVal,
-        place: placeVal,
-      });
-      setNewTaskTitle('');
-      setNewTaskPlace('');
-      setTaskActionNotice({
-        ok: res.dispatch.ok,
-        text: res.dispatch.ok
-          ? `משימה "${res.task.title}" נשמרה ב-Firestore + יומן ונשלחה לוואטסאפ של ראמי (${res.dispatch.channelUsed}).`
-          : `המשימה נשמרה ב-Firestore + יומן, אך שליחת הווטסאפ נכשלה: ${res.dispatch.error || 'ערוץ לא זמין'}.`,
-      });
+      try {
+        const res = await onCreateSyncedTask({
+          kind: newTaskKind,
+          title: titleVal,
+          dow: dowVal,
+          dueTime: timeVal,
+          place: placeVal,
+        });
+        setNewTaskTitle('');
+        setNewTaskPlace('');
+        setTaskActionNotice({
+          ok: res.dispatch.ok,
+          text: res.dispatch.ok
+            ? `משימה "${res.task.title}" נשמרה ב-Firestore + יומן ונשלחה לוואטסאפ של ראמי (${res.dispatch.channelUsed}).`
+            : `המשימה נשמרה ב-Firestore + יומן, אך שליחת הווטסאפ נכשלה: ${res.dispatch.error || 'ערוץ לא זמין'}.`,
+        });
+      } catch (err) {
+        setTaskActionNotice({
+          ok: false,
+          text: `שגיאה ביצירת המשימה: ${err instanceof Error ? err.message : 'תקלת רשת זמנית'}`,
+        });
+      }
       return;
     }
 
@@ -411,7 +527,11 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     setNewTaskPlace('');
   };
 
-  const handleStudioRunTaskTest = async () => {
+  const handleStudioRunTaskTest = async (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     if (!onRunTaskWhatsAppTest || runningStudioTaskTest) return;
     setRunningStudioTaskTest(true);
     setTaskActionNotice(null);
@@ -423,12 +543,21 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
           ? `בדיקת משימה (${res.task.id}) נוספה לממשק וליומן ונשלחה לווטסאפ של ראמי (${res.dispatch.channelUsed}).`
           : `משימת הבדיקה נוספה לממשק, אך שליחת הווטסאפ נכשלה: ${res.dispatch.error || 'ערוץ לא זמין'}.`,
       });
+    } catch (err) {
+      setTaskActionNotice({
+        ok: false,
+        text: `שגיאה בהרצת בדיקת המשימה: ${err instanceof Error ? err.message : 'תקלת רשת'}`,
+      });
     } finally {
       setRunningStudioTaskTest(false);
     }
   };
 
-  const handleStudioCheckTask = async (task: NoaTaskItem) => {
+  const handleStudioCheckTask = async (task: NoaTaskItem, e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     if (!onCheckTask || checkingStudioTaskId) return;
     setCheckingStudioTaskId(task.id);
     setTaskActionNotice(null);
@@ -439,6 +568,11 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
         text: res.ok
           ? `הודעת "בדיקת משימה" עבור "${task.title}" נשלחה לווטסאפ של ראמי (${res.channelUsed}).`
           : `בדיקת המשימה נכשלה בשליחה לווטסאפ: ${res.error || 'ערוץ לא זמין'}.`,
+      });
+    } catch (err) {
+      setTaskActionNotice({
+        ok: false,
+        text: `שגיאה בבדיקת המשימה: ${err instanceof Error ? err.message : 'תקלת רשת'}`,
       });
     } finally {
       setCheckingStudioTaskId(null);
@@ -496,8 +630,8 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => void handleSave()}
-              disabled={isSaving}
+              onClick={(e) => void handleSave(e)}
+              disabled={isSaving || isSavingLocal}
               className={`inline-flex h-10 items-center gap-2 rounded-lg px-4 text-xs font-medium text-white transition-colors whitespace-nowrap ${
                 hasUnsavedChanges
                   ? 'bg-emerald-600 hover:bg-emerald-700'
@@ -506,8 +640,8 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
             >
               <Save className="h-4 w-4" aria-hidden="true" />
               <span>
-                {isSaving
-                  ? 'שומר ל-Firestore...'
+                {isSaving || isSavingLocal
+                  ? 'שומר...'
                   : hasUnsavedChanges
                     ? 'שמירה וסנכרון לשרת'
                     : 'נשמר בענן'}
@@ -533,7 +667,11 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveSection(tab.id)}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setActiveSection(tab.id);
+                }}
                 className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   active
                     ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
@@ -549,9 +687,33 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
       </div>
 
       <div className="mx-auto max-w-6xl space-y-6 p-4 sm:p-8">
+        {hasUnsavedChanges && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-950">
+            <span>
+              מצב עריכה מבודד פעיל — סנכרון הרקע מושהה זמנית כדי שהקלדתך לא תאופס. לחצו ״שמירה וסנכרון לשרת״ בסיום.
+            </span>
+            {pendingRemoteConfig && (
+              <button
+                type="button"
+                onClick={handleApplyRemoteUpdate}
+                className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap shrink-0"
+              >
+                טען גרסה חדשה מהענן
+              </button>
+            )}
+          </div>
+        )}
+
         {saveNotice && (
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-900">
-            {saveNotice}
+          <div
+            role="status"
+            className={`rounded-xl border px-4 py-3 text-xs font-medium ${
+              saveNotice.ok
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                : 'border-rose-200 bg-rose-50 text-rose-900'
+            }`}
+          >
+            {saveNotice.text}
           </div>
         )}
 
@@ -713,15 +875,15 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      disabled={routesSyncState.status === 'syncing' || isSaving}
-                      onClick={() => void handleSave()}
+                      disabled={routesSyncState.status === 'syncing' || isSaving || isSavingLocal}
+                      onClick={(e) => void handleSave(e)}
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
                       <RefreshCw
-                        className={`h-3.5 w-3.5 ${routesSyncState.status === 'syncing' ? 'animate-spin' : ''}`}
+                        className={`h-3.5 w-3.5 ${routesSyncState.status === 'syncing' || isSavingLocal ? 'animate-spin' : ''}`}
                         aria-hidden="true"
                       />
-                      <span>שמור וסנכרן לשרת</span>
+                      <span>{isSaving || isSavingLocal ? 'שומר...' : 'שמור וסנכרן לשרת'}</span>
                     </button>
                     <button
                       type="button"
@@ -1493,7 +1655,7 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                 </p>
               </div>
 
-              <form onSubmit={addMediaItem} className="grid gap-2 sm:grid-cols-5">
+              <div className="grid gap-2 sm:grid-cols-5">
                 <input
                   type="text"
                   dir="ltr"
@@ -1525,13 +1687,14 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                   className="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs"
                 />
                 <button
-                  type="submit"
+                  type="button"
+                  onClick={addMediaItem}
                   className="inline-flex h-9 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-3 text-xs font-medium text-white hover:bg-emerald-700"
                 >
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>הוסף מדיה</span>
                 </button>
-              </form>
+              </div>
 
               <div className="grid gap-3 sm:grid-cols-2">
                 {draft.mediaPool.map((item, idx) => (
@@ -1749,7 +1912,7 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                 </div>
               )}
 
-              <form onSubmit={(e) => void addTask(e)} className="grid gap-2 sm:grid-cols-7">
+              <div className="grid gap-2 sm:grid-cols-7">
                 <input
                   type="text"
                   placeholder="כותרת משימה..."
@@ -1793,13 +1956,14 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                   className="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs"
                 />
                 <button
-                  type="submit"
+                  type="button"
+                  onClick={(e) => void addTask(e)}
                   className="inline-flex h-9 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-3 text-xs font-medium text-white hover:bg-emerald-700"
                 >
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>משימה חדשה</span>
                 </button>
-              </form>
+              </div>
 
               <div className="divide-y divide-slate-100 rounded-lg border border-slate-200">
                 {draft.tasks.map((t) => (

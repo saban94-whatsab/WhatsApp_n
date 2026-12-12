@@ -47,6 +47,7 @@ interface ContactDetailsPanelProps {
   }) => Promise<void>;
   onSelectEvent: (ev: CalendarEventDoc) => void;
   onSimulateInbound?: (text: string) => Promise<void>;
+  onEditingStateChange?: (isEditing: boolean) => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -73,6 +74,7 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
   onQuickScheduleMeeting,
   onSelectEvent,
   onSimulateInbound,
+  onEditingStateChange,
   mobileOpen,
   onCloseMobile,
 }) => {
@@ -89,8 +91,10 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
   const [relationshipNotes, setRelationshipNotes] = useState('');
   const [preferences, setPreferences] = useState('');
   const [toneRules, setToneRules] = useState('');
+  const [memoryDirty, setMemoryDirty] = useState(false);
   const [savingMemory, setSavingMemory] = useState(false);
   const [memorySavedNotice, setMemorySavedNotice] = useState(false);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
 
   // Inline quick calendar meeting creator
   const [scheduleOpen, setScheduleOpen] = useState(false);
@@ -101,8 +105,21 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
   const [meetingLocation, setMeetingLocation] = useState('');
   const [meetingNotes, setMeetingNotes] = useState('');
   const [scheduling, setScheduling] = useState(false);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
 
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastChatKeyRef = useRef<string | undefined>(undefined);
+  const memoryDirtyRef = useRef(false);
+  memoryDirtyRef.current = memoryDirty;
+  const scheduleOpenRef = useRef(false);
+  scheduleOpenRef.current = scheduleOpen;
+
+  useEffect(() => {
+    onEditingStateChange?.(memoryDirty || scheduleOpen || savingMemory || scheduling);
+    return () => {
+      onEditingStateChange?.(false);
+    };
+  }, [memoryDirty, scheduleOpen, savingMemory, scheduling, onEditingStateChange]);
 
   useEffect(() => {
     setDraftNotes(notes || '');
@@ -112,6 +129,12 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
   }, [chat?.key, notes]);
 
   useEffect(() => {
+    const chatChanged = lastChatKeyRef.current !== chat?.key;
+    // Never overwrite user's active typing or close meeting drawer on background polling ticks!
+    if (!chatChanged && (memoryDirtyRef.current || scheduleOpenRef.current)) {
+      return;
+    }
+    lastChatKeyRef.current = chat?.key;
     const mem = chat?.contactMemory;
     setCompanyName(mem?.business_context.companyName || '');
     setCustomerNo(mem?.business_context.customerNo || '');
@@ -121,12 +144,17 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
     setRelationshipNotes(mem?.personal_context.relationshipNotes || '');
     setPreferences(mem?.personal_context.preferences || '');
     setToneRules(mem?.personal_context.toneRules || '');
+    setMemoryDirty(false);
     setMemorySavedNotice(false);
-    setScheduleOpen(false);
-    setMeetingTitle(chat ? `פגישה עם ${chat.contactName}` : '');
-    setMeetingLocation(mem?.business_context.preferredBranch || '');
-    setMeetingNotes('');
-  }, [chat?.key, chat?.contactMemory]);
+    setMemoryError(null);
+    if (chatChanged) {
+      setScheduleOpen(false);
+      setScheduleError(null);
+      setMeetingTitle(chat ? `פגישה עם ${chat.contactName}` : '');
+      setMeetingLocation(mem?.business_context.preferredBranch || '');
+      setMeetingNotes('');
+    }
+  }, [chat?.key, chat?.contactMemory, chat?.contactName]);
 
   if (!chat) {
     return null;
@@ -157,10 +185,15 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
     }
   };
 
-  const handleSaveMemorySubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSaveMemorySubmit = async (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (savingMemory) return;
     setSavingMemory(true);
     setMemorySavedNotice(false);
+    setMemoryError(null);
     try {
       if (isPersonal) {
         await onSaveMemory({
@@ -181,17 +214,24 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
           },
         });
       }
+      setMemoryDirty(false);
       setMemorySavedNotice(true);
       setTimeout(() => setMemorySavedNotice(false), 2500);
+    } catch (err) {
+      setMemoryError(err instanceof Error ? err.message : 'שמירת הזיכרון נכשלה זמנית.');
     } finally {
       setSavingMemory(false);
     }
   };
 
-  const handleQuickMeetingSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleQuickMeetingSubmit = async (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     if (!meetingTitle.trim() || scheduling) return;
     setScheduling(true);
+    setScheduleError(null);
     try {
       await onQuickScheduleMeeting({
         title: meetingTitle.trim(),
@@ -203,13 +243,18 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
       });
       setScheduleOpen(false);
       setMeetingNotes('');
+    } catch (err) {
+      setScheduleError(err instanceof Error ? err.message : 'שמירת הפגישה ביומן נכשלה.');
     } finally {
       setScheduling(false);
     }
   };
 
-  const handleSimulateSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSimulateSubmit = async (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     if (!onSimulateInbound) return;
     const text = simText.trim();
     if (!text || simulating) return;
@@ -217,6 +262,8 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
     try {
       await onSimulateInbound(text);
       setSimText('');
+    } catch {
+      // Errors are surfaced cleanly by the parent handler without crashing React
     } finally {
       setSimulating(false);
     }
@@ -294,10 +341,7 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
 
         {/* Inline Quick Calendar Meeting Creator */}
         {scheduleOpen && (
-          <form
-            onSubmit={handleQuickMeetingSubmit}
-            className="mt-2 space-y-2.5 rounded-lg border border-emerald-200 bg-emerald-50/40 p-3 text-xs"
-          >
+          <div className="mt-2 space-y-2.5 rounded-lg border border-emerald-200 bg-emerald-50/40 p-3 text-xs">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-emerald-950">קביעת פגישה ליומן ראמי</span>
               <span dir="ltr" className="font-mono text-[10px] text-emerald-800">
@@ -306,7 +350,6 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
             </div>
             <input
               type="text"
-              required
               value={meetingTitle}
               onChange={(e) => setMeetingTitle(e.target.value)}
               placeholder="כותרת הפגישה..."
@@ -315,21 +358,18 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
             <div className="grid grid-cols-3 gap-1.5">
               <input
                 type="date"
-                required
                 value={meetingDate}
                 onChange={(e) => setMeetingDate(e.target.value)}
                 className="h-9 rounded-md border border-slate-200 bg-white px-2 font-mono text-[11px] text-slate-900 tabular-nums"
               />
               <input
                 type="time"
-                required
                 value={meetingStart}
                 onChange={(e) => setMeetingStart(e.target.value)}
                 className="h-9 rounded-md border border-slate-200 bg-white px-2 font-mono text-[11px] text-slate-900 tabular-nums"
               />
               <input
                 type="time"
-                required
                 value={meetingEnd}
                 onChange={(e) => setMeetingEnd(e.target.value)}
                 className="h-9 rounded-md border border-slate-200 bg-white px-2 font-mono text-[11px] text-slate-900 tabular-nums"
@@ -342,28 +382,37 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
               placeholder="מיקום / סניף / שיחת וידאו"
               className="h-9 w-full rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
             />
+            {scheduleError && <p className="text-[11px] text-rose-600">{scheduleError}</p>}
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setScheduleOpen(false)}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setScheduleOpen(false);
+                }}
                 className="rounded-md px-2.5 py-1.5 text-xs text-slate-600 hover:bg-white"
               >
                 ביטול
               </button>
               <button
-                type="submit"
+                type="button"
+                onClick={(e) => void handleQuickMeetingSubmit(e)}
                 disabled={scheduling || !meetingTitle.trim()}
                 className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
               >
                 {scheduling ? 'שומר...' : 'שמור והדגש בשיחה'}
               </button>
             </div>
-          </form>
+          </div>
         )}
       </div>
 
       {/* Strictly Isolated Contact Memory Card */}
-      <form onSubmit={handleSaveMemorySubmit} className="space-y-3 p-4">
+      <div
+        onInput={() => setMemoryDirty(true)}
+        className="space-y-3 p-4"
+      >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             {isPersonal ? (
@@ -524,11 +573,12 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
         )}
 
         <div className="flex items-center justify-between gap-2 pt-1">
-          <span className="text-[11px] text-emerald-700">
-            {memorySavedNotice ? 'נשמר ב-whatsapp_contacts' : ''}
+          <span className={`text-[11px] ${memoryError ? 'text-rose-600' : 'text-emerald-700'}`}>
+            {memoryError || (memorySavedNotice ? 'נשמר ב-whatsapp_contacts ✅' : '')}
           </span>
           <button
-            type="submit"
+            type="button"
+            onClick={(e) => void handleSaveMemorySubmit(e)}
             disabled={savingMemory || safetyLocked}
             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
@@ -536,7 +586,7 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
             <span>{savingMemory ? 'שומר...' : 'שמור זיכרון'}</span>
           </button>
         </div>
-      </form>
+      </div>
 
       {/* Linked Meetings in Rami's Calendar */}
       {linkedEvents.length > 0 && (
@@ -547,7 +597,11 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
               <button
                 key={ev.id}
                 type="button"
-                onClick={() => onSelectEvent(ev)}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSelectEvent(ev);
+                }}
                 className="flex w-full items-start justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-right text-xs transition-colors hover:border-emerald-300 hover:bg-emerald-50/40"
               >
                 <div className="min-w-0">
@@ -584,23 +638,29 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
           {onSimulateInbound && !safetyLocked && (
             <div className="space-y-2 p-4">
               <h3 className="text-xs font-semibold text-slate-500">בדיקת קליטה נכנסת בזמן אמת</h3>
-              <form onSubmit={handleSimulateSubmit} className="flex gap-2">
+              <div className="flex gap-2">
                 <input
                   type="text"
                   value={simText}
                   onChange={(e) => setSimText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      void handleSimulateSubmit(e);
+                    }
+                  }}
                   placeholder="הקלד הודעת לקוח לבדיקה..."
                   className="h-9 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
                 />
                 <button
-                  type="submit"
+                  type="button"
+                  onClick={(e) => void handleSimulateSubmit(e)}
                   disabled={!simText.trim() || simulating}
                   className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <MessageSquarePlus className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-                  <span>קלוט</span>
+                  <span>{simulating ? 'שולח...' : 'קלוט'}</span>
                 </button>
-              </form>
+              </div>
             </div>
           )}
         </>
