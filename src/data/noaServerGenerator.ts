@@ -1008,6 +1008,278 @@ function registerNoaOutgoingMessage(text) {
   setTimeout(() => recentOutgoingTexts.delete(sig), 15000);
 }
 
+function normalizeTargetJidInput(rawJid) {
+  const s = String(rawJid || '').trim();
+  if (!s) return '';
+  if (s.includes('@g.us')) return s;
+  if (s.toLowerCase().endsWith('@lid')) {
+    const digits = onlyDigits(s.replace(/@.*/, ''));
+    return digits ? \`\${digits}@lid\` : s;
+  }
+  if (s.toLowerCase().startsWith('lid_')) {
+    const digits = onlyDigits(s.slice(4));
+    return digits ? \`\${digits}@lid\` : s;
+  }
+  if (s.toLowerCase().endsWith('@c.us')) {
+    const digits = normPhoneForApi(s.replace(/@.*/, ''));
+    return digits ? \`\${digits}@c.us\` : s;
+  }
+  const digits = normPhoneForApi(s);
+  return digits ? \`\${digits}@c.us\` : s;
+}
+
+function isTargetBlockedBySafety(jid) {
+  const s = String(jid || '').trim();
+  if (!s) return false;
+  return s.includes('@g.us') || isHarelBlocked(s);
+}
+
+function collectMemoryFallbackJids(rawJid, normalizedJid) {
+  const out = [];
+  const seen = new Set([normalizedJid]);
+  const addJid = (candidate) => {
+    const norm = normalizeTargetJidInput(candidate);
+    if (!norm || seen.has(norm) || isTargetBlockedBySafety(norm)) return;
+    seen.add(norm);
+    out.push(norm);
+  };
+
+  try {
+    const canonical = resolveCanonicalKeyFromAliases([rawJid, normalizedJid]);
+    if (canonical) {
+      if (!canonical.startsWith('lid_')) {
+        addJid(\`\${canonical}@c.us\`);
+      }
+      const doc = readContactMemoryDisk(canonical);
+      if (doc && Array.isArray(doc.rawIdentifiers)) {
+        for (const ident of doc.rawIdentifiers) {
+          addJid(ident);
+        }
+      }
+      const linked = memoryAliases?.byKey?.[canonical];
+      if (Array.isArray(linked)) {
+        for (const ident of linked) {
+          if (String(ident).includes('@c.us') || String(ident).includes('@lid')) {
+            addJid(ident);
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  return out;
+}
+
+async function resolveWhatsAppSendTarget(rawJid) {
+  const normalizedJid = normalizeTargetJidInput(rawJid);
+  if (!normalizedJid) {
+    return { blocked: false, chat: null, targetJid: '', fallbackJids: [], via: 'empty' };
+  }
+  if (isTargetBlockedBySafety(rawJid) || isTargetBlockedBySafety(normalizedJid)) {
+    return { blocked: true, chat: null, targetJid: normalizedJid, fallbackJids: [], via: 'blocked' };
+  }
+  if (!clientNoa) {
+    throw new Error('אין מופע WhatsApp מחובר');
+  }
+
+  const candidateJids = [normalizedJid];
+  const memoryFallbacks = collectMemoryFallbackJids(rawJid, normalizedJid);
+  for (const fb of memoryFallbacks) {
+    if (!candidateJids.includes(fb)) candidateJids.push(fb);
+  }
+
+  // אם היעד הוא @lid — נסה למפות אותו למספר רגיל דרך API הפנימי של whatsapp-web.js (אם קיים בגרסה)
+  if (normalizedJid.endsWith('@lid') && typeof clientNoa.getContactLidAndPhone === 'function') {
+    try {
+      const mapping = await clientNoa.getContactLidAndPhone([normalizedJid]);
+      const entry = Array.isArray(mapping) ? mapping[0] : mapping;
+      const pnRaw = entry?.pn || entry?.phone || '';
+      const pnJid = normalizeTargetJidInput(pnRaw);
+      if (pnJid && pnJid.endsWith('@c.us') && !isTargetBlockedBySafety(pnJid)) {
+        if (!candidateJids.includes(pnJid)) candidateJids.push(pnJid);
+        const pnKey = normalizeContactPhoneKey(pnJid);
+        if (pnKey && !pnKey.startsWith('lid_')) {
+          linkContactAliases(pnKey, [normalizedJid, pnJid]);
+        }
+      }
+    } catch (_) {}
+  }
+
+  // שלב 1: שליפת אובייקט צ'אט פעיל ישירות (פותר את No LID for user עבור @lid וגם למספרים קיימים)
+  for (const cand of candidateJids) {
+    if (isTargetBlockedBySafety(cand)) continue;
+    if (typeof clientNoa.getChatById === 'function') {
+      try {
+        const chat = await clientNoa.getChatById(cand);
+        const chatJid = chat?.id?._serialized || cand;
+        if (chat && !isTargetBlockedBySafety(chatJid)) {
+          return {
+            blocked: false,
+            chat,
+            targetJid: chatJid,
+            fallbackJids: candidateJids.filter((c) => c !== cand && c !== chatJid),
+            via: 'getChatById'
+          };
+        }
+      } catch (_) {}
+    }
+  }
+
+  // שלב 2: עבור מספרים רגילים (@c.us) — אימות והמרה דרך client.getNumberId(digits) לפני שליחה
+  const phoneCandidates = candidateJids.filter((c) => c.endsWith('@c.us'));
+  for (const phoneCand of phoneCandidates) {
+    const digits = normPhoneForApi(phoneCand.replace(/@.*/, ''));
+    if (!digits || typeof clientNoa.getNumberId !== 'function') continue;
+    try {
+      const numberId = await clientNoa.getNumberId(digits);
+      const serialized = numberId?._serialized || '';
+      if (serialized && !isTargetBlockedBySafety(serialized)) {
+        if (typeof clientNoa.getChatById === 'function') {
+          try {
+            const chat = await clientNoa.getChatById(serialized);
+            if (chat && !isTargetBlockedBySafety(chat?.id?._serialized || serialized)) {
+              return {
+                blocked: false,
+                chat,
+                targetJid: chat.id?._serialized || serialized,
+                fallbackJids: candidateJids.filter((c) => c !== serialized),
+                via: 'getNumberId+getChatById'
+              };
+            }
+          } catch (_) {}
+        }
+        return {
+          blocked: false,
+          chat: null,
+          targetJid: serialized,
+          fallbackJids: candidateJids.filter((c) => c !== serialized),
+          via: 'getNumberId'
+        };
+      }
+    } catch (_) {}
+  }
+
+  // שלב 3: עבור @lid שעדיין לא נטען בזיכרון — טעינת רשימת הצ'אטים הפעילים ב-WhatsApp Web לאיתור הצ'אט
+  if (normalizedJid.endsWith('@lid') && typeof clientNoa.getChats === 'function') {
+    try {
+      const lidUser = onlyDigits(normalizedJid.replace(/@.*/, ''));
+      const chats = await clientNoa.getChats();
+      const matched = Array.isArray(chats)
+        ? chats.find((c) => {
+            const ser = String(c?.id?._serialized || '');
+            if (!ser || isTargetBlockedBySafety(ser)) return false;
+            return ser === normalizedJid || (lidUser && String(c?.id?.user || '') === lidUser);
+          })
+        : null;
+      if (matched) {
+        return {
+          blocked: false,
+          chat: matched,
+          targetJid: matched.id?._serialized || normalizedJid,
+          fallbackJids: candidateJids.filter((c) => c !== matched.id?._serialized),
+          via: 'getChats'
+        };
+      }
+    } catch (_) {}
+  }
+
+  return {
+    blocked: false,
+    chat: null,
+    targetJid: phoneCandidates[0] || normalizedJid,
+    fallbackJids: candidateJids.slice(1),
+    via: 'direct'
+  };
+}
+
+async function deliverWhatsAppContent(rawJid, content, { caption = undefined, originalMsg = null } = {}) {
+  const resolved = await resolveWhatsAppSendTarget(rawJid);
+  if (resolved.blocked) {
+    console.log('🔇 [חסימת בטיחות]: נמנע משלוח אל ' + rawJid);
+    return { blocked: true, sent: null, resolvedJid: resolved.targetJid, via: 'blocked' };
+  }
+  if (!resolved.targetJid) {
+    throw new Error('מזהה נמען לא תקין');
+  }
+
+  const optsWithSendSeenFalse = caption !== undefined ? { caption, sendSeen: false } : { sendSeen: false };
+  const optsPlain = caption !== undefined ? { caption } : undefined;
+  let lastError = null;
+
+  // 1. עדיפות ראשונה: שליחה דרך אובייקט הצ'אט הפעיל (chat.sendMessage) — פותר No LID for user
+  if (resolved.chat && typeof resolved.chat.sendMessage === 'function') {
+    try {
+      const sent = await resolved.chat.sendMessage(content, optsWithSendSeenFalse);
+      return { blocked: false, sent, resolvedJid: resolved.targetJid, via: \`\${resolved.via}:chat.sendMessage\` };
+    } catch (chatErr1) {
+      lastError = chatErr1;
+      console.warn('⚠️ chat.sendMessage({sendSeen:false}) נכשל עבור ' + resolved.targetJid + ':', chatErr1.message);
+      try {
+        const sent = optsPlain
+          ? await resolved.chat.sendMessage(content, optsPlain)
+          : await resolved.chat.sendMessage(content);
+        return { blocked: false, sent, resolvedJid: resolved.targetJid, via: \`\${resolved.via}:chat.sendMessage(plain)\` };
+      } catch (chatErr2) {
+        lastError = chatErr2;
+        console.warn('⚠️ chat.sendMessage נכשל עבור ' + resolved.targetJid + ':', chatErr2.message);
+      }
+    }
+  }
+
+  // 2. אם יש הודעה נכנסת מקורית (msg.reply) — מענה ישיר בשרשור הפעיל
+  if (originalMsg && typeof originalMsg.reply === 'function') {
+    try {
+      const replied = optsPlain
+        ? await originalMsg.reply(content, undefined, optsPlain)
+        : await originalMsg.reply(content);
+      return { blocked: false, sent: replied, resolvedJid: resolved.targetJid, via: 'msg.reply' };
+    } catch (replyErr) {
+      lastError = replyErr;
+      console.warn('⚠️ msg.reply נכשל עבור ' + resolved.targetJid + ':', replyErr.message);
+    }
+  }
+
+  // 3. ניסיון דרך client.sendMessage על ה-targetJid המנורמל (כולל תוצאת getNumberId)
+  const sendTargets = [resolved.targetJid, ...(resolved.fallbackJids || [])].filter(
+    (t, idx, arr) => t && arr.indexOf(t) === idx && !isTargetBlockedBySafety(t)
+  );
+
+  for (const target of sendTargets) {
+    let effectiveTarget = target;
+    if (effectiveTarget.endsWith('@c.us') && typeof clientNoa.getNumberId === 'function') {
+      try {
+        const num = await clientNoa.getNumberId(normPhoneForApi(effectiveTarget.replace(/@.*/, '')));
+        if (num?._serialized && !isTargetBlockedBySafety(num._serialized)) {
+          effectiveTarget = num._serialized;
+        }
+      } catch (_) {}
+    }
+
+    try {
+      const sent = await clientNoa.sendMessage(effectiveTarget, content, optsWithSendSeenFalse);
+      return { blocked: false, sent, resolvedJid: effectiveTarget, via: 'client.sendMessage' };
+    } catch (err1) {
+      lastError = err1;
+      console.warn('⚠️ sendMessage({sendSeen:false}) נכשל עבור ' + effectiveTarget + ':', err1.message);
+      try {
+        const retried = optsPlain
+          ? await clientNoa.sendMessage(effectiveTarget, content, optsPlain)
+          : await clientNoa.sendMessage(effectiveTarget, content);
+        return { blocked: false, sent: retried, resolvedJid: effectiveTarget, via: 'client.sendMessage(plain)' };
+      } catch (err2) {
+        lastError = err2;
+        console.warn('⚠️ sendMessage נכשל עבור ' + effectiveTarget + ':', err2.message);
+      }
+    }
+  }
+
+  const errMsg = lastError?.message || 'שליחת הודעת WhatsApp נכשלה';
+  if (/No LID for user/i.test(errMsg)) {
+    throw new Error(\`No LID for user (\${resolved.targetJid}) — הצ'אט לא נמצא בזיכרון WhatsApp Web ולא מקושר למספר טלפון רגיל (@c.us).\`);
+  }
+  throw lastError || new Error(errMsg);
+}
+
 async function sendAsNoa(jid, text, originalMsg = null) {
   if (String(jid || '').includes('@g.us')) {
     console.log('🔇 [חסימת קבוצה הרמטית]: נמנע מענה בקבוצה ' + jid);
@@ -1021,25 +1293,10 @@ async function sendAsNoa(jid, text, originalMsg = null) {
   registerNoaOutgoingMessage(cleanText);
   if (!clientNoa) throw new Error('אין מופע WhatsApp מחובר');
 
-  try {
-    const sent = await clientNoa.sendMessage(jid, cleanText, { sendSeen: false });
-    console.log('✅ [נשלח מענה] אל ' + jid + ': "' + cleanText.slice(0, 60).replace(/\\n/g, ' ') + '"');
-    return sent;
-  } catch (err1) {
-    console.warn('⚠️ sendMessage({sendSeen:false}) נכשל עבור ' + jid + ':', err1.message);
-    if (originalMsg && typeof originalMsg.reply === 'function') {
-      try {
-        const replied = await originalMsg.reply(cleanText);
-        console.log('✅ [נשלח מענה דרך reply] אל ' + jid);
-        return replied;
-      } catch (err2) {
-        console.warn('⚠️ msg.reply נכשל עבור ' + jid + ':', err2.message);
-      }
-    }
-    const retried = await clientNoa.sendMessage(jid, cleanText);
-    console.log('✅ [נשלח מענה בחלופה רגילה] אל ' + jid);
-    return retried;
-  }
+  const result = await deliverWhatsAppContent(jid, cleanText, { originalMsg });
+  if (result.blocked) return null;
+  console.log(\`✅ [נשלח מענה | \${result.via}] אל \${result.resolvedJid}: "\${cleanText.slice(0, 60).replace(/\\n/g, ' ')}"\`);
+  return result.sent;
 }
 
 async function sendImageWithCaptionAsNoa(jid, { candidates = [], caption = '', productLabel = '', originalMsg = null } = {}) {
@@ -1066,24 +1323,27 @@ async function sendImageWithCaptionAsNoa(jid, { candidates = [], caption = '', p
     if (loaded.ok && loaded.media) {
       registerNoaOutgoingMessage(finalCaption);
       try {
-        const sent = await clientNoa.sendMessage(jid, loaded.media, {
+        const result = await deliverWhatsAppContent(jid, loaded.media, {
           caption: finalCaption,
-          sendSeen: false
+          originalMsg
         });
-        console.log(
-          \`📷 [נשלחה תמונה] אל \${jid} | \${productLabel || 'מוצר'} (\${loaded.mimetype}) | כיתוב: "\${finalCaption.slice(0, 60).replace(/\\n/g, ' ')}"\`
-        );
-        return { ok: true, sentAsImage: true, mimetype: loaded.mimetype, caption: finalCaption, sent };
-      } catch (sendErr) {
-        try {
-          const sentRetry = await clientNoa.sendMessage(jid, loaded.media, { caption: finalCaption });
-          console.log(
-            \`📷 [נשלחה תמונה] אל \${jid} | \${productLabel || 'מוצר'} (\${loaded.mimetype}) | כיתוב: "\${finalCaption.slice(0, 60).replace(/\\n/g, ' ')}"\`
-          );
-          return { ok: true, sentAsImage: true, mimetype: loaded.mimetype, caption: finalCaption, sent: sentRetry };
-        } catch (retryErr) {
-          console.warn('⚠️ [תמונה נכשלה בשליחה] עובר למענה טקסט נקי אל ' + jid + ':', retryErr?.message || sendErr?.message);
+        if (result.blocked) {
+          return { ok: false, blocked: true, sentAsImage: false };
         }
+        console.log(
+          \`📷 [נשלחה תמונה | \${result.via}] אל \${result.resolvedJid} | \${productLabel || 'מוצר'} (\${loaded.mimetype}) | כיתוב: "\${finalCaption.slice(0, 60).replace(/\\n/g, ' ')}"\`
+        );
+        return {
+          ok: true,
+          sentAsImage: true,
+          mimetype: loaded.mimetype,
+          caption: finalCaption,
+          resolvedJid: result.resolvedJid,
+          via: result.via,
+          sent: result.sent
+        };
+      } catch (sendErr) {
+        console.warn('⚠️ [תמונה נכשלה בשליחה] עובר למענה טקסט נקי אל ' + jid + ':', sendErr?.message || sendErr);
       }
     } else {
       console.log(\`ℹ️ [אין תמונה תקינה - מענה טקסט נקי] אל \${jid} | \${productLabel || 'מוצר'} (סיבה: \${loaded.reason || 'unavailable'})\`);
@@ -1103,9 +1363,14 @@ async function sendMenuWithImage(jid, profile, originalMsg = null) {
     const loaded = await loadMenuMedia();
     if (loaded && loaded.media && clientNoa) {
       registerNoaOutgoingMessage(menuText);
-      const sent = await clientNoa.sendMessage(jid, loaded.media, { caption: menuText, sendSeen: false });
-      console.log(\`📷 [נשלחה תמונה] אל \${jid} | תפריט ראשי (\${loaded.mimetype})\`);
-      return sent;
+      const result = await deliverWhatsAppContent(jid, loaded.media, {
+        caption: menuText,
+        originalMsg
+      });
+      if (!result.blocked) {
+        console.log(\`📷 [נשלחה תמונה | \${result.via}] אל \${result.resolvedJid} | תפריט ראשי (\${loaded.mimetype})\`);
+        return result.sent;
+      }
     }
   } catch (err) {
     console.warn('⚠️ שליחת תמונת תפריט נכשלה, שולח טקסט תפריט נקי:', err.message);
@@ -3179,26 +3444,67 @@ app.get('/api/ituran', async (_req, res) => {
 
 app.post('/api/send', async (req, res) => {
   try {
-    const { jid, text, imageUrl, caption, productLabel } = req.body || {};
+    const { jid, phone, to, text, imageUrl, caption, productLabel } = req.body || {};
+    const rawTarget = String(jid || phone || to || '').trim();
     const finalCaption = String(caption || text || '').trim();
-    if (!jid || (!finalCaption && !imageUrl)) {
+    if (!rawTarget || (!finalCaption && !imageUrl)) {
       return res.status(400).json({ ok: false, error: 'missing_jid_or_text' });
     }
-    if (String(jid).includes('@g.us') || isHarelBlocked(jid)) {
+    if (!clientNoa || !isNoaReady) {
+      return res.status(503).json({
+        ok: false,
+        error: 'whatsapp_not_ready — וואטסאפ עדיין לא מחובר/מוכן בשרת המקומי (סרוק QR או המתן לחיבור)'
+      });
+    }
+    if (isTargetBlockedBySafety(rawTarget)) {
       return res.status(403).json({ ok: false, error: 'blocked_by_safety_policy' });
     }
+
+    let resolvedJid = normalizeTargetJidInput(rawTarget);
+    let deliveryMethod = 'sendAsNoa';
+    let sentAsImage = false;
+
     if (imageUrl) {
-      const sentRes = await sendImageWithCaptionAsNoa(jid, {
+      const sentRes = await sendImageWithCaptionAsNoa(rawTarget, {
         candidates: [{ type: 'url', value: toDirectMediaUrl(String(imageUrl)), source: 'api_send' }],
         caption: finalCaption,
         productLabel: String(productLabel || 'מוצר')
       });
-      return res.json({ ok: true, sentAsImage: Boolean(sentRes?.sentAsImage) });
+      if (sentRes?.blocked) {
+        return res.status(403).json({ ok: false, error: 'blocked_by_safety_policy' });
+      }
+      sentAsImage = Boolean(sentRes?.sentAsImage);
+      resolvedJid = sentRes?.resolvedJid || resolvedJid;
+      deliveryMethod = sentRes?.via || 'sendImageWithCaptionAsNoa';
+    } else {
+      const cleanText = stripImageUrlsFromText(finalCaption) || finalCaption;
+      registerNoaOutgoingMessage(cleanText);
+      const delivered = await deliverWhatsAppContent(rawTarget, cleanText);
+      if (delivered.blocked) {
+        return res.status(403).json({ ok: false, error: 'blocked_by_safety_policy' });
+      }
+      resolvedJid = delivered.resolvedJid || resolvedJid;
+      deliveryMethod = delivered.via || 'deliverWhatsAppContent';
+      console.log(\`✅ [נשלח מ-/api/send | \${deliveryMethod}] אל \${resolvedJid}: "\${cleanText.slice(0, 60).replace(/\\n/g, ' ')}"\`);
     }
-    await sendAsNoa(jid, finalCaption);
-    return res.json({ ok: true, sentAsImage: false });
+
+    try {
+      const canonical = resolveCanonicalKeyFromAliases([rawTarget, resolvedJid]);
+      const contactDoc = canonical ? readContactMemoryDisk(canonical) : null;
+      if (contactDoc) {
+        recordContactTurn(contactDoc, {
+          role: 'assistant',
+          text: finalCaption,
+          mediaSummary: sentAsImage ? \`[תמונה: \${productLabel || 'מוצר'}]\` : '',
+          syncCloud: true
+        });
+      }
+    } catch (_) {}
+
+    return res.json({ ok: true, sentAsImage, resolvedJid, deliveryMethod });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message });
+    console.error('❌ [/api/send] שגיאה:', err?.message || err);
+    return res.status(500).json({ ok: false, error: err?.message || 'send_failed' });
   }
 });
 
