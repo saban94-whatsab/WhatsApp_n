@@ -27,6 +27,7 @@ import {
 
 export const RAMI_CALENDAR_EMAIL = 'rami.msarwa1@gmail.com';
 const HAREL_FALLBACK_SUFFIX = '505227724';
+const LOCKED_BLOCKED_EXACT_IDS = ['261572232536250'] as const;
 
 function sanitizeId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
@@ -79,13 +80,25 @@ export function isHarelContactKey(
   raw: string,
   routingConfig?: NoaRoutingConfig,
 ): boolean {
+  const rawDigits = String(raw || '').replace(/[^\d]/g, '');
+  if (!rawDigits) return false;
+  if (LOCKED_BLOCKED_EXACT_IDS.some((id) => rawDigits === id)) return true;
   const digits = normalizePhoneKey(raw);
-  if (!digits || digits.startsWith('lid_')) return false;
-  if (digits.endsWith(HAREL_FALLBACK_SUFFIX)) return true;
+  const effectiveDigits = digits && !digits.startsWith('lid_') ? digits : rawDigits;
+  if (effectiveDigits.endsWith(HAREL_FALLBACK_SUFFIX)) return true;
   const harelList = routingConfig?.harelPhones || [];
   return harelList.some((h) => {
-    const clean = normalizePhoneKey(h);
-    return clean && (digits === clean || (clean.length >= 9 && digits.endsWith(clean.slice(-9))));
+    const cleanRaw = String(h || '').replace(/[^\d]/g, '');
+    if (!cleanRaw) return false;
+    if (rawDigits === cleanRaw || effectiveDigits === cleanRaw) return true;
+    const cleanNorm = normalizePhoneKey(h);
+    return (
+      cleanNorm &&
+      !cleanNorm.startsWith('lid_') &&
+      cleanNorm.length >= 9 &&
+      cleanNorm.length <= 13 &&
+      effectiveDigits.endsWith(cleanNorm.slice(-9))
+    );
   });
 }
 

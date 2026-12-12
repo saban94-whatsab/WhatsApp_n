@@ -129,9 +129,17 @@ function toDirectMediaUrl(rawUrl) {
   return u;
 }
 
+const LOCKED_HAREL_BLOCKED_PHONES = ['972505227724', '0505227724', '261572232536250'];
+
 function getHarelPhones() {
   const envList = process.env.HAREL_PHONES ? csvEnv('HAREL_PHONES') : [];
-  return Array.from(new Set([...(LIVE_CONFIG.routingConfig?.harelPhones || []), ...envList])).map(onlyDigits).filter(Boolean);
+  return Array.from(
+    new Set([
+      ...LOCKED_HAREL_BLOCKED_PHONES,
+      ...(LIVE_CONFIG.routingConfig?.harelPhones || []),
+      ...envList
+    ])
+  ).map(onlyDigits).filter(Boolean);
 }
 
 function getRamiPhones() {
@@ -178,7 +186,7 @@ function phoneInList(value, list) {
   if (d.length < 7) return false;
   return list.some((p) => {
     const t = onlyDigits(p);
-    return t && (d === t || (t.length >= 9 && d.length >= 9 && d.endsWith(t.slice(-9))));
+    return t && (d === t || (t.length >= 9 && t.length <= 13 && d.length >= 9 && d.length <= 13 && d.endsWith(t.slice(-9))));
   });
 }
 

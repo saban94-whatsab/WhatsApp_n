@@ -30,6 +30,12 @@ export const WAZE_HAHARASH_URL = 'https://waze.com/ul?q=החרש%2010%20הוד%2
 
 export const WAZE_HATALMID_URL = 'https://waze.com/ul?q=התלמיד%206%20הוד%20השרון';
 
+export const LOCKED_HAREL_BLOCKED_PHONES = [
+  '972505227724',
+  '0505227724',
+  '261572232536250',
+] as const;
+
 export const PRODUCT_AD700_IMAGE_URL = '/images/plastomer-ad700.jpg';
 
 export const PRODUCT_AD700_PUBLIC_IMAGE_URL =
@@ -468,7 +474,7 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
       '140901368230048',
       '46772210659365',
     ],
-    harelPhones: ['972505227724', '0505227724'],
+    harelPhones: [...LOCKED_HAREL_BLOCKED_PHONES],
     momPhones: ['972523402355', '0523402355'],
     chameleonSimPhones: ['972508861080'],
     friendsList: [],

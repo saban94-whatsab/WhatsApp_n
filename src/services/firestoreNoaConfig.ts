@@ -5,7 +5,10 @@ import {
   serverTimestamp,
   setDoc,
 } from 'firebase/firestore';
-import {DEFAULT_NOA_SERVER_CONFIG} from '../data/noaServerDefaults';
+import {
+  DEFAULT_NOA_SERVER_CONFIG,
+  LOCKED_HAREL_BLOCKED_PHONES,
+} from '../data/noaServerDefaults';
 import {OperationType, db, handleFirestoreError} from '../firebase';
 import {sanitizeFirestorePayload} from './firestoreSanitizer';
 import {
@@ -63,7 +66,17 @@ function buildConfigDocPayload(
     systemPrompt: (config.systemPrompt || '').slice(0, 32000),
     runtimeRules: (config.runtimeRules || '').slice(0, 8000),
     menuConfigJson: JSON.stringify(config.menuConfig).slice(0, 24000),
-    routingConfigJson: JSON.stringify(config.routingConfig).slice(0, 24000),
+    routingConfigJson: JSON.stringify({
+      ...config.routingConfig,
+      harelPhones: Array.from(
+        new Set([
+          ...LOCKED_HAREL_BLOCKED_PHONES,
+          ...(Array.isArray(config.routingConfig?.harelPhones)
+            ? config.routingConfig.harelPhones
+            : []),
+        ]),
+      ),
+    }).slice(0, 24000),
     mediaPoolJson: JSON.stringify(config.mediaPool).slice(0, 32000),
     toolsConfigJson: JSON.stringify(config.toolsConfig).slice(0, 24000),
     tasksJson: JSON.stringify(config.tasks).slice(0, 32000),
@@ -249,6 +262,12 @@ export function subscribeNoaServerConfig(
           routingConfig: {
             ...DEFAULT_NOA_SERVER_CONFIG.routingConfig,
             ...parsedRouting,
+            harelPhones: Array.from(
+              new Set([
+                ...LOCKED_HAREL_BLOCKED_PHONES,
+                ...(Array.isArray(parsedRouting.harelPhones) ? parsedRouting.harelPhones : []),
+              ]),
+            ),
           },
           mediaPool: hydratedMedia,
           toolsConfig: Array.isArray(parsedTools) ? parsedTools : DEFAULT_NOA_SERVER_CONFIG.toolsConfig,

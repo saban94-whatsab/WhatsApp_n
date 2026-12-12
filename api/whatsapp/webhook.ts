@@ -549,9 +549,16 @@ const DEFAULT_ROUTES: LiveRouteConfig[] = [
   },
 ];
 
+const LOCKED_BLOCKED_PHONES = ['972505227724', '0505227724', '261572232536250'];
+
 const BLOCKED_PHONES = new Set(
-  (process.env.HAREL_PHONES || '972505227724,0505227724')
-    .split(',')
+  [
+    ...LOCKED_BLOCKED_PHONES,
+    ...(process.env.HAREL_PHONES || '')
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean),
+  ]
     .map((p) => p.replace(/\D/g, ''))
     .filter(Boolean)
     .flatMap((d) => (d.startsWith('05') && d.length === 10 ? [d, '972' + d.slice(1)] : [d])),
@@ -573,7 +580,7 @@ function isBlockedPhone(raw: string, extraBlocked: string[] = []): boolean {
   if (digits.length >= 9) {
     const tail9 = digits.slice(-9);
     for (const blocked of combined) {
-      if (blocked.length >= 9 && blocked.endsWith(tail9)) return true;
+      if (blocked.length >= 9 && blocked.length <= 13 && blocked.endsWith(tail9)) return true;
     }
   }
   return false;

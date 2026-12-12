@@ -21,6 +21,7 @@ import {
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   DEFAULT_NOA_SERVER_CONFIG,
+  LOCKED_HAREL_BLOCKED_PHONES,
   buildDynamicBridgeSnippet,
   createProductCardSubButton,
   toDirectMediaUrl,
@@ -1419,11 +1420,16 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                 </ul>
               </section>
 
-              {/* Harel Blocked Phones */}
+              {/* Harel & Locked Blocked Phones */}
               <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-                <div className="flex items-center gap-1.5">
-                  <ShieldAlert className="h-4 w-4 text-rose-600" aria-hidden="true" />
-                  <h2 className="text-sm font-semibold text-slate-900">חסימת מענה אוטומטי (הראל)</h2>
+                <div className="space-y-1">
+                  <div className="flex items-center gap-1.5">
+                    <ShieldAlert className="h-4 w-4 text-rose-600" aria-hidden="true" />
+                    <h2 className="text-sm font-semibold text-slate-900">חסימת מענה אוטומטי (חוק ברזל)</h2>
+                  </div>
+                  <p className="text-[11px] leading-snug text-rose-700">
+                    חוק ברזל נעול: הראל (972505227724 / 0505227724), +261572232536250 וקבוצות (@g.us) חסומים תמיד.
+                  </p>
                 </div>
                 <div className="flex gap-2">
                   <input
@@ -1436,7 +1442,9 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                   />
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
                       const clean = newHarelPhone.replace(/\D/g, '');
                       if (!clean) return;
                       updateDraft((p) => ({
@@ -1454,30 +1462,43 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                   </button>
                 </div>
                 <ul className="space-y-1.5">
-                  {draft.routingConfig.harelPhones.map((ph) => (
-                    <li
-                      key={ph}
-                      className="flex items-center justify-between rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs"
-                    >
-                      <span dir="ltr">{ph}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateDraft((p) => ({
-                            ...p,
-                            routingConfig: {
-                              ...p.routingConfig,
-                              harelPhones: p.routingConfig.harelPhones.filter((x) => x !== ph),
-                            },
-                          }))
-                        }
-                        className="text-slate-400 hover:text-rose-600"
-                        aria-label="הסר מספר"
+                  {Array.from(
+                    new Set([...LOCKED_HAREL_BLOCKED_PHONES, ...draft.routingConfig.harelPhones]),
+                  ).map((ph) => {
+                    const isLocked = (LOCKED_HAREL_BLOCKED_PHONES as readonly string[]).includes(ph);
+                    return (
+                      <li
+                        key={ph}
+                        className="flex items-center justify-between rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs"
                       >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    </li>
-                  ))}
+                        <span dir="ltr">{ph === '261572232536250' ? `+${ph}` : ph}</span>
+                        {isLocked ? (
+                          <span className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-rose-700">
+                            נעול
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              updateDraft((p) => ({
+                                ...p,
+                                routingConfig: {
+                                  ...p.routingConfig,
+                                  harelPhones: p.routingConfig.harelPhones.filter((x) => x !== ph),
+                                },
+                              }));
+                            }}
+                            className="text-slate-400 hover:text-rose-600"
+                            aria-label="הסר מספר"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               </section>
 
