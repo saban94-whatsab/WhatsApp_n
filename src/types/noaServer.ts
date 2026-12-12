@@ -7,9 +7,30 @@ export interface NoaSubRouteMediaItem {
   url: string;
 }
 
+export interface NoaProductCardFollowUpButton {
+  id: string;
+  label: string;
+  action: 'add_to_order' | 'schedule_delivery' | 'main_menu' | 'custom';
+  replyText?: string;
+}
+
+export interface NoaProductCardSpec {
+  sku: string;
+  name: string;
+  manufacturer: string;
+  usage: string;
+  standard: string;
+  consumption: string;
+  packaging: string;
+  imageUrl: string;
+  followUpQuestion: string;
+  followUpButtons: NoaProductCardFollowUpButton[];
+}
+
 export interface NoaSubRouteButton {
   id: string;
   subRouteId?: string;
+  kind?: 'standard' | 'product_card';
   label: string;
   replyText: string;
   triggers?: string[];
@@ -17,6 +38,7 @@ export interface NoaSubRouteButton {
   imageUrls?: string[];
   media?: NoaSubRouteMediaItem[];
   wazeUrl?: string;
+  productCard?: NoaProductCardSpec;
 }
 
 export interface NoaSubRouteQuestion {

@@ -1,6 +1,7 @@
 import {
   ExternalLink,
   MapPin,
+  Package,
   Phone,
   Play,
   RotateCcw,
@@ -12,8 +13,12 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   BRANCH_HAHARASH_IMAGE_URL,
   BRANCH_HATALMID_IMAGE_URL,
-  buildFormattedReplyPreview,
+  DEFAULT_PRODUCT_CARD_AD700,
+  PRODUCT_AD700_IMAGE_URL,
+  SUB_ROUTE_PRODUCT_AD700,
   buildMenuPreviewText,
+  buildProductCardReplyText,
+  findMatchingProductCardButton,
   handleStage4AndZero,
   toDirectMediaUrl,
 } from '../data/noaServerDefaults';
@@ -21,6 +26,8 @@ import {
   NoaMediaItem,
   NoaMenuConfig,
   NoaMenuRoute,
+  NoaProductCardFollowUpButton,
+  NoaProductCardSpec,
   NoaSubRouteButton,
   NoaSubRouteQuestion,
 } from '../types/noaServer';
@@ -30,25 +37,33 @@ interface SimImageItem {
   label: string;
 }
 
+interface SimButtonAction {
+  id: string;
+  label: string;
+  kind: 'route' | 'sub_button' | 'product_followup';
+  routeKey?: string;
+  buttonData?: NoaSubRouteButton;
+  productFollowUp?: {
+    card: NoaProductCardSpec;
+    btn: NoaProductCardFollowUpButton;
+  };
+}
+
 interface SimMessage {
   id: string;
   sender: 'customer' | 'noa';
   text: string;
   time: string;
   images?: SimImageItem[];
-  buttons?: Array<{
-    id: string;
-    label: string;
-    kind: 'route' | 'sub_button';
-    routeKey?: string;
-    buttonData?: NoaSubRouteButton;
-  }>;
+  productCard?: NoaProductCardSpec;
+  buttons?: SimButtonAction[];
 }
 
 interface RouteInteractiveSimulatorProps {
   menuConfig: NoaMenuConfig;
   mediaPool: NoaMediaItem[];
   triggerRouteKey?: {key: string; nonce: number} | null;
+  triggerProductCard?: {button: NoaSubRouteButton; nonce: number} | null;
 }
 
 function formatNowTime(): string {
@@ -69,9 +84,16 @@ function resolveButtonImages(
     results.push({url: direct, label});
   };
 
+  if (btn.productCard?.imageUrl) {
+    pushUnique(
+      btn.productCard.imageUrl,
+      `${btn.productCard.name}${btn.productCard.manufacturer ? ` — ${btn.productCard.manufacturer}` : ''}`,
+    );
+  }
+
   for (const mediaItem of btn.media || []) {
     if (mediaItem?.url) {
-      pushUnique(mediaItem.url, mediaItem.title || mediaItem.id || 'תמונת סניף');
+      pushUnique(mediaItem.url, mediaItem.title || mediaItem.id || 'תמונת מדיה');
     }
   }
 
@@ -83,12 +105,16 @@ function resolveButtonImages(
           ? 'סניף החרש 10'
           : code === 'BRANCH_HATALMID'
             ? 'סניף התלמיד 6'
-            : poolHit.eventType || code;
+            : code === 'PRODUCT_AD700'
+              ? 'פלסטומר AD700 (25 ק״ג)'
+              : poolHit.eventType || code;
       pushUnique(poolHit.url, label);
     } else if (code === 'BRANCH_HAHARASH') {
       pushUnique(BRANCH_HAHARASH_IMAGE_URL, 'סניף החרש 10');
     } else if (code === 'BRANCH_HATALMID') {
       pushUnique(BRANCH_HATALMID_IMAGE_URL, 'סניף התלמיד 6');
+    } else if (code === 'PRODUCT_AD700') {
+      pushUnique(PRODUCT_AD700_IMAGE_URL, 'פלסטומר AD700 (25 ק״ג)');
     }
   }
 
@@ -97,7 +123,9 @@ function resolveButtonImages(
       ? 'סניף החרש 10'
       : rawUrl.includes('talmed')
         ? 'סניף התלמיד 6'
-        : 'תמונת סניף / מדיה';
+        : rawUrl.includes('ad700')
+          ? 'פלסטומר AD700 (25 ק״ג)'
+          : 'תמונת מוצר / מדיה';
     pushUnique(rawUrl, label);
   }
 
@@ -169,21 +197,26 @@ function renderInteractiveWhatsAppText(text: string): React.ReactNode {
 const SimImageTile: React.FC<{
   item: SimImageItem;
   onZoom: (item: SimImageItem) => void;
-}> = ({item, onZoom}) => {
+  tall?: boolean;
+}> = ({item, onZoom, tall = false}) => {
   const [failed, setFailed] = useState(false);
   if (failed) return null;
   return (
     <button
       type="button"
-      onClick={() => onZoom(item)}
-      className="group relative overflow-hidden rounded-lg border border-slate-200 bg-slate-100 text-right focus:outline-none focus:ring-2 focus:ring-emerald-500"
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onZoom(item);
+      }}
+      className="group relative w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-100 text-right focus:outline-none focus:ring-2 focus:ring-emerald-500"
     >
       <img
         src={item.url}
         alt={item.label}
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
-        className="h-28 w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+        className={`${tall ? 'h-44 object-contain bg-slate-50' : 'h-28 object-cover'} w-full transition-transform duration-200 group-hover:scale-[1.02]`}
       />
       <span className="block truncate bg-white/95 px-2 py-1 text-[10px] font-medium text-slate-700">
         {item.label}
@@ -192,10 +225,85 @@ const SimImageTile: React.FC<{
   );
 };
 
+const ProductSpecCardView: React.FC<{
+  card: NoaProductCardSpec;
+  onZoom: (item: SimImageItem) => void;
+  onClickFollowUp?: (btn: NoaProductCardFollowUpButton) => void;
+  showInlineButtons?: boolean;
+}> = ({card, onZoom, onClickFollowUp, showInlineButtons = true}) => {
+  const imgUrl = toDirectMediaUrl(card.imageUrl || PRODUCT_AD700_IMAGE_URL);
+  const specRows = [
+    {label: 'מק״ט / מוצר', value: [card.sku, card.name].filter(Boolean).join(' · ')},
+    {label: 'יצרן', value: card.manufacturer},
+    {label: 'שימוש', value: card.usage},
+    {label: 'תקן', value: card.standard},
+    {label: 'צריכה משוערת', value: card.consumption},
+    {label: 'אריזה', value: card.packaging},
+  ].filter((r) => Boolean(r.value));
+
+  const followUps =
+    card.followUpButtons && card.followUpButtons.length > 0
+      ? card.followUpButtons
+      : DEFAULT_PRODUCT_CARD_AD700.followUpButtons;
+
+  return (
+    <div className="space-y-2.5">
+      {imgUrl && (
+        <SimImageTile
+          item={{
+            url: imgUrl,
+            label: `${card.name}${card.manufacturer ? ` — ${card.manufacturer}` : ''}`,
+          }}
+          onZoom={onZoom}
+          tall
+        />
+      )}
+
+      <div className="flex items-center gap-1.5 border-b border-slate-100 pb-1.5">
+        <Package className="h-3.5 w-3.5 text-amber-600 shrink-0" />
+        <p className="text-xs font-bold text-slate-900">{card.name}</p>
+      </div>
+
+      <dl className="space-y-1.5 text-[11px] leading-snug">
+        {specRows.map((row) => (
+          <div key={row.label} className="grid grid-cols-12 gap-1.5 border-b border-slate-50 pb-1 last:border-b-0">
+            <dt className="col-span-4 font-semibold text-slate-600">{row.label}:</dt>
+            <dd className="col-span-8 text-slate-800">{row.value}</dd>
+          </div>
+        ))}
+      </dl>
+
+      <div className="rounded-lg border border-emerald-200/80 bg-emerald-50/70 px-2.5 py-2 text-[11px] font-semibold text-emerald-900">
+        👉 {card.followUpQuestion || 'האם להוסיף את המוצר להזמנה או לשריין הובלה?'}
+      </div>
+
+      {showInlineButtons && onClickFollowUp && (
+        <div className="flex flex-wrap gap-1.5 pt-0.5">
+          {followUps.map((fb) => (
+            <button
+              key={fb.id}
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onClickFollowUp(fb);
+              }}
+              className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 shadow-2xs hover:bg-emerald-50 active:scale-[0.98] transition-all"
+            >
+              {fb.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps> = ({
   menuConfig,
   mediaPool,
   triggerRouteKey,
+  triggerProductCard,
 }) => {
   const [simMode, setSimMode] = useState<'interactive' | 'product'>('interactive');
   const [knownCustomer, setKnownCustomer] = useState(true);
@@ -203,6 +311,7 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
   const [isTyping, setIsTyping] = useState(false);
   const [isAutoPlaying, setIsAutoPlaying] = useState(false);
   const [activeSubQuestion, setActiveSubQuestion] = useState<NoaSubRouteQuestion | null>(null);
+  const [activeProductCard, setActiveProductCard] = useState<NoaProductCardSpec | null>(null);
   const [composerInput, setComposerInput] = useState('');
   const [zoomedImage, setZoomedImage] = useState<SimImageItem | null>(null);
 
@@ -220,6 +329,20 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
     return id;
   }, []);
 
+  // Resolve primary product card button from current menuConfig (falls back to AD700 default)
+  const primaryProductButton = useMemo<NoaSubRouteButton>(() => {
+    for (const route of menuConfig.routes || []) {
+      for (const q of route.subQuestions || []) {
+        for (const btn of q.buttons || []) {
+          if (btn.kind === 'product_card' || btn.productCard) {
+            return btn;
+          }
+        }
+      }
+    }
+    return SUB_ROUTE_PRODUCT_AD700;
+  }, [menuConfig.routes]);
+
   const buildMainMenuMessage = useCallback((): SimMessage => {
     const text = buildMenuPreviewText(menuConfig, knownCustomer ? 'דוד' : '');
     const menuImg = toDirectMediaUrl(menuConfig.menuImageUrl);
@@ -229,22 +352,38 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
       text,
       time: formatNowTime(),
       images: menuImg ? [{url: menuImg, label: 'כרטיס פתיחה — ח. סבן'}] : undefined,
-      buttons: menuConfig.routes.map((route) => ({
-        id: `route_${route.key}`,
-        label: `${route.emoji} ${route.label.replace(/\*/g, '')}`.trim(),
-        kind: 'route' as const,
-        routeKey: route.key,
-      })),
+      buttons: [
+        ...menuConfig.routes.map((route) => ({
+          id: `route_${route.key}`,
+          label: `${route.emoji} ${route.label.replace(/\*/g, '')}`.trim(),
+          kind: 'route' as const,
+          routeKey: route.key,
+        })),
+        {
+          id: `quick_${primaryProductButton.id}`,
+          label: primaryProductButton.label,
+          kind: 'sub_button' as const,
+          buttonData: primaryProductButton,
+        },
+      ],
     };
-  }, [knownCustomer, menuConfig]);
+  }, [knownCustomer, menuConfig, primaryProductButton]);
 
-  const resetToMainMenu = useCallback(() => {
-    clearTimers();
-    setIsAutoPlaying(false);
-    setIsTyping(false);
-    setActiveSubQuestion(null);
-    setMessages([buildMainMenuMessage()]);
-  }, [buildMainMenuMessage, clearTimers]);
+  const resetToMainMenu = useCallback(
+    (e?: React.SyntheticEvent) => {
+      if (e) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      clearTimers();
+      setIsAutoPlaying(false);
+      setIsTyping(false);
+      setActiveSubQuestion(null);
+      setActiveProductCard(null);
+      setMessages([buildMainMenuMessage()]);
+    },
+    [buildMainMenuMessage, clearTimers],
+  );
 
   useEffect(() => {
     setMessages((prev) => {
@@ -266,6 +405,7 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
   const dispatchRouteSelection = useCallback(
     (route: NoaMenuRoute, customerLabel?: string) => {
       const custText = customerLabel || route.key;
+      setActiveProductCard(null);
       setMessages((prev) => [
         ...prev,
         {
@@ -325,21 +465,96 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
     [schedule],
   );
 
-  const dispatchSubButtonClick = useCallback(
-    (btn: NoaSubRouteButton) => {
+  const dispatchProductFollowUpClick = useCallback(
+    (card: NoaProductCardSpec, followUp: NoaProductCardFollowUpButton) => {
+      clearTimers();
+      setIsAutoPlaying(false);
+      setSimMode('interactive');
       setMessages((prev) => [
         ...prev,
         {
-          id: `c_btn_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          id: `c_pfu_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
           sender: 'customer',
-          text: btn.label,
+          text: followUp.label,
           time: formatNowTime(),
         },
       ]);
       setIsTyping(true);
 
       schedule(() => {
+        if (followUp.action === 'main_menu') {
+          setActiveSubQuestion(null);
+          setActiveProductCard(null);
+          setMessages((prev) => [...prev, buildMainMenuMessage()]);
+          setIsTyping(false);
+          return;
+        }
+
+        const replyText =
+          followUp.replyText ||
+          (followUp.action === 'add_to_order'
+            ? `מעולה ✅ הוספתי את *${card.name}* לרשימת ההזמנה.\n\nכמה יחידות/שקים תרצה ולאיזו כתובת אתר?`
+            : followUp.action === 'schedule_delivery'
+              ? `🚚 *תיאום הובלה עבור ${card.name}:*\nכתוב לי כתובת אתר, כמות ומועד מועדף, או חייג ישירות לסידור: 077-2374865.\n\n👉 השב *0️⃣* לחזרה לתפריט הראשי.`
+              : `קיבלתי! ממשיך עם ${followUp.label}.`);
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `n_pfu_${Date.now()}`,
+            sender: 'noa',
+            text: replyText,
+            time: formatNowTime(),
+          },
+        ]);
+        setIsTyping(false);
+      }, 420);
+    },
+    [buildMainMenuMessage, clearTimers, schedule],
+  );
+
+  const dispatchSubButtonClick = useCallback(
+    (btn: NoaSubRouteButton, customerLabelOverride?: string) => {
+      const custText = customerLabelOverride || btn.label;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `c_btn_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          sender: 'customer',
+          text: custText,
+          time: formatNowTime(),
+        },
+      ]);
+      setIsTyping(true);
+
+      schedule(() => {
+        const isProductCard = btn.kind === 'product_card' || Boolean(btn.productCard);
+        if (isProductCard) {
+          const card: NoaProductCardSpec = {
+            ...DEFAULT_PRODUCT_CARD_AD700,
+            ...(btn.productCard || {}),
+            followUpButtons:
+              btn.productCard?.followUpButtons && btn.productCard.followUpButtons.length > 0
+                ? btn.productCard.followUpButtons
+                : DEFAULT_PRODUCT_CARD_AD700.followUpButtons,
+          };
+          setActiveProductCard(card);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `n_prod_${Date.now()}`,
+              sender: 'noa',
+              text: btn.replyText || buildProductCardReplyText(card),
+              time: formatNowTime(),
+              productCard: card,
+            },
+          ]);
+          setIsTyping(false);
+          return;
+        }
+
         const images = resolveButtonImages(btn, mediaPool);
+        setActiveProductCard(null);
         setMessages((prev) => [
           ...prev,
           {
@@ -351,7 +566,7 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
           },
         ]);
         setIsTyping(false);
-      }, 500);
+      }, 480);
     },
     [mediaPool, schedule],
   );
@@ -370,7 +585,23 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
     }, 250);
   }, [triggerRouteKey, menuConfig.routes, clearTimers, buildMainMenuMessage, schedule, dispatchRouteSelection]);
 
-  const handleRunAutoPlayDemo = () => {
+  // Triggered from a product card button's "הדמיה בסימולטור" button
+  useEffect(() => {
+    if (!triggerProductCard) return;
+    clearTimers();
+    setSimMode('interactive');
+    setIsAutoPlaying(false);
+    setMessages([buildMainMenuMessage()]);
+    schedule(() => {
+      dispatchSubButtonClick(triggerProductCard.button, triggerProductCard.button.label);
+    }, 220);
+  }, [triggerProductCard, clearTimers, buildMainMenuMessage, schedule, dispatchSubButtonClick]);
+
+  const handleRunAutoPlayDemo = (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     if (isAutoPlaying) {
       clearTimers();
       setIsAutoPlaying(false);
@@ -382,6 +613,7 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
     setSimMode('interactive');
     setIsAutoPlaying(true);
     setActiveSubQuestion(null);
+    setActiveProductCard(null);
 
     const stage4Route =
       menuConfig.routes.find((r) => r.key === '4' || r.stage === 'STAGE_4') ||
@@ -406,10 +638,8 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
       firstSubQ?.buttons[0] ||
       null;
 
-    // Step 0: Fresh chat with welcome menu
     setMessages([buildMainMenuMessage()]);
 
-    // Step 1: Customer sends "4"
     schedule(() => {
       setMessages((prev) => [
         ...prev,
@@ -423,7 +653,6 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
       setIsTyping(true);
     }, 650);
 
-    // Step 2: Noa replies with Stage 4 contact card + MENU_STAGE_4.JPG
     schedule(() => {
       const routeImg = stage4Route.imageUrl ? toDirectMediaUrl(stage4Route.imageUrl) : '';
       setMessages((prev) => [
@@ -440,10 +669,7 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
     }, 1500);
 
     if (firstSubQ) {
-      // Step 3: Noa asks follow-up interactive question with quick-reply buttons
-      schedule(() => {
-        setIsTyping(true);
-      }, 2200);
+      schedule(() => setIsTyping(true), 2200);
 
       schedule(() => {
         setActiveSubQuestion(firstSubQ);
@@ -466,7 +692,6 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
       }, 2950);
 
       if (yesButton) {
-        // Step 4: Simulated click on "כן, אשמח 👍"
         schedule(() => {
           setMessages((prev) => [
             ...prev,
@@ -480,7 +705,6 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
           setIsTyping(true);
         }, 4300);
 
-        // Step 5: Noa responds with branch hours, clickable Waze links, and harash.jpg + talmed.jpg
         schedule(() => {
           const images = resolveButtonImages(yesButton, mediaPool);
           setMessages((prev) => [
@@ -527,9 +751,37 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
       setIsTyping(true);
       schedule(() => {
         setActiveSubQuestion(null);
+        setActiveProductCard(null);
         setMessages((prev) => [...prev, buildMainMenuMessage()]);
         setIsTyping(false);
       }, 350);
+      return;
+    }
+
+    // Check active product card follow-up buttons (e.g. "הוסף להזמנה", "תאם הובלה")
+    if (activeProductCard) {
+      const lower = raw.toLowerCase();
+      const followUps =
+        activeProductCard.followUpButtons && activeProductCard.followUpButtons.length > 0
+          ? activeProductCard.followUpButtons
+          : DEFAULT_PRODUCT_CARD_AD700.followUpButtons;
+      const matchedFollowUp = followUps.find((fb) => {
+        const lbl = fb.label.toLowerCase();
+        if (lower === lbl || lower.includes(lbl) || lbl.includes(lower)) return true;
+        if (fb.action === 'add_to_order' && /הוסף|להזמנה|הזמן/.test(lower)) return true;
+        if (fb.action === 'schedule_delivery' && /הובלה|משאית|שריין|תאם/.test(lower)) return true;
+        return false;
+      });
+      if (matchedFollowUp) {
+        dispatchProductFollowUpClick(activeProductCard, matchedFollowUp);
+        return;
+      }
+    }
+
+    // Check product card triggers directly (e.g., "פלסטומר AD700", "ad700", "700", "תרמוקיר")
+    const matchedProductBtn = findMatchingProductCardButton(raw, menuConfig.routes);
+    if (matchedProductBtn) {
+      dispatchSubButtonClick(matchedProductBtn, raw);
       return;
     }
 
@@ -543,7 +795,7 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
         return (btn.triggers || []).some((t) => lower.includes(t.toLowerCase()));
       });
       if (matchedBtn) {
-        dispatchSubButtonClick(matchedBtn);
+        dispatchSubButtonClick(matchedBtn, raw);
         return;
       }
     }
@@ -573,7 +825,7 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
         {
           id: `n_free_${Date.now()}`,
           sender: 'noa',
-          text: 'קיבלתי! בסימולטור ניתן לשלוח ספרת מסלול (1–4), ללחוץ על כפתור מענה מהיר או להשיב *0️⃣* לחזרה לתפריט הראשי.',
+          text: 'קיבלתי! בסימולטור ניתן לשלוח ספרת מסלול (1–4), להקליד שם מוצר (כגון *פלסטומר AD700* או *תרמוקיר*), או להשיב *0️⃣* לחזרה לתפריט הראשי.',
           time: formatNowTime(),
         },
       ]);
@@ -581,10 +833,8 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
     }, 350);
   };
 
-  const productPreviewText = useMemo(
-    () => buildFormattedReplyPreview(menuConfig),
-    [menuConfig],
-  );
+  const previewCardSpec: NoaProductCardSpec =
+    primaryProductButton.productCard || DEFAULT_PRODUCT_CARD_AD700;
 
   return (
     <div className="sticky top-6 rounded-xl border border-slate-200 bg-white p-4 space-y-3">
@@ -595,14 +845,18 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
             סימולטור הדמיה אינטראקטיבי בזמן אמת
           </h2>
           <p className="text-[11px] text-slate-500">
-            לחצו על כפתורי המענה או הפעילו הדמיה אוטומטית מלאה למסלול 4️⃣
+            בדקו מסלולים, כרטיס מוצר AD700 וכפתורי מענה מהירים
           </p>
         </div>
 
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => setSimMode('interactive')}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setSimMode('interactive');
+            }}
             className={`rounded-md border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 ${
               simMode === 'interactive'
                 ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
@@ -613,13 +867,18 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
           </button>
           <button
             type="button"
-            onClick={() => setSimMode('product')}
-            className={`rounded-md border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 ${
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setSimMode('product');
+            }}
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 ${
               simMode === 'product'
-                ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                ? 'border-amber-500 bg-amber-50 text-amber-900'
                 : 'border-slate-200 bg-white text-slate-600'
             }`}
           >
+            <Package className="h-3 w-3" />
             כרטיס מוצר
           </button>
         </div>
@@ -664,7 +923,9 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={() => {
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
                   setKnownCustomer(true);
                   clearTimers();
                   setIsAutoPlaying(false);
@@ -679,7 +940,9 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
               </button>
               <button
                 type="button"
-                onClick={() => {
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
                   setKnownCustomer(false);
                   clearTimers();
                   setIsAutoPlaying(false);
@@ -695,14 +958,16 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
             </div>
           </div>
 
-          {/* Quick Jump Route Buttons */}
+          {/* Quick Jump Route & Product Card Buttons */}
           <div className="flex flex-wrap items-center gap-1.5 border-y border-slate-100 py-2">
             <span className="text-[11px] font-medium text-slate-500">קפיצה מהירה:</span>
             {menuConfig.routes.map((route) => (
               <button
                 key={route.key}
                 type="button"
-                onClick={() => {
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
                   clearTimers();
                   setIsAutoPlaying(false);
                   dispatchRouteSelection(route, route.key);
@@ -712,6 +977,20 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
                 {route.emoji} מסלול {route.key}
               </button>
             ))}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                clearTimers();
+                setIsAutoPlaying(false);
+                dispatchSubButtonClick(primaryProductButton, primaryProductButton.label);
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap shrink-0"
+            >
+              <Package className="h-3 w-3" />
+              כרטיס מוצר AD700
+            </button>
           </div>
         </>
       )}
@@ -734,7 +1013,7 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
             <div>
               <p className="text-xs font-semibold">נועה AI · ח. סבן חומרי בניין</p>
               <p className="text-[10px] text-emerald-100">
-                {isTyping ? 'מקלידה...' : 'מחוברת · סימולציית מסלולים בזמן אמת'}
+                {isTyping ? 'מקלידה...' : 'מחוברת · סימולציית מסלולים וכרטיס מוצר'}
               </p>
             </div>
           </div>
@@ -746,12 +1025,14 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
         </div>
 
         {simMode === 'product' ? (
-          <div className="min-h-[380px] p-3.5">
+          <div className="min-h-[430px] overflow-y-auto p-3.5 space-y-2.5">
             <div className="rounded-xl rounded-tr-none border border-slate-200/80 bg-white p-3 shadow-xs">
-              <div className="whitespace-pre-wrap text-[12px] leading-relaxed text-slate-800">
-                {renderInteractiveWhatsAppText(productPreviewText)}
-              </div>
-              <div className="mt-1.5 text-left font-mono text-[10px] text-slate-400 tabular-nums">
+              <ProductSpecCardView
+                card={previewCardSpec}
+                onZoom={setZoomedImage}
+                onClickFollowUp={(fb) => dispatchProductFollowUpClick(previewCardSpec, fb)}
+              />
+              <div className="mt-2 text-left font-mono text-[10px] text-slate-400 tabular-nums">
                 {formatNowTime()} ✓✓
               </div>
             </div>
@@ -777,25 +1058,37 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
                           : 'rounded-tr-none bg-white text-slate-800 border border-slate-200/80'
                       }`}
                     >
-                      {msg.images && msg.images.length > 0 && (
-                        <div
-                          className={`grid gap-1.5 ${
-                            msg.images.length > 1 ? 'grid-cols-2' : 'grid-cols-1'
-                          }`}
-                        >
-                          {msg.images.map((img, i) => (
-                            <SimImageTile
-                              key={`${msg.id}-img-${i}`}
-                              item={img}
-                              onZoom={setZoomedImage}
-                            />
-                          ))}
-                        </div>
-                      )}
+                      {msg.productCard ? (
+                        <ProductSpecCardView
+                          card={msg.productCard}
+                          onZoom={setZoomedImage}
+                          onClickFollowUp={(fb) =>
+                            dispatchProductFollowUpClick(msg.productCard!, fb)
+                          }
+                        />
+                      ) : (
+                        <>
+                          {msg.images && msg.images.length > 0 && (
+                            <div
+                              className={`grid gap-1.5 ${
+                                msg.images.length > 1 ? 'grid-cols-2' : 'grid-cols-1'
+                              }`}
+                            >
+                              {msg.images.map((img, i) => (
+                                <SimImageTile
+                                  key={`${msg.id}-img-${i}`}
+                                  item={img}
+                                  onZoom={setZoomedImage}
+                                />
+                              ))}
+                            </div>
+                          )}
 
-                      <div className="whitespace-pre-wrap break-words">
-                        {renderInteractiveWhatsAppText(msg.text)}
-                      </div>
+                          <div className="whitespace-pre-wrap break-words">
+                            {renderInteractiveWhatsAppText(msg.text)}
+                          </div>
+                        </>
+                      )}
 
                       <div className="text-left font-mono text-[10px] text-slate-400 tabular-nums">
                         {msg.time} {isCustomer ? '✓✓' : ''}
@@ -805,29 +1098,46 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
                     {/* Interactive Quick-Reply Buttons directly beneath Noa's bubble */}
                     {!isCustomer && msg.buttons && msg.buttons.length > 0 && (
                       <div className="mt-1.5 flex max-w-[94%] flex-wrap gap-1.5">
-                        {msg.buttons.map((b) => (
-                          <button
-                            key={`${msg.id}-${b.id}`}
-                            type="button"
-                            onClick={() => {
-                              clearTimers();
-                              setIsAutoPlaying(false);
-                              if (b.kind === 'route' && b.routeKey) {
-                                const targetRoute = menuConfig.routes.find(
-                                  (r) => r.key === b.routeKey,
-                                );
-                                if (targetRoute) {
-                                  dispatchRouteSelection(targetRoute, targetRoute.key);
+                        {msg.buttons.map((b) => {
+                          const isProdBtn =
+                            b.kind === 'sub_button' &&
+                            (b.buttonData?.kind === 'product_card' ||
+                              Boolean(b.buttonData?.productCard));
+                          return (
+                            <button
+                              key={`${msg.id}-${b.id}`}
+                              type="button"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                clearTimers();
+                                setIsAutoPlaying(false);
+                                if (b.kind === 'route' && b.routeKey) {
+                                  const targetRoute = menuConfig.routes.find(
+                                    (r) => r.key === b.routeKey,
+                                  );
+                                  if (targetRoute) {
+                                    dispatchRouteSelection(targetRoute, targetRoute.key);
+                                  }
+                                } else if (b.kind === 'sub_button' && b.buttonData) {
+                                  dispatchSubButtonClick(b.buttonData);
+                                } else if (b.kind === 'product_followup' && b.productFollowUp) {
+                                  dispatchProductFollowUpClick(
+                                    b.productFollowUp.card,
+                                    b.productFollowUp.btn,
+                                  );
                                 }
-                              } else if (b.kind === 'sub_button' && b.buttonData) {
-                                dispatchSubButtonClick(b.buttonData);
-                              }
-                            }}
-                            className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 shadow-2xs hover:bg-emerald-50 active:scale-[0.98] transition-all"
-                          >
-                            {b.label}
-                          </button>
-                        ))}
+                              }}
+                              className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold shadow-2xs active:scale-[0.98] transition-all ${
+                                isProdBtn
+                                  ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                                  : 'border-emerald-300 bg-white text-emerald-800 hover:bg-emerald-50'
+                              }`}
+                            >
+                              {b.label}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -854,7 +1164,7 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
                     handleSendTextInput(e);
                   }
                 }}
-                placeholder="הקלד 4, 0, כן, סניף החרש 10..."
+                placeholder="הקלד AD700, פלסטומר, תרמוקיר, 1, 4, 0..."
                 className="h-8 flex-1 rounded-full border border-slate-200 bg-white px-3 text-xs text-slate-800 focus:border-emerald-500 focus:outline-none"
               />
               <button
@@ -874,7 +1184,11 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
       {zoomedImage && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4"
-          onClick={() => setZoomedImage(null)}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setZoomedImage(null);
+          }}
         >
           <div
             className="relative max-w-lg w-full overflow-hidden rounded-xl bg-white shadow-xl"
@@ -884,7 +1198,11 @@ export const RouteInteractiveSimulator: React.FC<RouteInteractiveSimulatorProps>
               <span className="text-xs font-semibold text-slate-800">{zoomedImage.label}</span>
               <button
                 type="button"
-                onClick={() => setZoomedImage(null)}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setZoomedImage(null);
+                }}
                 className="rounded-md p-1 text-slate-500 hover:bg-slate-100"
               >
                 <X className="h-4 w-4" />

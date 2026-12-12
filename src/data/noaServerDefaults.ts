@@ -1,6 +1,9 @@
 import {
   NoaMenuConfig,
+  NoaMenuRoute,
+  NoaProductCardSpec,
   NoaServerConfig,
+  NoaSubRouteButton,
   NoaSubRouteQuestion,
 } from '../types/noaServer';
 
@@ -26,6 +29,190 @@ export const BRANCH_HATALMID_IMAGE_URL =
 export const WAZE_HAHARASH_URL = 'https://waze.com/ul?q=החרש%2010%20הוד%20השרון';
 
 export const WAZE_HATALMID_URL = 'https://waze.com/ul?q=התלמיד%206%20הוד%20השרון';
+
+export const PRODUCT_AD700_IMAGE_URL = '/images/plastomer-ad700.jpg';
+
+export const PRODUCT_AD700_PUBLIC_IMAGE_URL =
+  'https://wts-app-noa.vercel.app/images/plastomer-ad700.jpg';
+
+export const DEFAULT_PRODUCT_CARD_AD700: NoaProductCardSpec = {
+  sku: 'AD700',
+  name: 'פלסטומר AD700 (25 ק״ג)',
+  manufacturer: 'תרמוקיר (Termokir)',
+  usage:
+    'דבק צמנטי גמיש מאוד (אלסטי במיוחד) להדבקת פורצלן, קרמיקה, אבן טבעית ושיש בפנים ובחוץ (עמיד לחום עד 150°C)',
+  standard: 'ת״י 4004 · סיווג C2TE S2 (מתאים לת״י 1555 ו-2378, תו ירוק)',
+  consumption: 'כ-1.3 ק״ג למ״ר לכל 1 מ״מ עובי (שק 25 ק״ג מספיק לכ-3.5–4 מ״ר בעובי 5 מ״מ)',
+  packaging: 'שק 25 ק״ג (ניתן להזמין בבודדים או במשטח מלא)',
+  imageUrl: PRODUCT_AD700_IMAGE_URL,
+  followUpQuestion: 'האם להוסיף את המוצר להזמנה או לשריין הובלה?',
+  followUpButtons: [
+    {
+      id: 'prod_add_order',
+      label: '➕ הוסף להזמנה',
+      action: 'add_to_order',
+      replyText:
+        'מעולה ✅ הוספתי את *פלסטומר AD700 (שק 25 ק״ג)* לרשימת ההזמנה.\n\nכמה שקים תרצה להזמין ולאיזו כתובת אתר?',
+    },
+    {
+      id: 'prod_schedule_delivery',
+      label: '🚚 תאם הובלה',
+      action: 'schedule_delivery',
+      replyText:
+        '🚚 *תיאום הובלה — ח. סבן חומרי בניין:*\nכתוב לי כתובת אתר, כמות שקים ומועד מבוקש, או חייג ישירות לסידור: 077-2374865.\n\n👉 השב *0️⃣* לחזרה לתפריט הראשי.',
+    },
+    {
+      id: 'prod_main_menu',
+      label: '0️⃣ תפריט ראשי',
+      action: 'main_menu',
+    },
+  ],
+};
+
+export function buildProductCardReplyText(card: NoaProductCardSpec): string {
+  const lines = [
+    `🧱 *כרטיס מוצר: ${card.name || card.sku}*`,
+    '━━━━━━━━━━━━━━━━━━━━━━━━',
+    `• *מק״ט / מוצר:* ${[card.sku, card.name].filter(Boolean).join(' · ')}`,
+    card.manufacturer ? `• *יצרן:* ${card.manufacturer}` : '',
+    card.usage ? `• *שימוש:* ${card.usage}` : '',
+    card.standard ? `• *תקן:* ${card.standard}` : '',
+    card.consumption ? `• *צריכה משוערת:* ${card.consumption}` : '',
+    card.packaging ? `• *אריזה:* ${card.packaging}` : '',
+    '',
+    `👉 *${card.followUpQuestion || 'האם להוסיף את המוצר להזמנה או לשריין הובלה?'}*`,
+  ].filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''));
+  return lines.join('\n');
+}
+
+export function createProductCardSubButton(
+  overrides: Partial<NoaSubRouteButton> = {},
+): NoaSubRouteButton {
+  const card: NoaProductCardSpec = {
+    ...DEFAULT_PRODUCT_CARD_AD700,
+    ...(overrides.productCard || {}),
+    followUpButtons:
+      overrides.productCard?.followUpButtons && overrides.productCard.followUpButtons.length > 0
+        ? overrides.productCard.followUpButtons.map((b) => ({...b}))
+        : DEFAULT_PRODUCT_CARD_AD700.followUpButtons.map((b) => ({...b})),
+  };
+  const imgUrl = card.imageUrl || PRODUCT_AD700_IMAGE_URL;
+  return {
+    id: overrides.id || 'SUB_ROUTE_PRODUCT_AD700',
+    subRouteId: overrides.subRouteId || 'SUB_ROUTE_PRODUCT_AD700',
+    kind: 'product_card',
+    label: overrides.label || `🧱 כרטיס מוצר: ${card.name}`,
+    triggers: overrides.triggers || [
+      'פלסטומר AD700',
+      'פלסטומר',
+      'ad700',
+      'ad 700',
+      '700',
+      'תרמוקיר',
+      'כרטיס מוצר',
+      'מפרט טכני',
+      'מפרט',
+      'דבק גמיש',
+    ],
+    mediaCodes: overrides.mediaCodes || ['PRODUCT_AD700'],
+    imageUrls: overrides.imageUrls || [imgUrl],
+    media: overrides.media || [
+      {
+        id: (card.sku || 'ad700').toLowerCase(),
+        title: `${card.name} — ${card.manufacturer}`,
+        url: imgUrl,
+      },
+    ],
+    replyText: overrides.replyText || buildProductCardReplyText(card),
+    productCard: card,
+  };
+}
+
+export const SUB_ROUTE_PRODUCT_AD700: NoaSubRouteButton = createProductCardSubButton();
+
+export const DEFAULT_STAGE_1_SUB_QUESTIONS: NoaSubRouteQuestion[] = [
+  {
+    id: 'q_stage1_product_cards',
+    promptText: '🧱 רוצה לצפות במפרט טכני וכרטיס מוצר לפני ההזמנה, או להמשיך ישירות להזמנה?',
+    buttons: [
+      createProductCardSubButton(),
+      {
+        id: 'btn_stage1_delivery_today',
+        label: '🚚 תאם הובלה לאתר',
+        triggers: ['תאם הובלה', 'משאית', 'מנוף', 'אספקה'],
+        replyText:
+          '🚚 *תיאום הובלה לאתר:*\nכתוב לי כתובת אתר, סוג פריקה (מנוף/רגילה) ורשימת חומרים — או חייג לסידור: 077-2374865.\n\n👉 השב *0️⃣* לחזרה לתפריט הראשי.',
+      },
+    ],
+  },
+];
+
+export const DEFAULT_STAGE_2_SUB_QUESTIONS: NoaSubRouteQuestion[] = [
+  {
+    id: 'q_stage2_product_cards',
+    promptText: '🛠️ תרצה לראות כרטיס מוצר עם מפרט טכני מלא ותקן צריכה?',
+    buttons: [
+      createProductCardSubButton({
+        id: 'SUB_ROUTE_PRODUCT_AD700_S2',
+        subRouteId: 'SUB_ROUTE_PRODUCT_AD700',
+      }),
+      {
+        id: 'btn_stage2_advisor',
+        label: '📞 ייעוץ מקצועי מהסניף',
+        triggers: ['ייעוץ', 'נציג', 'מומחה', 'עזרה טכנית'],
+        replyText:
+          '📞 *ייעוץ מקצועי — ח. סבן חומרי בניין:*\nלשיחה מהירה עם ראמי: 050-8860896\nמשרד: 09-7602010\n\n👉 או כתוב לי את שלב העבודה ואמליץ על החומרים המתאימים.',
+      },
+    ],
+  },
+];
+
+export function findMatchingProductCardButton(
+  rawInput: string,
+  routes: NoaMenuRoute[],
+): NoaSubRouteButton | null {
+  const clean = String(rawInput || '').trim().toLowerCase();
+  if (!clean) return null;
+
+  const productButtons: NoaSubRouteButton[] = [];
+  for (const route of routes || []) {
+    for (const q of route.subQuestions || []) {
+      for (const btn of q.buttons || []) {
+        if (btn.kind === 'product_card' || btn.productCard) {
+          productButtons.push(btn);
+        }
+      }
+    }
+  }
+  if (productButtons.length === 0) {
+    productButtons.push(SUB_ROUTE_PRODUCT_AD700);
+  }
+
+  for (const btn of productButtons) {
+    const lbl = String(btn.label || '').toLowerCase();
+    const sku = String(btn.productCard?.sku || '').toLowerCase();
+    const name = String(btn.productCard?.name || '').toLowerCase();
+    const mfg = String(btn.productCard?.manufacturer || '').toLowerCase();
+    if (
+      (lbl && (clean === lbl || clean.includes(lbl))) ||
+      (sku && clean.includes(sku)) ||
+      (name && clean.includes(name)) ||
+      (mfg && clean.includes(mfg.split('(')[0].trim()))
+    ) {
+      return btn;
+    }
+    const triggerHit = (btn.triggers || []).some((t) => {
+      const tt = String(t || '').trim().toLowerCase();
+      if (!tt) return false;
+      if (/^\d{2,4}$/.test(tt)) {
+        return new RegExp(`(^|[^\\d])${tt}([^\\d]|$)`).test(clean);
+      }
+      return clean === tt || clean.includes(tt);
+    });
+    if (triggerHit) return btn;
+  }
+  return null;
+}
 
 export const SUB_ROUTE_BRANCHES_DELIVERY = {
   stage: 'MENU_STAGE_4',
@@ -236,6 +423,7 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
         stage: 'NEW_ORDER',
         autoReply:
           'מצוין 🏗️ *מסלול 1: הזמנה חדשה* — כתוב לי שם לקוח, כתובת האתר ורשימת החומרים.',
+        subQuestions: DEFAULT_STAGE_1_SUB_QUESTIONS,
       },
       {
         key: '2',
@@ -244,6 +432,7 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
         stage: 'ASSISTED_ORDER',
         autoReply:
           'בשמחה 🛠️ *מסלול 2: עזרה בהקמת הזמנה* — לאיזה שלב עבודה אתה צריך חומרים?',
+        subQuestions: DEFAULT_STAGE_2_SUB_QUESTIONS,
       },
       {
         key: '3',
@@ -357,6 +546,13 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
       url: 'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/112260.jpg',
       active: true,
       triggers: '112260',
+    },
+    {
+      code: 'PRODUCT_AD700',
+      eventType: 'כרטיס מוצר',
+      url: PRODUCT_AD700_IMAGE_URL,
+      active: true,
+      triggers: 'פלסטומר AD700, פלסטומר, ad700, 700, תרמוקיר, דבק גמיש',
     },
     {
       code: 'SUCCESS_MEETING',

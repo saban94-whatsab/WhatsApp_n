@@ -91,9 +91,30 @@ interface InboundProcessResult {
   reason?: string;
 }
 
+interface LiveProductCardFollowUpButton {
+  id: string;
+  label: string;
+  action: 'add_to_order' | 'schedule_delivery' | 'main_menu' | 'custom';
+  replyText?: string;
+}
+
+interface LiveProductCardSpec {
+  sku?: string;
+  name?: string;
+  manufacturer?: string;
+  usage?: string;
+  standard?: string;
+  consumption?: string;
+  packaging?: string;
+  imageUrl?: string;
+  followUpQuestion?: string;
+  followUpButtons?: LiveProductCardFollowUpButton[];
+}
+
 interface LiveSubRouteButton {
   id?: string;
   subRouteId?: string;
+  kind?: 'standard' | 'product_card';
   label?: string;
   buttonText?: string;
   replyText?: string;
@@ -101,6 +122,7 @@ interface LiveSubRouteButton {
   mediaCodes?: string[];
   imageUrls?: string[];
   media?: Array<{id?: string; title?: string; url?: string}>;
+  productCard?: LiveProductCardSpec;
 }
 
 interface LiveSubRouteQuestion {
@@ -289,6 +311,83 @@ const WAZE_HAHARASH_URL = 'https://waze.com/ul?q=החרש%2010%20הוד%20השר
 
 const WAZE_HATALMID_URL = 'https://waze.com/ul?q=התלמיד%206%20הוד%20השרון';
 
+const PRODUCT_AD700_PUBLIC_IMAGE_URL =
+  'https://wts-app-noa.vercel.app/images/plastomer-ad700.jpg';
+
+const DEFAULT_PRODUCT_CARD_AD700: LiveProductCardSpec = {
+  sku: 'AD700',
+  name: 'פלסטומר AD700 (25 ק״ג)',
+  manufacturer: 'תרמוקיר (Termokir)',
+  usage:
+    'דבק צמנטי גמיש מאוד (אלסטי במיוחד) להדבקת פורצלן, קרמיקה, אבן טבעית ושיש בפנים ובחוץ (עמיד לחום עד 150°C)',
+  standard: 'ת״י 4004 · סיווג C2TE S2 (מתאים לת״י 1555 ו-2378, תו ירוק)',
+  consumption: 'כ-1.3 ק״ג למ״ר לכל 1 מ״מ עובי (שק 25 ק״ג מספיק לכ-3.5–4 מ״ר בעובי 5 מ״מ)',
+  packaging: 'שק 25 ק״ג (ניתן להזמין בבודדים או במשטח מלא)',
+  imageUrl: PRODUCT_AD700_PUBLIC_IMAGE_URL,
+  followUpQuestion: 'האם להוסיף את המוצר להזמנה או לשריין הובלה?',
+  followUpButtons: [
+    {
+      id: 'prod_add_order',
+      label: '➕ הוסף להזמנה',
+      action: 'add_to_order',
+      replyText:
+        'מעולה ✅ הוספתי את *פלסטומר AD700 (שק 25 ק״ג)* לרשימת ההזמנה.\n\nכמה שקים תרצה להזמין ולאיזו כתובת אתר?',
+    },
+    {
+      id: 'prod_schedule_delivery',
+      label: '🚚 תאם הובלה',
+      action: 'schedule_delivery',
+      replyText:
+        '🚚 *תיאום הובלה — ח. סבן חומרי בניין:*\nכתוב לי כתובת אתר, כמות שקים ומועד מבוקש, או חייג ישירות לסידור: 077-2374865.\n\n👉 השב *0️⃣* לחזרה לתפריט הראשי.',
+    },
+    {
+      id: 'prod_main_menu',
+      label: '0️⃣ תפריט ראשי',
+      action: 'main_menu',
+    },
+  ],
+};
+
+function buildCloudProductCardCaption(card: LiveProductCardSpec): string {
+  const c = {...DEFAULT_PRODUCT_CARD_AD700, ...card};
+  return [
+    `🧱 *כרטיס מוצר: ${c.name || c.sku}*`,
+    '━━━━━━━━━━━━━━━━━━━━━━━━',
+    `• *מק״ט / מוצר:* ${[c.sku, c.name].filter(Boolean).join(' · ')}`,
+    c.manufacturer ? `• *יצרן:* ${c.manufacturer}` : '',
+    c.usage ? `• *שימוש:* ${c.usage}` : '',
+    c.standard ? `• *תקן:* ${c.standard}` : '',
+    c.consumption ? `• *צריכה משוערת:* ${c.consumption}` : '',
+    c.packaging ? `• *אריזה:* ${c.packaging}` : '',
+    '',
+    `👉 *${c.followUpQuestion || 'האם להוסיף את המוצר להזמנה או לשריין הובלה?'}*`,
+  ]
+    .filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''))
+    .join('\n');
+}
+
+const SUB_ROUTE_PRODUCT_AD700: LiveSubRouteButton = {
+  id: 'SUB_ROUTE_PRODUCT_AD700',
+  subRouteId: 'SUB_ROUTE_PRODUCT_AD700',
+  kind: 'product_card',
+  label: '🧱 כרטיס מוצר: פלסטומר AD700 (25 ק״ג)',
+  triggers: [
+    'פלסטומר AD700',
+    'פלסטומר',
+    'ad700',
+    'ad 700',
+    '700',
+    'תרמוקיר',
+    'כרטיס מוצר',
+    'מפרט טכני',
+  ],
+  mediaCodes: ['PRODUCT_AD700'],
+  imageUrls: [PRODUCT_AD700_PUBLIC_IMAGE_URL],
+  media: [{id: 'ad700', title: 'פלסטומר AD700 (25 ק״ג)', url: PRODUCT_AD700_PUBLIC_IMAGE_URL}],
+  replyText: buildCloudProductCardCaption(DEFAULT_PRODUCT_CARD_AD700),
+  productCard: DEFAULT_PRODUCT_CARD_AD700,
+};
+
 const SUB_ROUTE_BRANCHES_DELIVERY = {
   stage: 'MENU_STAGE_4',
   subRouteId: 'SUB_ROUTE_BRANCHES_DELIVERY',
@@ -408,6 +507,13 @@ const DEFAULT_ROUTES: LiveRouteConfig[] = [
     stage: 'NEW_ORDER',
     autoReply:
       'מצוין 🏗️ *מסלול 1: הזמנה חדשה*\n\nכתוב לי בבקשה:\n• שם לקוח / חברה\n• כתובת האתר\n• רשימת החומרים והכמויות',
+    subQuestions: [
+      {
+        id: 'q_stage1_product_cards',
+        promptText: '🧱 רוצה לצפות במפרט טכני וכרטיס מוצר לפני ההזמנה?',
+        buttons: [SUB_ROUTE_PRODUCT_AD700],
+      },
+    ],
   },
   {
     key: '2',
@@ -416,6 +522,13 @@ const DEFAULT_ROUTES: LiveRouteConfig[] = [
     stage: 'ASSISTED_ORDER',
     autoReply:
       'בשמחה 🛠️ *מסלול 2: עזרה בהקמת הזמנה*\n\nלאיזה שלב עבודה אתה צריך חומרים? (למשל: שלד, גבס, צבע, ריצוף...)',
+    subQuestions: [
+      {
+        id: 'q_stage2_product_cards',
+        promptText: '🛠️ תרצה לראות כרטיס מוצר עם מפרט טכני מלא ותקן צריכה?',
+        buttons: [SUB_ROUTE_PRODUCT_AD700],
+      },
+    ],
   },
   {
     key: '3',
@@ -1605,8 +1718,9 @@ function resolveCloudSubButtonMatch(
         ) {
           return {button: btn, stage: rStage, routeKey: String(route.key || '4')};
         }
-        // Only match short generic words ("כן", "לא") when customer is inside this route's stage
-        const inStage = Boolean(currentStage && currentStage === rStage);
+        // Product card triggers match globally across any stage (e.g. "פלסטומר AD700", "ad700", "700", "תרמוקיר")
+        const isProductCardBtn = btn.kind === 'product_card' || Boolean(btn.productCard);
+        const inStage = isProductCardBtn || Boolean(currentStage && currentStage === rStage);
         const lbl = String(btn.label || btn.buttonText || '').toLowerCase().trim();
         if (lbl && (lower === lbl || (inStage && (lower.includes(lbl) || lbl.includes(lower))))) {
           return {button: btn, stage: rStage, routeKey: String(route.key || '4')};
@@ -1614,7 +1728,11 @@ function resolveCloudSubButtonMatch(
         if (inStage) {
           const hit = (btn.triggers || []).some((t) => {
             const tt = String(t || '').toLowerCase().trim();
-            return tt && (lower === tt || lower.includes(tt));
+            if (!tt) return false;
+            if (/^\d{2,4}$/.test(tt)) {
+              return new RegExp(`(^|[^\\d])${tt}([^\\d]|$)`).test(lower);
+            }
+            return lower === tt || lower.includes(tt);
           });
           if (hit) {
             return {button: btn, stage: rStage, routeKey: String(route.key || '4')};
@@ -1626,26 +1744,85 @@ function resolveCloudSubButtonMatch(
   return null;
 }
 
+function resolveCloudPublicImageUrl(raw?: string): string {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  if (clean.startsWith('/')) {
+    return `https://wts-app-noa.vercel.app${clean}`;
+  }
+  return clean;
+}
+
 function resolveCloudSubButtonImageUrls(btn: LiveSubRouteButton): string[] {
   const urls: string[] = [];
   const seen = new Set<string>();
   const push = (u?: string) => {
-    const clean = String(u || '').trim();
+    const clean = resolveCloudPublicImageUrl(u);
     if (!clean || seen.has(clean)) return;
     seen.add(clean);
     urls.push(clean);
   };
+  if (btn.productCard?.imageUrl) {
+    push(btn.productCard.imageUrl);
+  }
   for (const m of btn.media || []) {
     if (m?.url) push(m.url);
   }
   for (const code of btn.mediaCodes || []) {
     if (code === 'BRANCH_HAHARASH') push(BRANCH_HAHARASH_IMAGE_URL);
     else if (code === 'BRANCH_HATALMID') push(BRANCH_HATALMID_IMAGE_URL);
+    else if (code === 'PRODUCT_AD700') push(PRODUCT_AD700_PUBLIC_IMAGE_URL);
   }
   for (const u of btn.imageUrls || []) {
     push(u);
   }
   return urls;
+}
+
+async function sendCloudProductCardFollowUpButtons(
+  from: string,
+  card: LiveProductCardSpec,
+  extraBlocked: string[] = [],
+): Promise<void> {
+  const token = process.env.WHATSAPP_ACCESS_TOKEN;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  if (!token || !phoneNumberId || isBlockedPhone(from, extraBlocked)) return;
+
+  const followUps =
+    card.followUpButtons && card.followUpButtons.length > 0
+      ? card.followUpButtons.slice(0, 3)
+      : DEFAULT_PRODUCT_CARD_AD700.followUpButtons!.slice(0, 3);
+  const bodyText = card.followUpQuestion || 'האם להוסיף את המוצר להזמנה או לשריין הובלה?';
+
+  try {
+    await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        to: from,
+        type: 'interactive',
+        interactive: {
+          type: 'button',
+          body: {text: bodyText.slice(0, 1024)},
+          action: {
+            buttons: followUps.map((fb) => ({
+              type: 'reply',
+              reply: {
+                id: `prodfu_${fb.action}_${fb.id}`,
+                title: String(fb.label || 'המשך').slice(0, 20),
+              },
+            })),
+          },
+        },
+      }),
+    });
+  } catch {
+    // Follow-up buttons are best-effort; caption already asks the question
+  }
 }
 
 async function sendCloudSubQuestionPrompt(
@@ -1721,19 +1898,53 @@ async function handleButtonClick(
     return {sent: false, previewText: '', messageType: 'text'};
   }
 
-  // Check interactive sub-route button first (e.g. subbtn_4_btn_branches_all)
+  // Check product card follow-up interactive button clicks
+  if (buttonId.startsWith('prodfu_')) {
+    if (buttonId.startsWith('prodfu_main_menu_')) {
+      return sendNoaWelcomeMenu(from, customerName, liveConfig, extraBlocked);
+    }
+    if (buttonId.startsWith('prodfu_add_order_')) {
+      return sendCloudText(
+        from,
+        'מעולה ✅ הוספתי את *פלסטומר AD700 (שק 25 ק״ג)* לרשימת ההזמנה.\n\nכמה שקים תרצה להזמין ולאיזו כתובת אתר?',
+        extraBlocked,
+        'NEW_ORDER',
+      );
+    }
+    if (buttonId.startsWith('prodfu_schedule_delivery_')) {
+      return sendCloudText(
+        from,
+        '🚚 *תיאום הובלה — ח. סבן חומרי בניין:*\nכתוב לי כתובת אתר, כמות שקים ומועד מבוקש, או חייג ישירות לסידור: 077-2374865.\n\n👉 השב *0️⃣* לחזרה לתפריט הראשי.',
+        extraBlocked,
+        'NEW_ORDER',
+      );
+    }
+  }
+
+  // Check interactive sub-route button first (e.g. subbtn_4_btn_branches_all or product card)
   const subBtnHit = resolveCloudSubButtonMatch(buttonId, liveConfig, MENU_STAGE_4.id);
   if (subBtnHit) {
-    const replyText = subBtnHit.button.replyText || subBtnHit.button.label || '';
+    const isProdCard =
+      subBtnHit.button.kind === 'product_card' || Boolean(subBtnHit.button.productCard);
+    const replyText = isProdCard
+      ? buildCloudProductCardCaption(subBtnHit.button.productCard || DEFAULT_PRODUCT_CARD_AD700)
+      : subBtnHit.button.replyText || subBtnHit.button.label || '';
     const imgUrls = resolveCloudSubButtonImageUrls(subBtnHit.button);
     if (imgUrls.length > 0) {
       const firstRes = await sendCloudImageWithCaption(from, {
         candidates: [imgUrls[0]],
         caption: replyText,
-        productLabel: subBtnHit.button.label || 'סניפי ח. סבן',
+        productLabel: subBtnHit.button.productCard?.name || subBtnHit.button.label || 'סניפי ח. סבן',
         extraBlocked,
-        nextStage: subBtnHit.stage,
+        nextStage: isProdCard ? 'PRODUCT_CARD' : subBtnHit.stage,
       });
+      if (isProdCard && firstRes.sent) {
+        await sendCloudProductCardFollowUpButtons(
+          from,
+          subBtnHit.button.productCard || DEFAULT_PRODUCT_CARD_AD700,
+          extraBlocked,
+        );
+      }
       for (let i = 1; i < imgUrls.length; i++) {
         const lbl = imgUrls[i].includes('talmed')
           ? 'סניף התלמיד 6, הוד השרון'
@@ -1750,7 +1961,20 @@ async function handleButtonClick(
       }
       return firstRes;
     }
-    return sendCloudText(from, replyText, extraBlocked, subBtnHit.stage);
+    const textRes = await sendCloudText(
+      from,
+      replyText,
+      extraBlocked,
+      isProdCard ? 'PRODUCT_CARD' : subBtnHit.stage,
+    );
+    if (isProdCard && textRes.sent) {
+      await sendCloudProductCardFollowUpButtons(
+        from,
+        subBtnHit.button.productCard || DEFAULT_PRODUCT_CARD_AD700,
+        extraBlocked,
+      );
+    }
+    return textRes;
   }
 
   const matched = resolveRouteMatch(buttonId, liveConfig);

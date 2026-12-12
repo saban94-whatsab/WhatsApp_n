@@ -238,6 +238,78 @@ const WAZE_HAHARASH_URL = 'https://waze.com/ul?q=החרש%2010%20הוד%20השר
 
 const WAZE_HATALMID_URL = 'https://waze.com/ul?q=התלמיד%206%20הוד%20השרון';
 
+const PRODUCT_AD700_PUBLIC_IMAGE_URL =
+  'https://wts-app-noa.vercel.app/images/plastomer-ad700.jpg';
+
+function resolveServerPublicMediaUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return '';
+  if (clean.startsWith('/')) {
+    const base = String(process.env.NOA_CANVAS_PUBLIC_URL || 'https://wts-app-noa.vercel.app').replace(/\\/+$/, '');
+    return base + clean;
+  }
+  return toDirectMediaUrl(clean);
+}
+
+const DEFAULT_PRODUCT_CARD_AD700 = {
+  sku: 'AD700',
+  name: 'פלסטומר AD700 (25 ק״ג)',
+  manufacturer: 'תרמוקיר (Termokir)',
+  usage: 'דבק צמנטי גמיש מאוד (אלסטי במיוחד) להדבקת פורצלן, קרמיקה, אבן טבעית ושיש בפנים ובחוץ (עמיד לחום עד 150°C)',
+  standard: 'ת״י 4004 · סיווג C2TE S2 (מתאים לת״י 1555 ו-2378, תו ירוק)',
+  consumption: 'כ-1.3 ק״ג למ״ר לכל 1 מ״מ עובי (שק 25 ק״ג מספיק לכ-3.5–4 מ״ר בעובי 5 מ״מ)',
+  packaging: 'שק 25 ק״ג (ניתן להזמין בבודדים או במשטח מלא)',
+  imageUrl: PRODUCT_AD700_PUBLIC_IMAGE_URL,
+  followUpQuestion: 'האם להוסיף את המוצר להזמנה או לשריין הובלה?',
+  followUpButtons: [
+    {
+      id: 'prod_add_order',
+      label: '➕ הוסף להזמנה',
+      action: 'add_to_order',
+      replyText: 'מעולה ✅ הוספתי את *פלסטומר AD700 (שק 25 ק״ג)* לרשימת ההזמנה.\\n\\nכמה שקים תרצה להזמין ולאיזו כתובת אתר?'
+    },
+    {
+      id: 'prod_schedule_delivery',
+      label: '🚚 תאם הובלה',
+      action: 'schedule_delivery',
+      replyText: '🚚 *תיאום הובלה — ח. סבן חומרי בניין:*\\nכתוב לי כתובת אתר, כמות שקים ומועד מבוקש, או חייג ישירות לסידור: 077-2374865.\\n\\n👉 השב *0️⃣* לחזרה לתפריט הראשי.'
+    },
+    {
+      id: 'prod_main_menu',
+      label: '0️⃣ תפריט ראשי',
+      action: 'main_menu'
+    }
+  ]
+};
+
+function buildProductCardCaption(card, includeOptions = true) {
+  const c = { ...DEFAULT_PRODUCT_CARD_AD700, ...(card || {}) };
+  const followUps = Array.isArray(c.followUpButtons) && c.followUpButtons.length > 0
+    ? c.followUpButtons
+    : DEFAULT_PRODUCT_CARD_AD700.followUpButtons;
+  const lines = [
+    \`🧱 *כרטיס מוצר: \${c.name || c.sku}*\`,
+    '━━━━━━━━━━━━━━━━━━━━━━━━',
+    \`• *מק״ט / מוצר:* \${[c.sku, c.name].filter(Boolean).join(' · ')}\`,
+    c.manufacturer ? \`• *יצרן:* \${c.manufacturer}\` : '',
+    c.usage ? \`• *שימוש:* \${c.usage}\` : '',
+    c.standard ? \`• *תקן:* \${c.standard}\` : '',
+    c.consumption ? \`• *צריכה משוערת:* \${c.consumption}\` : '',
+    c.packaging ? \`• *אריזה:* \${c.packaging}\` : '',
+    '',
+    \`👉 *\${c.followUpQuestion || 'האם להוסיף את המוצר להזמנה או לשריין הובלה?'}*\`
+  ].filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''));
+
+  if (includeOptions && followUps.length > 0) {
+    lines.push('');
+    followUps.forEach((fb, idx) => {
+      const prefix = fb.action === 'main_menu' ? '0' : String(idx + 1);
+      lines.push(\`\${prefix}. \${fb.label}\`);
+    });
+  }
+  return lines.join('\\n');
+}
+
 const SUB_ROUTE_BRANCHES_DELIVERY = {
   stage: 'MENU_STAGE_4',
   subRouteId: 'SUB_ROUTE_BRANCHES_DELIVERY',
@@ -422,15 +494,110 @@ function matchSubQuestionButton(rawInput, subQ, selectedId = '') {
   return null;
 }
 
+const pendingProductCardFollowUps = new Map();
+
+function findMatchingProductCardButton(rawInput) {
+  const clean = String(rawInput || '').trim().toLowerCase();
+  if (!clean) return null;
+  const routes = Array.isArray(LIVE_CONFIG.menuConfig?.routes) ? LIVE_CONFIG.menuConfig.routes : [];
+  const productButtons = [];
+  for (const route of routes) {
+    for (const q of Array.isArray(route?.subQuestions) ? route.subQuestions : []) {
+      for (const btn of Array.isArray(q?.buttons) ? q.buttons : []) {
+        if (btn && (btn.kind === 'product_card' || btn.productCard)) {
+          productButtons.push(btn);
+        }
+      }
+    }
+  }
+  if (productButtons.length === 0) {
+    productButtons.push({
+      id: 'SUB_ROUTE_PRODUCT_AD700',
+      subRouteId: 'SUB_ROUTE_PRODUCT_AD700',
+      kind: 'product_card',
+      label: '🧱 כרטיס מוצר: פלסטומר AD700 (25 ק״ג)',
+      triggers: ['פלסטומר AD700', 'פלסטומר', 'ad700', 'ad 700', '700', 'תרמוקיר', 'כרטיס מוצר', 'מפרט טכני'],
+      mediaCodes: ['PRODUCT_AD700'],
+      imageUrls: [PRODUCT_AD700_PUBLIC_IMAGE_URL],
+      replyText: buildProductCardCaption(DEFAULT_PRODUCT_CARD_AD700, true),
+      productCard: DEFAULT_PRODUCT_CARD_AD700
+    });
+  }
+
+  for (const btn of productButtons) {
+    const lbl = String(btn.label || '').toLowerCase();
+    const sku = String(btn.productCard?.sku || '').toLowerCase();
+    const name = String(btn.productCard?.name || '').toLowerCase();
+    const mfg = String(btn.productCard?.manufacturer || '').toLowerCase().split('(')[0].trim();
+    if (
+      (lbl && (clean === lbl || clean.includes(lbl))) ||
+      (sku && clean.includes(sku)) ||
+      (name && clean.includes(name)) ||
+      (mfg && mfg.length >= 3 && clean.includes(mfg))
+    ) {
+      return btn;
+    }
+    const triggers = Array.isArray(btn.triggers) ? btn.triggers : [];
+    const hit = triggers.some((t) => {
+      const tt = String(t || '').trim().toLowerCase();
+      if (!tt) return false;
+      if (/^\\d{2,4}$/.test(tt)) {
+        return new RegExp(\`(^|[^\\\\d])\${tt}([^\\\\d]|$)\`).test(clean);
+      }
+      return clean === tt || clean.includes(tt);
+    });
+    if (hit) return btn;
+  }
+  return null;
+}
+
+function matchProductCardFollowUp(rawInput, card, selectedId = '') {
+  const followUps = Array.isArray(card?.followUpButtons) && card.followUpButtons.length > 0
+    ? card.followUpButtons
+    : DEFAULT_PRODUCT_CARD_AD700.followUpButtons;
+  const sel = String(selectedId || '').trim();
+  if (sel) {
+    const byId = followUps.find((fb) => fb.id === sel || sel.endsWith(':' + fb.id));
+    if (byId) return byId;
+  }
+  const clean = String(rawInput || '').trim();
+  if (!clean) return null;
+  const lower = clean.toLowerCase();
+  const noKeycap = lower.replace(/[\\uFE0F\\u20E3]/g, '').trim();
+  if (noKeycap === '1') return followUps.find((fb) => fb.action === 'add_to_order') || followUps[0] || null;
+  if (noKeycap === '2') return followUps.find((fb) => fb.action === 'schedule_delivery') || followUps[1] || null;
+  if (noKeycap === '0') return followUps.find((fb) => fb.action === 'main_menu') || null;
+  for (const fb of followUps) {
+    const lbl = String(fb.label || '').toLowerCase();
+    if (lbl && (lower === lbl || lower.includes(lbl) || lbl.includes(lower))) return fb;
+    if (fb.action === 'add_to_order' && /הוסף|להזמנה|הזמן/i.test(lower)) return fb;
+    if (fb.action === 'schedule_delivery' && /הובלה|תאם|שריין|משאית/i.test(lower)) return fb;
+  }
+  return null;
+}
+
 function resolveSubButtonMediaCandidates(btn) {
   const candidates = [];
   const seen = new Set();
   const pushUrl = (rawUrl, source, label) => {
-    const direct = toDirectMediaUrl(rawUrl);
+    const rawStr = String(rawUrl || '').trim();
+    if (!rawStr) return;
+    if (rawStr.startsWith('/')) {
+      const localPath = path.join(__dirname, 'public', rawStr.replace(/^\\/+/, ''));
+      if (fs.existsSync(localPath) && !seen.has('file:' + localPath)) {
+        seen.add('file:' + localPath);
+        candidates.push({ type: 'file', value: localPath, source: source + '_local', label });
+      }
+    }
+    const direct = resolveServerPublicMediaUrl(rawStr);
     if (!direct || seen.has(direct)) return;
     seen.add(direct);
     candidates.push({ type: 'url', value: direct, source, label });
   };
+
+  if (btn?.productCard?.imageUrl) {
+    pushUrl(btn.productCard.imageUrl, 'product_card_img', btn.productCard.name || btn.productCard.sku || 'כרטיס מוצר');
+  }
 
   for (const mediaItem of Array.isArray(btn?.media) ? btn.media : []) {
     if (mediaItem?.url) {
@@ -444,12 +611,20 @@ function resolveSubButtonMediaCandidates(btn) {
       pushUrl(
         fromPool,
         'sub_btn_' + code,
-        code === 'BRANCH_HAHARASH' ? 'סניף החרש 10' : code === 'BRANCH_HATALMID' ? 'סניף התלמיד 6' : code
+        code === 'BRANCH_HAHARASH'
+          ? 'סניף החרש 10'
+          : code === 'BRANCH_HATALMID'
+            ? 'סניף התלמיד 6'
+            : code === 'PRODUCT_AD700'
+              ? 'פלסטומר AD700 (25 ק״ג)'
+              : code
       );
     } else if (code === 'BRANCH_HAHARASH') {
       pushUrl(BRANCH_HAHARASH_IMAGE_URL, 'sub_btn_harash', 'סניף החרש 10');
     } else if (code === 'BRANCH_HATALMID') {
       pushUrl(BRANCH_HATALMID_IMAGE_URL, 'sub_btn_talmid', 'סניף התלמיד 6');
+    } else if (code === 'PRODUCT_AD700') {
+      pushUrl(PRODUCT_AD700_PUBLIC_IMAGE_URL, 'sub_btn_ad700', 'פלסטומר AD700 (25 ק״ג)');
     }
   }
 
@@ -458,13 +633,83 @@ function resolveSubButtonMediaCandidates(btn) {
       ? 'סניף החרש 10'
       : String(rawUrl).includes('talmed')
         ? 'סניף התלמיד 6'
-        : btn?.label || 'מדיה';
+        : String(rawUrl).includes('ad700')
+          ? 'פלסטומר AD700 (25 ק״ג)'
+          : btn?.label || 'מדיה';
     pushUrl(rawUrl, 'sub_btn_url', lbl);
   }
   return candidates;
 }
 
+async function sendProductCardViaChatAsNoa(chatId, btnOrCard, originalMsg = null) {
+  if (isTargetBlockedBySafety(chatId)) {
+    console.log('🔇 [חסימת בטיחות]: נמנע משלוח כרטיס מוצר אל ' + chatId);
+    return { ok: false, blocked: true, sentAsImage: false };
+  }
+  const btn = btnOrCard?.productCard ? btnOrCard : { productCard: btnOrCard, label: btnOrCard?.name || 'כרטיס מוצר' };
+  const card = { ...DEFAULT_PRODUCT_CARD_AD700, ...(btn.productCard || {}) };
+  const caption = buildProductCardCaption(card, true);
+  const mediaCandidates = resolveSubButtonMediaCandidates(btn);
+  if (mediaCandidates.length === 0) {
+    mediaCandidates.push({ type: 'url', value: PRODUCT_AD700_PUBLIC_IMAGE_URL, source: 'default_ad700', label: card.name });
+  }
+
+  pendingProductCardFollowUps.set(chatId, { card, ts: Date.now() });
+
+  // שלב ייעודי לתמיכת @lid (כגון 140901368230048@lid):
+  // שליפת אובייקט הצ'אט דרך client.getChatById(chatId) ושליחת MessageMedia + caption דרך chat.sendMessage
+  if (clientNoa) {
+    const loaded = await loadVerifiedImageMedia(mediaCandidates, {
+      filenameHint: card.sku || 'saban_product'
+    });
+    if (loaded.ok && loaded.media) {
+      registerNoaOutgoingMessage(caption);
+      if (typeof clientNoa.getChatById === 'function') {
+        try {
+          const chat = await clientNoa.getChatById(chatId);
+          const resolvedJid = chat?.id?._serialized || chatId;
+          if (chat && !isTargetBlockedBySafety(resolvedJid) && typeof chat.sendMessage === 'function') {
+            const sent = await chat.sendMessage(loaded.media, { caption, sendSeen: false });
+            console.log(\`🧱📷 [כרטיס מוצר | getChatById->chat.sendMessage] אל \${resolvedJid} | \${card.name} (\${loaded.mimetype})\`);
+            return {
+              ok: true,
+              sentAsImage: true,
+              mimetype: loaded.mimetype,
+              caption,
+              resolvedJid,
+              via: 'getChatById:chat.sendMessage',
+              sent
+            };
+          }
+        } catch (lidErr) {
+          console.warn('⚠️ [כרטיס מוצר] getChatById ישיר נכשל עבור ' + chatId + ', עובר ל-deliverWhatsAppContent:', lidErr?.message || lidErr);
+        }
+      }
+
+      const delivered = await deliverWhatsAppContent(chatId, loaded.media, { caption, originalMsg });
+      if (!delivered.blocked) {
+        console.log(\`🧱📷 [כרטיס מוצר | \${delivered.via}] אל \${delivered.resolvedJid} | \${card.name} (\${loaded.mimetype})\`);
+        return {
+          ok: true,
+          sentAsImage: true,
+          mimetype: loaded.mimetype,
+          caption,
+          resolvedJid: delivered.resolvedJid,
+          via: delivered.via,
+          sent: delivered.sent
+        };
+      }
+    }
+  }
+
+  const sentText = await sendAsNoa(chatId, caption, originalMsg);
+  return { ok: true, sentAsImage: false, caption, resolvedJid: chatId, via: 'sendAsNoa', sent: sentText };
+}
+
 async function sendSubButtonResponseAsNoa(chatId, btn, originalMsg) {
+  if (btn?.kind === 'product_card' || btn?.productCard) {
+    return sendProductCardViaChatAsNoa(chatId, btn, originalMsg);
+  }
   const replyText = String(btn?.replyText || btn?.label || '').trim();
   const mediaList = resolveSubButtonMediaCandidates(btn);
   if (mediaList.length === 0) {
@@ -3324,14 +3569,38 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
 
     if (/^(0|0️⃣|תפריט|התחל|התחלה|חזור|חזרה|ראשי|שלום|היי|הי|אהלן|בוקר טוב|צהריים טובים|ערב טוב|סבן)$/i.test(cleanMenuNoKeycap)) {
       pendingSubQuestions.delete(msg.from);
+      pendingProductCardFollowUps.delete(msg.from);
       await sendMenuWithImage(msg.from, profile, msg);
       commitTurn(buildDesignedMenuText(profile), 'ROOT', 'MENU');
       return;
     }
 
+    const interactiveSelectedId = msg.selectedButtonId || msg.selectedRowId || '';
+
+    // 0. Check active product-card follow-up buttons (➕ הוסף להזמנה / 🚚 תאם הובלה / 0️⃣ תפריט ראשי)
+    const activeProductFollowUp = pendingProductCardFollowUps.get(msg.from);
+    if (activeProductFollowUp && activeProductFollowUp.card && Date.now() - activeProductFollowUp.ts < 30 * 60 * 1000) {
+      const matchedFollowUp = matchProductCardFollowUp(text, activeProductFollowUp.card, interactiveSelectedId);
+      if (matchedFollowUp) {
+        pendingProductCardFollowUps.delete(msg.from);
+        if (matchedFollowUp.action === 'main_menu') {
+          pendingSubQuestions.delete(msg.from);
+          await sendMenuWithImage(msg.from, profile, msg);
+          commitTurn(buildDesignedMenuText(profile), 'ROOT', 'MENU');
+          return;
+        }
+        const fuReply = matchedFollowUp.replyText ||
+          (matchedFollowUp.action === 'add_to_order'
+            ? \`מעולה ✅ הוספתי את *\${activeProductFollowUp.card.name}* לרשימת ההזמנה.\\n\\nכמה שקים תרצה להזמין ולאיזו כתובת אתר?\`
+            : \`🚚 *תיאום הובלה עבור \${activeProductFollowUp.card.name}:*\\nכתוב לי כתובת אתר וכמות, או חייג לסידור: 077-2374865.\`);
+        await sendAsNoa(msg.from, fuReply, msg);
+        commitTurn(fuReply, matchedFollowUp.action === 'add_to_order' ? 'NEW_ORDER' : currentStage, 'PRODUCT_CARD_FOLLOWUP');
+        return;
+      }
+    }
+
     // 1. Check active interactive sub-question (quick reply button click or text reply)
     const activePending = pendingSubQuestions.get(msg.from);
-    const interactiveSelectedId = msg.selectedButtonId || msg.selectedRowId || '';
     if (activePending && activePending.question && Date.now() - activePending.ts < 30 * 60 * 1000) {
       const matchedSubBtn = matchSubQuestionButton(text, activePending.question, interactiveSelectedId);
       if (matchedSubBtn) {
@@ -3339,6 +3608,14 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
         commitTurn(sentSub?.caption || matchedSubBtn.replyText, activePending.stage || currentStage, 'SUB_ROUTE_BUTTON');
         return;
       }
+    }
+
+    // 1b. Direct product card query in chat (e.g., "פלסטומר AD700", "ad700", "700", "תרמוקיר")
+    const matchedProductBtn = findMatchingProductCardButton(text);
+    if (matchedProductBtn) {
+      const sentCard = await sendProductCardViaChatAsNoa(msg.from, matchedProductBtn, msg);
+      commitTurn(sentCard?.caption || matchedProductBtn.replyText, 'PRODUCT_CARD', 'PRODUCT_CARD');
+      return;
     }
 
     const stage4Match = handleStage4AndZero(text, {
@@ -3891,10 +4168,10 @@ app.get('/api/ituran', async (_req, res) => {
 
 app.post('/api/send', async (req, res) => {
   try {
-    const { jid, phone, to, text, imageUrl, caption, productLabel } = req.body || {};
+    const { jid, phone, to, text, imageUrl, caption, productLabel, productCard } = req.body || {};
     const rawTarget = String(jid || phone || to || '').trim();
     const finalCaption = String(caption || text || '').trim();
-    if (!rawTarget || (!finalCaption && !imageUrl)) {
+    if (!rawTarget || (!finalCaption && !imageUrl && !productCard)) {
       return res.status(400).json({ ok: false, error: 'missing_jid_or_text' });
     }
     if (!clientNoa || !isNoaReady) {
@@ -3911,9 +4188,17 @@ app.post('/api/send', async (req, res) => {
     let deliveryMethod = 'sendAsNoa';
     let sentAsImage = false;
 
-    if (imageUrl) {
+    if (productCard && typeof productCard === 'object') {
+      const sentCard = await sendProductCardViaChatAsNoa(rawTarget, productCard);
+      if (sentCard?.blocked) {
+        return res.status(403).json({ ok: false, error: 'blocked_by_safety_policy' });
+      }
+      sentAsImage = Boolean(sentCard?.sentAsImage);
+      resolvedJid = sentCard?.resolvedJid || resolvedJid;
+      deliveryMethod = sentCard?.via || 'getChatById:chat.sendMessage';
+    } else if (imageUrl) {
       const sentRes = await sendImageWithCaptionAsNoa(rawTarget, {
-        candidates: [{ type: 'url', value: toDirectMediaUrl(String(imageUrl)), source: 'api_send' }],
+        candidates: [{ type: 'url', value: resolveServerPublicMediaUrl(String(imageUrl)), source: 'api_send' }],
         caption: finalCaption,
         productLabel: String(productLabel || 'מוצר')
       });

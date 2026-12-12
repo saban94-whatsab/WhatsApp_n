@@ -121,6 +121,12 @@ export function subscribeNoaServerConfig(
         DEFAULT_NOA_SERVER_CONFIG.tasks,
       );
 
+      const defaultStage1Route = DEFAULT_NOA_SERVER_CONFIG.menuConfig.routes.find(
+        (r) => r.key === '1' || r.stage === 'NEW_ORDER',
+      );
+      const defaultStage2Route = DEFAULT_NOA_SERVER_CONFIG.menuConfig.routes.find(
+        (r) => r.key === '2' || r.stage === 'ASSISTED_ORDER',
+      );
       const defaultStage4Route = DEFAULT_NOA_SERVER_CONFIG.menuConfig.routes.find(
         (r) => r.key === '4' || r.stage === 'STAGE_4',
       );
@@ -133,9 +139,25 @@ export function subscribeNoaServerConfig(
       const hydratedRoutesBase =
         !hasStage4 && defaultStage4Route ? [...rawRoutes, defaultStage4Route] : rawRoutes;
       const hydratedRoutes = hydratedRoutesBase.map((route) => {
-        const isStage4 = String(route.key || '').trim() === '4' || route.stage === 'STAGE_4';
-        if (!isStage4) return route;
+        const routeKey = String(route.key || '').trim();
         const existingSubQs = Array.isArray(route.subQuestions) ? route.subQuestions : [];
+
+        // Hydrate Route 1 & Route 2 product card sub-questions if not yet configured
+        if ((routeKey === '1' || route.stage === 'NEW_ORDER') && existingSubQs.length === 0) {
+          return {
+            ...route,
+            subQuestions: defaultStage1Route?.subQuestions || [],
+          };
+        }
+        if ((routeKey === '2' || route.stage === 'ASSISTED_ORDER') && existingSubQs.length === 0) {
+          return {
+            ...route,
+            subQuestions: defaultStage2Route?.subQuestions || [],
+          };
+        }
+
+        const isStage4 = routeKey === '4' || route.stage === 'STAGE_4';
+        if (!isStage4) return route;
         const hasDeliverySubRoute = existingSubQs.some((q) =>
           (q.buttons || []).some(
             (b) =>
@@ -174,13 +196,19 @@ export function subscribeNoaServerConfig(
       const defaultStage4Media = DEFAULT_NOA_SERVER_CONFIG.mediaPool.find(
         (m) => m.code === 'MENU_STAGE_4',
       );
+      const defaultAd700Media = DEFAULT_NOA_SERVER_CONFIG.mediaPool.find(
+        (m) => m.code === 'PRODUCT_AD700',
+      );
       const rawMedia = Array.isArray(parsedMedia)
         ? parsedMedia
         : DEFAULT_NOA_SERVER_CONFIG.mediaPool;
-      const hydratedMedia =
+      let hydratedMedia =
         defaultStage4Media && !rawMedia.some((m) => m.code === 'MENU_STAGE_4')
           ? [...rawMedia, defaultStage4Media]
           : rawMedia;
+      if (defaultAd700Media && !hydratedMedia.some((m) => m.code === 'PRODUCT_AD700')) {
+        hydratedMedia = [...hydratedMedia, defaultAd700Media];
+      }
 
       const mergedFooter =
         parsedMenu.footer &&

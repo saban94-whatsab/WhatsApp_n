@@ -6,6 +6,7 @@ import {
   Download,
   FileCode2,
   Image as ImageIcon,
+  Package,
   Plus,
   Radio,
   RefreshCw,
@@ -21,6 +22,7 @@ import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   DEFAULT_NOA_SERVER_CONFIG,
   buildDynamicBridgeSnippet,
+  createProductCardSubButton,
   toDirectMediaUrl,
 } from '../data/noaServerDefaults';
 import {generateFullNoaServerMjs} from '../data/noaServerGenerator';
@@ -36,6 +38,7 @@ import {
   NoaMediaItem,
   NoaMenuRoute,
   NoaServerConfig,
+  NoaSubRouteButton,
   NoaTaskItem,
 } from '../types/noaServer';
 import {RouteInteractiveSimulator} from './RouteInteractiveSimulator';
@@ -116,6 +119,10 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
 
   // Simulator & live local server route sync state
   const [simTriggerRoute, setSimTriggerRoute] = useState<{key: string; nonce: number} | null>(null);
+  const [simTriggerProductCard, setSimTriggerProductCard] = useState<{
+    button: NoaSubRouteButton;
+    nonce: number;
+  } | null>(null);
   const [routesSyncState, setRoutesSyncState] = useState<{
     status: 'idle' | 'syncing' | 'synced' | 'offline';
     detail?: string;
@@ -446,6 +453,58 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
         routes: [...prev.menuConfig.routes, nextRoute],
       },
     }));
+  };
+
+  const handleQuickAddProductCardButton = (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    const prodBtn = createProductCardSubButton({
+      id: `btn_product_ad700_${Date.now().toString(36)}`,
+      subRouteId: 'SUB_ROUTE_PRODUCT_AD700',
+    });
+    updateDraft((prev) => {
+      const routes = [...prev.menuConfig.routes];
+      const targetIdx = Math.max(
+        0,
+        routes.findIndex((r) => r.key === '1' || r.stage === 'NEW_ORDER'),
+      );
+      if (routes.length === 0) return prev;
+      const targetRoute = routes[targetIdx];
+      const existingSubQs = Array.isArray(targetRoute.subQuestions)
+        ? targetRoute.subQuestions
+        : [];
+      let nextSubQs = existingSubQs;
+      if (existingSubQs.length === 0) {
+        nextSubQs = [
+          {
+            id: `q_stage1_product_${Date.now().toString(36)}`,
+            promptText: '🧱 רוצה לצפות במפרט טכני וכרטיס מוצר לפני ההזמנה?',
+            buttons: [prodBtn],
+          },
+        ];
+      } else {
+        const firstQ = existingSubQs[0];
+        const hasAd700 = firstQ.buttons.some(
+          (b) => b.subRouteId === 'SUB_ROUTE_PRODUCT_AD700' || b.productCard?.sku === 'AD700',
+        );
+        if (!hasAd700 && firstQ.buttons.length < 4) {
+          nextSubQs = [
+            {...firstQ, buttons: [prodBtn, ...firstQ.buttons]},
+            ...existingSubQs.slice(1),
+          ];
+        } else if (firstQ.buttons.length < 4) {
+          nextSubQs = [
+            {...firstQ, buttons: [...firstQ.buttons, prodBtn]},
+            ...existingSubQs.slice(1),
+          ];
+        }
+      }
+      routes[targetIdx] = {...targetRoute, subQuestions: nextSubQs};
+      return {...prev, menuConfig: {...prev.menuConfig, routes}};
+    });
+    setSimTriggerProductCard({button: prodBtn, nonce: Date.now()});
   };
 
   const addMediaItem = (e?: React.SyntheticEvent) => {
@@ -872,7 +931,7 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                       )}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={routesSyncState.status === 'syncing' || isSaving || isSavingLocal}
@@ -884,6 +943,14 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                         aria-hidden="true"
                       />
                       <span>{isSaving || isSavingLocal ? 'שומר...' : 'שמור וסנכרן לשרת'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleQuickAddProductCardButton}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 text-xs font-medium text-amber-900 hover:bg-amber-100 whitespace-nowrap shrink-0"
+                    >
+                      <Package className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>+ כפתור כרטיס מוצר</span>
                     </button>
                     <button
                       type="button"
@@ -959,15 +1026,17 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                         {draft.menuConfig.routes.length > 1 && (
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
                               updateDraft((p) => ({
                                 ...p,
                                 menuConfig: {
                                   ...p.menuConfig,
                                   routes: p.menuConfig.routes.filter((_, i) => i !== idx),
                                 },
-                              }))
-                            }
+                              }));
+                            }}
                             aria-label="הסר מסלול"
                             className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-400 hover:text-rose-600"
                           >
@@ -1018,7 +1087,12 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                       <SubRoutesEditor
                         route={route}
                         mediaPool={draft.mediaPool}
-                        defaultExpanded={route.key === '4' || route.stage === 'STAGE_4'}
+                        defaultExpanded={
+                          route.key === '1' ||
+                          route.stage === 'NEW_ORDER' ||
+                          route.key === '4' ||
+                          route.stage === 'STAGE_4'
+                        }
                         onChangeSubQuestions={(nextSubQuestions) =>
                           updateDraft((p) => {
                             const routes = [...p.menuConfig.routes];
@@ -1028,6 +1102,9 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                         }
                         onTestRouteInSimulator={(routeKey) =>
                           setSimTriggerRoute({key: routeKey, nonce: Date.now()})
+                        }
+                        onTestProductCardInSimulator={(btn) =>
+                          setSimTriggerProductCard({button: btn, nonce: Date.now()})
                         }
                       />
                     </div>
@@ -1110,6 +1187,7 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                 menuConfig={draft.menuConfig}
                 mediaPool={draft.mediaPool}
                 triggerRouteKey={simTriggerRoute}
+                triggerProductCard={simTriggerProductCard}
               />
             </div>
           </div>
