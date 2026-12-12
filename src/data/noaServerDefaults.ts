@@ -1,4 +1,8 @@
-import {NoaMenuConfig, NoaServerConfig} from '../types/noaServer';
+import {
+  NoaMenuConfig,
+  NoaServerConfig,
+  NoaSubRouteQuestion,
+} from '../types/noaServer';
 
 export function toDirectMediaUrl(rawUrl: string): string {
   const u = String(rawUrl || '').trim();
@@ -12,6 +16,86 @@ export function toDirectMediaUrl(rawUrl: string): string {
 
 export const MENU_STAGE_4_IMAGE_URL =
   'https://raw.githubusercontent.com/saban94-whatsab/WhatsApp_n/refs/heads/main/public/MENU_STAGE_4.JPG';
+
+export const BRANCH_HAHARASH_IMAGE_URL =
+  'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/harash.jpg';
+
+export const BRANCH_HATALMID_IMAGE_URL =
+  'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/talmed.jpg';
+
+export const WAZE_HAHARASH_URL =
+  'https://waze.com/ul?q=%D7%94%D7%97%D7%A8%D7%A9+10+%D7%94%D7%95%D7%93+%D7%94%D7%A9%D7%A8%D7%95%D7%9F&navigate=yes';
+
+export const WAZE_HATALMID_URL =
+  'https://waze.com/ul?q=%D7%94%D7%AA%D7%9C%D7%9E%D7%99%D7%93+6+%D7%94%D7%95%D7%93+%D7%94%D7%A9%D7%A8%D7%95%D7%9F&navigate=yes';
+
+export const DEFAULT_STAGE_4_SUB_QUESTIONS: NoaSubRouteQuestion[] = [
+  {
+    id: 'q_stage4_branches',
+    promptText: '📍 תרצה שאציג לך כתובות ושעות של כל סניף?',
+    buttons: [
+      {
+        id: 'btn_branches_all',
+        label: 'כן, אשמח 👍',
+        triggers: ['כן', 'כן אשמח', 'אשמח', 'סניפים', 'כתובות', 'שעות'],
+        mediaCodes: ['BRANCH_HAHARASH', 'BRANCH_HATALMID'],
+        imageUrls: [BRANCH_HAHARASH_IMAGE_URL, BRANCH_HATALMID_IMAGE_URL],
+        replyText: [
+          '📍 *סניפי ח. סבן חומרי בניין בע"מ* 🏗️',
+          '',
+          '🏢 *סניף החרש 10, הוד השרון (ראשי ולוגיסטיקה):*',
+          "⏰ א'-ה': 06:30–17:00 | ו': 06:30–13:00",
+          `🚗 ניווט Waze: ${WAZE_HAHARASH_URL}`,
+          '',
+          '🏢 *סניף התלמיד 6, הוד השרון (אולם תצוגה ופגישות):*',
+          "⏰ א'-ה': 07:00–17:00 | ו': 07:00–13:00",
+          `🚗 ניווט Waze: ${WAZE_HATALMID_URL}`,
+          '',
+          '👉 השב *0️⃣* לחזרה לתפריט הראשי.',
+        ].join('\n'),
+      },
+      {
+        id: 'btn_branches_no',
+        label: 'לא, תודה',
+        triggers: ['לא', 'לא תודה', 'תודה', 'מספיק'],
+        replyText:
+          'בשמחה רבה! 🙏 אם תצטרך עזרה נוספת, השב *0️⃣* לחזרה לתפריט הראשי או כתוב לי ישירות.',
+      },
+      {
+        id: 'btn_branch_harash',
+        label: 'סניף החרש 10',
+        triggers: ['החרש', 'החרש 10', 'סניף החרש', 'סניף ראשי'],
+        mediaCodes: ['BRANCH_HAHARASH'],
+        imageUrls: [BRANCH_HAHARASH_IMAGE_URL],
+        wazeUrl: WAZE_HAHARASH_URL,
+        replyText: [
+          '🏢 *סניף החרש 10, הוד השרון — ח. סבן חומרי בניין בע"מ*',
+          "⏰ שעות פעילות: א'-ה' 06:30–17:00 | שישי 06:30–13:00",
+          '📞 סידור והובלות: 077-2374865 | משרד: 09-7602010',
+          `🚗 ניווט Waze: ${WAZE_HAHARASH_URL}`,
+          '',
+          '👉 השב *0️⃣* לחזרה לתפריט הראשי.',
+        ].join('\n'),
+      },
+      {
+        id: 'btn_branch_talmid',
+        label: 'סניף התלמיד 6',
+        triggers: ['התלמיד', 'התלמיד 6', 'סניף התלמיד', 'אולם תצוגה'],
+        mediaCodes: ['BRANCH_HATALMID'],
+        imageUrls: [BRANCH_HATALMID_IMAGE_URL],
+        wazeUrl: WAZE_HATALMID_URL,
+        replyText: [
+          '🏢 *סניף התלמיד 6, הוד השרון — ח. סבן (אולם תצוגה ופגישות)*',
+          "⏰ שעות פעילות: א'-ה' 07:00–17:00 | שישי 07:00–13:00",
+          '📞 ראמי: 050-8860896 | משרד: 09-7602010',
+          `🚗 ניווט Waze: ${WAZE_HATALMID_URL}`,
+          '',
+          '👉 השב *0️⃣* לחזרה לתפריט הראשי.',
+        ].join('\n'),
+      },
+    ],
+  },
+];
 
 export const MENU_STAGE_4 = {
   id: 'STAGE_4',
@@ -32,6 +116,7 @@ export const MENU_STAGE_4 = {
     '',
     '👉 השב *0️⃣* לחזרה לתפריט הראשי או כתוב ישירות מה צריך לסידור.',
   ].join('\n'),
+  subQuestions: DEFAULT_STAGE_4_SUB_QUESTIONS,
 } as const;
 
 export function handleStage4AndZero<T = null>(
@@ -124,6 +209,7 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
         stage: MENU_STAGE_4.id,
         autoReply: MENU_STAGE_4.replyText,
         imageUrl: MENU_STAGE_4.imageUrl,
+        subQuestions: DEFAULT_STAGE_4_SUB_QUESTIONS,
       },
     ],
     replyCardStyle: {

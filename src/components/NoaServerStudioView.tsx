@@ -21,15 +21,15 @@ import React, {useEffect, useMemo, useState} from 'react';
 import {
   DEFAULT_NOA_SERVER_CONFIG,
   buildDynamicBridgeSnippet,
-  buildFormattedReplyPreview,
-  buildMenuPreviewText,
   toDirectMediaUrl,
 } from '../data/noaServerDefaults';
 import {generateFullNoaServerMjs} from '../data/noaServerGenerator';
 import {
   buildBridgeHeaders,
   normalizeBridgeUrlInput,
+  resolveLocalBridgeUrl,
   setStoredBridgeUrl,
+  syncRoutesToLocalBridge,
 } from '../services/firestoreWorkspace';
 import {TaskChannelMode, TaskWhatsAppDispatchResult} from '../services/taskSyncService';
 import {
@@ -38,6 +38,8 @@ import {
   NoaServerConfig,
   NoaTaskItem,
 } from '../types/noaServer';
+import {RouteInteractiveSimulator} from './RouteInteractiveSimulator';
+import {SubRoutesEditor} from './SubRoutesEditor';
 
 type StudioSection = 'brain' | 'menu' | 'routing' | 'media' | 'tasks';
 
@@ -48,6 +50,8 @@ interface NoaServerStudioViewProps {
   isSaving: boolean;
   onSaveConfig: (next: NoaServerConfig) => Promise<void>;
   onUpdateBridgeUrl?: (rawUrl: string) => Promise<void>;
+  bridgeReachable?: boolean;
+  bridgeUrlResolved?: string;
   taskChannelMode?: TaskChannelMode;
   onTaskChannelModeChange?: (mode: TaskChannelMode) => void;
   onCreateSyncedTask?: (task: {
@@ -76,24 +80,6 @@ const WEEK_DAYS = [
   {value: 6, label: 'שבת'},
 ];
 
-function renderWhatsAppFormattedLine(line: string, lineIndex: number): React.ReactNode {
-  const parts = line.split(/(\*[^*]+\*)/g);
-  return (
-    <React.Fragment key={lineIndex}>
-      {parts.map((part, idx) =>
-        part.startsWith('*') && part.endsWith('*') && part.length > 2 ? (
-          <strong key={idx} className="font-semibold text-slate-900">
-            {part.slice(1, -1)}
-          </strong>
-        ) : (
-          <React.Fragment key={idx}>{part}</React.Fragment>
-        ),
-      )}
-      {'\n'}
-    </React.Fragment>
-  );
-}
-
 export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
   serverConfig,
   existsInDb,
@@ -101,6 +87,8 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
   isSaving,
   onSaveConfig,
   onUpdateBridgeUrl,
+  bridgeReachable = false,
+  bridgeUrlResolved,
   taskChannelMode = 'auto',
   onTaskChannelModeChange,
   onCreateSyncedTask,
@@ -115,10 +103,13 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
   const [checkingStudioTaskId, setCheckingStudioTaskId] = useState<string | null>(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
 
-  // Menu preview controls
-  const [previewKnownCustomer, setPreviewKnownCustomer] = useState(true);
-  const [previewCardMode, setPreviewCardMode] = useState<'menu' | 'product'>('menu');
-  const [previewImgError, setPreviewImgError] = useState(false);
+  // Simulator & live local server route sync state
+  const [simTriggerRoute, setSimTriggerRoute] = useState<{key: string; nonce: number} | null>(null);
+  const [routesSyncState, setRoutesSyncState] = useState<{
+    status: 'idle' | 'syncing' | 'synced' | 'offline';
+    detail?: string;
+    updatedAt?: string;
+  }>({status: 'idle'});
 
   // Routing / Phone helper inputs
   const [newRamiPhone, setNewRamiPhone] = useState('');
@@ -159,9 +150,32 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     setHasUnsavedChanges(false);
   }, [serverConfig]);
 
-  useEffect(() => {
-    setPreviewImgError(false);
-  }, [draft.menuConfig.menuImageUrl]);
+  const effectiveBridgeUrl = useMemo(
+    () => resolveLocalBridgeUrl(draft.bridgeUrl || bridgeUrlResolved),
+    [draft.bridgeUrl, bridgeUrlResolved],
+  );
+
+  const pushRoutesToLocalServer = async (configToSync: NoaServerConfig) => {
+    setRoutesSyncState({status: 'syncing'});
+    const res = await syncRoutesToLocalBridge(effectiveBridgeUrl, {
+      menuConfig: configToSync.menuConfig,
+      mediaPool: configToSync.mediaPool,
+      version: configToSync.version,
+    });
+    if (res.ok) {
+      setRoutesSyncState({
+        status: 'synced',
+        detail: `${res.routesCount ?? configToSync.menuConfig.routes.length} מסלולים עודכנו בזיכרון השרת (${res.endpoint})`,
+        updatedAt: res.updatedAt || new Date().toLocaleTimeString('he-IL', {hour: '2-digit', minute: '2-digit'}),
+      });
+      return res;
+    }
+    setRoutesSyncState({
+      status: 'offline',
+      detail: res.error || 'השרת המקומי אינו זמין כרגע — ההגדרות נשמרו ב-Firestore ויסונכרנו בהפעלה הבאה.',
+    });
+    return res;
+  };
 
   const updateDraft = (updater: (prev: NoaServerConfig) => NoaServerConfig) => {
     setDraft((prev) => updater(prev));
@@ -172,8 +186,13 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
   const handleSave = async () => {
     await onSaveConfig(draft);
     setHasUnsavedChanges(false);
-    setSaveNotice('הגדרות השרת נשמרו וסונכרנו ל-Firestore בזמן אמת.');
-    setTimeout(() => setSaveNotice(null), 4000);
+    const syncRes = await pushRoutesToLocalServer(draft);
+    setSaveNotice(
+      syncRes.ok
+        ? 'ההגדרות נשמרו ב-Firestore וסונכרנו מיידית עם השרת המקומי ✅'
+        : 'ההגדרות נשמרו ב-Firestore (מצב לא מקוון מול השרת המקומי — יסונכרנו אוטומטית כשהשרת זמין).',
+    );
+    setTimeout(() => setSaveNotice(null), 5000);
   };
 
   const handleResetDefaults = () => {
@@ -307,15 +326,6 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
       setProbingBridge(false);
     }
   };
-
-  const previewText = useMemo(() => {
-    if (previewCardMode === 'product') {
-      return buildFormattedReplyPreview(draft.menuConfig);
-    }
-    return buildMenuPreviewText(draft.menuConfig, previewKnownCustomer ? 'דוד' : '');
-  }, [draft.menuConfig, previewCardMode, previewKnownCustomer]);
-
-  const directMenuImageUrl = toDirectMediaUrl(draft.menuConfig.menuImageUrl);
 
   const addRoute = () => {
     const nextKey = String(draft.menuConfig.routes.length + 1);
@@ -673,16 +683,55 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
               </section>
 
               <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
-                <div className="flex items-center justify-between gap-3">
-                  <h2 className="text-sm font-semibold text-slate-900">מסלולי התפריט ותגובות מיידיות</h2>
-                  <button
-                    type="button"
-                    onClick={addRoute}
-                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                  >
-                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>הוסף מסלול</span>
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-100 pb-3">
+                  <div className="space-y-0.5">
+                    <h2 className="text-sm font-semibold text-slate-900">
+                      מסלולי התפריט, תת-מסלולים ושאלות אינטראקטיביות
+                    </h2>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      {routesSyncState.status === 'syncing' ? (
+                        <span className="font-medium text-sky-700">מסנכרן מסלולים לשרת המקומי...</span>
+                      ) : routesSyncState.status === 'synced' ? (
+                        <span className="font-semibold text-emerald-700">
+                          סונכרן עם השרת המקומי ✅
+                          {routesSyncState.updatedAt ? ` (${routesSyncState.updatedAt})` : ''}
+                        </span>
+                      ) : routesSyncState.status === 'offline' ? (
+                        <span className="font-semibold text-rose-700">מצב לא מקוון ⚠️</span>
+                      ) : bridgeReachable ? (
+                        <span className="font-semibold text-emerald-700">
+                          סונכרן עם השרת המקומי ✅ (שרת מקומי מחובר)
+                        </span>
+                      ) : (
+                        <span className="font-semibold text-rose-700">מצב לא מקוון ⚠️</span>
+                      )}
+                      {routesSyncState.detail && (
+                        <span className="text-slate-500">· {routesSyncState.detail}</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={routesSyncState.status === 'syncing' || isSaving}
+                      onClick={() => void handleSave()}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${routesSyncState.status === 'syncing' ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>שמור וסנכרן לשרת</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={addRoute}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>הוסף מסלול</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-3">
@@ -804,6 +853,21 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                           />
                         )}
                       </div>
+                      <SubRoutesEditor
+                        route={route}
+                        mediaPool={draft.mediaPool}
+                        defaultExpanded={route.key === '4' || route.stage === 'STAGE_4'}
+                        onChangeSubQuestions={(nextSubQuestions) =>
+                          updateDraft((p) => {
+                            const routes = [...p.menuConfig.routes];
+                            routes[idx] = {...routes[idx], subQuestions: nextSubQuestions};
+                            return {...p, menuConfig: {...p.menuConfig, routes}};
+                          })
+                        }
+                        onTestRouteInSimulator={(routeKey) =>
+                          setSimTriggerRoute({key: routeKey, nonce: Date.now()})
+                        }
+                      />
                     </div>
                   ))}
                 </div>
@@ -878,106 +942,13 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
               </section>
             </div>
 
-            {/* Live WhatsApp Preview side */}
+            {/* Live Interactive WhatsApp Simulator side */}
             <div className="lg:col-span-5">
-              <div className="sticky top-6 rounded-xl border border-slate-200 bg-white p-4 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-                  <h2 className="text-sm font-semibold text-slate-900">תצוגה מקדימה חיה בוואטסאפ</h2>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setPreviewCardMode('menu')}
-                      className={`rounded-md border px-2.5 py-1 text-[11px] font-medium ${
-                        previewCardMode === 'menu'
-                          ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
-                          : 'border-slate-200 bg-white text-slate-600'
-                      }`}
-                    >
-                      תפריט ראשי
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPreviewCardMode('product')}
-                      className={`rounded-md border px-2.5 py-1 text-[11px] font-medium ${
-                        previewCardMode === 'product'
-                          ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
-                          : 'border-slate-200 bg-white text-slate-600'
-                      }`}
-                    >
-                      כרטיס מילון מוצר
-                    </button>
-                  </div>
-                </div>
-
-                {previewCardMode === 'menu' && (
-                  <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
-                    <span className="text-slate-600">מצב פונה בתצוגה:</span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setPreviewKnownCustomer(true)}
-                        className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                          previewKnownCustomer
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-white text-slate-600 border border-slate-200'
-                        }`}
-                      >
-                        לקוח מזוהה (דוד)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPreviewKnownCustomer(false)}
-                        className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                          !previewKnownCustomer
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-white text-slate-600 border border-slate-200'
-                        }`}
-                      >
-                        פונה חדש
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* WhatsApp Chat Mock Surface */}
-                <div className="overflow-hidden rounded-xl border border-slate-200 bg-[#efeae2]">
-                  <div className="flex items-center gap-2.5 bg-[#075e54] px-3.5 py-2.5 text-white">
-                    <div className="flex h-8 w-8 items-center justify-center rounded-full bg-white/15 text-xs font-bold">
-                      נ
-                    </div>
-                    <div>
-                      <p className="text-xs font-semibold">נועה AI · ח. סבן חומרי בניין</p>
-                      <p className="text-[10px] text-emerald-100">מחובר · תצוגת בועה בזמן אמת</p>
-                    </div>
-                  </div>
-
-                  <div className="p-3.5">
-                    <div className="max-w-full rounded-xl rounded-tr-none border border-slate-200/80 bg-white p-2.5 shadow-xs space-y-2">
-                      {previewCardMode === 'menu' && directMenuImageUrl && !previewImgError && (
-                        <img
-                          src={directMenuImageUrl}
-                          alt="כרטיס פתיחה של נועה"
-                          onError={() => setPreviewImgError(true)}
-                          className="max-h-44 w-full rounded-lg object-cover border border-slate-100"
-                        />
-                      )}
-                      {previewCardMode === 'menu' && previewImgError && (
-                        <div className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-[11px] text-amber-800">
-                          לא ניתן לטעון תצוגה מקדימה של התמונה בדפדפן (בשרת ה-WhatsApp הקישור יישלח ישירות).
-                        </div>
-                      )}
-                      <div className="whitespace-pre-wrap text-[12px] leading-relaxed text-slate-800">
-                        {previewText
-                          .split('\n')
-                          .map((line, idx) => renderWhatsAppFormattedLine(line, idx))}
-                      </div>
-                      <div className="flex justify-end text-[10px] text-slate-400 tabular-nums">
-                        15:20
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <RouteInteractiveSimulator
+                menuConfig={draft.menuConfig}
+                mediaPool={draft.mediaPool}
+                triggerRouteKey={simTriggerRoute}
+              />
             </div>
           </div>
         )}

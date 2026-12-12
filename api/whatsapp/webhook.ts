@@ -91,6 +91,21 @@ interface InboundProcessResult {
   reason?: string;
 }
 
+interface LiveSubRouteButton {
+  id?: string;
+  label?: string;
+  replyText?: string;
+  triggers?: string[];
+  mediaCodes?: string[];
+  imageUrls?: string[];
+}
+
+interface LiveSubRouteQuestion {
+  id?: string;
+  promptText?: string;
+  buttons?: LiveSubRouteButton[];
+}
+
 interface LiveRouteConfig {
   key?: string;
   emoji?: string;
@@ -98,6 +113,7 @@ interface LiveRouteConfig {
   stage?: string;
   autoReply?: string;
   imageUrl?: string;
+  subQuestions?: LiveSubRouteQuestion[];
 }
 
 interface LiveNoaConfig {
@@ -260,6 +276,84 @@ function handleStage4AndZero(
   return null;
 }
 
+const BRANCH_HAHARASH_IMAGE_URL =
+  'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/harash.jpg';
+
+const BRANCH_HATALMID_IMAGE_URL =
+  'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/talmed.jpg';
+
+const WAZE_HAHARASH_URL =
+  'https://waze.com/ul?q=%D7%94%D7%97%D7%A8%D7%A9+10+%D7%94%D7%95%D7%93+%D7%94%D7%A9%D7%A8%D7%95%D7%9F&navigate=yes';
+
+const WAZE_HATALMID_URL =
+  'https://waze.com/ul?q=%D7%94%D7%AA%D7%9C%D7%9E%D7%99%D7%93+6+%D7%94%D7%95%D7%93+%D7%94%D7%A9%D7%A8%D7%95%D7%9F&navigate=yes';
+
+const DEFAULT_STAGE_4_SUB_QUESTIONS: LiveSubRouteQuestion[] = [
+  {
+    id: 'q_stage4_branches',
+    promptText: '📍 תרצה שאציג לך כתובות ושעות של כל סניף?',
+    buttons: [
+      {
+        id: 'btn_branches_all',
+        label: 'כן, אשמח 👍',
+        triggers: ['כן', 'כן אשמח', 'אשמח', 'סניפים', 'כתובות', 'שעות'],
+        mediaCodes: ['BRANCH_HAHARASH', 'BRANCH_HATALMID'],
+        imageUrls: [BRANCH_HAHARASH_IMAGE_URL, BRANCH_HATALMID_IMAGE_URL],
+        replyText: [
+          '📍 *סניפי ח. סבן חומרי בניין בע"מ* 🏗️',
+          '',
+          '🏢 *סניף החרש 10, הוד השרון (ראשי ולוגיסטיקה):*',
+          "⏰ א'-ה': 06:30–17:00 | ו': 06:30–13:00",
+          `🚗 ניווט Waze: ${WAZE_HAHARASH_URL}`,
+          '',
+          '🏢 *סניף התלמיד 6, הוד השרון (אולם תצוגה ופגישות):*',
+          "⏰ א'-ה': 07:00–17:00 | ו': 07:00–13:00",
+          `🚗 ניווט Waze: ${WAZE_HATALMID_URL}`,
+          '',
+          '👉 השב *0️⃣* לחזרה לתפריט הראשי.',
+        ].join('\n'),
+      },
+      {
+        id: 'btn_branches_no',
+        label: 'לא, תודה',
+        triggers: ['לא', 'לא תודה', 'תודה', 'מספיק'],
+        replyText:
+          'בשמחה רבה! 🙏 אם תצטרך עזרה נוספת, השב *0️⃣* לחזרה לתפריט הראשי או כתוב לי ישירות.',
+      },
+      {
+        id: 'btn_branch_harash',
+        label: 'סניף החרש 10',
+        triggers: ['החרש', 'החרש 10', 'סניף החרש', 'סניף ראשי'],
+        mediaCodes: ['BRANCH_HAHARASH'],
+        imageUrls: [BRANCH_HAHARASH_IMAGE_URL],
+        replyText: [
+          '🏢 *סניף החרש 10, הוד השרון — ח. סבן חומרי בניין בע"מ*',
+          "⏰ שעות פעילות: א'-ה' 06:30–17:00 | שישי 06:30–13:00",
+          '📞 סידור והובלות: 077-2374865 | משרד: 09-7602010',
+          `🚗 ניווט Waze: ${WAZE_HAHARASH_URL}`,
+          '',
+          '👉 השב *0️⃣* לחזרה לתפריט הראשי.',
+        ].join('\n'),
+      },
+      {
+        id: 'btn_branch_talmid',
+        label: 'סניף התלמיד 6',
+        triggers: ['התלמיד', 'התלמיד 6', 'סניף התלמיד', 'אולם תצוגה'],
+        mediaCodes: ['BRANCH_HATALMID'],
+        imageUrls: [BRANCH_HATALMID_IMAGE_URL],
+        replyText: [
+          '🏢 *סניף התלמיד 6, הוד השרון — ח. סבן (אולם תצוגה ופגישות)*',
+          "⏰ שעות פעילות: א'-ה' 07:00–17:00 | שישי 07:00–13:00",
+          '📞 ראמי: 050-8860896 | משרד: 09-7602010',
+          `🚗 ניווט Waze: ${WAZE_HATALMID_URL}`,
+          '',
+          '👉 השב *0️⃣* לחזרה לתפריט הראשי.',
+        ].join('\n'),
+      },
+    ],
+  },
+];
+
 const DEFAULT_ROUTES: LiveRouteConfig[] = [
   {
     key: '1',
@@ -292,6 +386,7 @@ const DEFAULT_ROUTES: LiveRouteConfig[] = [
     stage: MENU_STAGE_4.id,
     autoReply: MENU_STAGE_4.replyText,
     imageUrl: MENU_STAGE_4.imageUrl,
+    subQuestions: DEFAULT_STAGE_4_SUB_QUESTIONS,
   },
 ];
 
@@ -1428,6 +1523,140 @@ function stageForButtonId(buttonId: string, liveConfig: LiveNoaConfig = {}): str
   }
 }
 
+function getCloudSubQuestionsForRoute(route?: LiveRouteConfig): LiveSubRouteQuestion[] {
+  if (route && Array.isArray(route.subQuestions) && route.subQuestions.length > 0) {
+    return route.subQuestions;
+  }
+  if (route && (String(route.key || '').trim() === '4' || route.stage === MENU_STAGE_4.id)) {
+    return DEFAULT_STAGE_4_SUB_QUESTIONS;
+  }
+  return [];
+}
+
+function resolveCloudSubButtonMatch(
+  inputOrId: string,
+  liveConfig: LiveNoaConfig,
+  currentStage?: string,
+): {button: LiveSubRouteButton; stage: string; routeKey: string} | null {
+  const clean = String(inputOrId || '').trim();
+  if (!clean) return null;
+  const lower = clean.toLowerCase();
+  const routes =
+    liveConfig.menuConfig?.routes && liveConfig.menuConfig.routes.length > 0
+      ? liveConfig.menuConfig.routes
+      : DEFAULT_ROUTES;
+
+  for (const route of routes) {
+    const rStage = route.stage || `STAGE_${route.key || ''}`;
+    const subQs = getCloudSubQuestionsForRoute(route);
+    for (const q of subQs) {
+      for (const btn of q.buttons || []) {
+        const expectedId = `subbtn_${route.key || '4'}_${btn.id || ''}`;
+        if (clean === expectedId || (btn.id && clean === btn.id)) {
+          return {button: btn, stage: rStage, routeKey: String(route.key || '4')};
+        }
+        // Only match short generic words ("כן", "לא") when customer is inside this route's stage
+        const inStage = Boolean(currentStage && currentStage === rStage);
+        const lbl = String(btn.label || '').toLowerCase().trim();
+        if (lbl && (lower === lbl || (inStage && (lower.includes(lbl) || lbl.includes(lower))))) {
+          return {button: btn, stage: rStage, routeKey: String(route.key || '4')};
+        }
+        if (inStage) {
+          const hit = (btn.triggers || []).some((t) => {
+            const tt = String(t || '').toLowerCase().trim();
+            return tt && (lower === tt || lower.includes(tt));
+          });
+          if (hit) {
+            return {button: btn, stage: rStage, routeKey: String(route.key || '4')};
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function resolveCloudSubButtonImageUrls(btn: LiveSubRouteButton): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  const push = (u?: string) => {
+    const clean = String(u || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    urls.push(clean);
+  };
+  for (const code of btn.mediaCodes || []) {
+    if (code === 'BRANCH_HAHARASH') push(BRANCH_HAHARASH_IMAGE_URL);
+    else if (code === 'BRANCH_HATALMID') push(BRANCH_HATALMID_IMAGE_URL);
+  }
+  for (const u of btn.imageUrls || []) {
+    push(u);
+  }
+  return urls;
+}
+
+async function sendCloudSubQuestionPrompt(
+  from: string,
+  route: LiveRouteConfig | undefined,
+  extraBlocked: string[] = [],
+): Promise<void> {
+  const subQs = getCloudSubQuestionsForRoute(route);
+  const firstQ = subQs[0];
+  if (!firstQ || !firstQ.promptText) return;
+  const btns = (firstQ.buttons || []).filter((b) => b.label);
+  if (btns.length === 0) {
+    await sendCloudText(from, firstQ.promptText, extraBlocked, route?.stage || MENU_STAGE_4.id);
+    return;
+  }
+
+  // Meta interactive reply buttons allow up to 3 buttons; if 4 buttons exist, include concise text choices too
+  const top3 = btns.slice(0, 3);
+  const extraOptionHint =
+    btns.length > 3
+      ? `\n\nאפשר גם להשיב ישירות: ${btns.slice(3).map((b) => `*${b.label}*`).join(' / ')}`
+      : '';
+  const bodyText = `${firstQ.promptText}${extraOptionHint}`;
+
+  const token = process.env.WHATSAPP_ACCESS_TOKEN;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  if (!token || !phoneNumberId || isBlockedPhone(from, extraBlocked)) return;
+
+  try {
+    const res = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        to: from,
+        type: 'interactive',
+        interactive: {
+          type: 'button',
+          body: {text: bodyText.slice(0, 1024)},
+          action: {
+            buttons: top3.map((b, i) => ({
+              type: 'reply',
+              reply: {
+                id: `subbtn_${route?.key || '4'}_${b.id || i}`,
+                title: String(b.label || `אפשרות ${i + 1}`).slice(0, 20),
+              },
+            })),
+          },
+        },
+      }),
+    });
+    if (!res.ok) {
+      const fallback = `${firstQ.promptText}\n${btns.map((b, i) => `${i + 1}. ${b.label}`).join('\n')}`;
+      await sendCloudText(from, fallback, extraBlocked, route?.stage || MENU_STAGE_4.id);
+    }
+  } catch {
+    const fallback = `${firstQ.promptText}\n${btns.map((b, i) => `${i + 1}. ${b.label}`).join('\n')}`;
+    await sendCloudText(from, fallback, extraBlocked, route?.stage || MENU_STAGE_4.id);
+  }
+}
+
 async function handleButtonClick(
   from: string,
   buttonId: string,
@@ -1439,18 +1668,64 @@ async function handleButtonClick(
     return {sent: false, previewText: '', messageType: 'text'};
   }
 
+  // Check interactive sub-route button first (e.g. subbtn_4_btn_branches_all)
+  const subBtnHit = resolveCloudSubButtonMatch(buttonId, liveConfig, MENU_STAGE_4.id);
+  if (subBtnHit) {
+    const replyText = subBtnHit.button.replyText || subBtnHit.button.label || '';
+    const imgUrls = resolveCloudSubButtonImageUrls(subBtnHit.button);
+    if (imgUrls.length > 0) {
+      const firstRes = await sendCloudImageWithCaption(from, {
+        candidates: [imgUrls[0]],
+        caption: replyText,
+        productLabel: subBtnHit.button.label || 'סניפי ח. סבן',
+        extraBlocked,
+        nextStage: subBtnHit.stage,
+      });
+      for (let i = 1; i < imgUrls.length; i++) {
+        const lbl = imgUrls[i].includes('talmed')
+          ? 'סניף התלמיד 6, הוד השרון'
+          : imgUrls[i].includes('harash')
+            ? 'סניף החרש 10, הוד השרון'
+            : 'סניף ח. סבן';
+        await sendCloudImageWithCaption(from, {
+          candidates: [imgUrls[i]],
+          caption: `📸 *${lbl}*`,
+          productLabel: lbl,
+          extraBlocked,
+          nextStage: subBtnHit.stage,
+        });
+      }
+      return firstRes;
+    }
+    return sendCloudText(from, replyText, extraBlocked, subBtnHit.stage);
+  }
+
   const matched = resolveRouteMatch(buttonId, liveConfig);
   if (matched) {
+    const routes =
+      liveConfig.menuConfig?.routes && liveConfig.menuConfig.routes.length > 0
+        ? liveConfig.menuConfig.routes
+        : DEFAULT_ROUTES;
+    const matchedRouteObj = routes.find(
+      (r) => r.stage === matched.stage || (matched.stage === MENU_STAGE_4.id && String(r.key || '').trim() === '4'),
+    );
+
+    let mainRes: CloudSendResult;
     if (matched.imageUrl) {
-      return sendCloudImageWithCaption(from, {
+      mainRes = await sendCloudImageWithCaption(from, {
         candidates: [matched.imageUrl],
         caption: matched.replyText,
         productLabel: matched.stage === MENU_STAGE_4.id ? 'מוקדי קשר וחיוג ח. סבן' : matched.stage,
         extraBlocked,
         nextStage: matched.stage,
       });
+    } else {
+      mainRes = await sendCloudText(from, matched.replyText, extraBlocked, matched.stage);
     }
-    return sendCloudText(from, matched.replyText, extraBlocked, matched.stage);
+    if (mainRes.sent && getCloudSubQuestionsForRoute(matchedRouteObj).length > 0) {
+      await sendCloudSubQuestionPrompt(from, matchedRouteObj, extraBlocked);
+    }
+    return mainRes;
   }
 
   await sendCloudText(from, 'לא זיהיתי את הבחירה. מציג את התפריט הראשי:', extraBlocked, 'ROOT');
@@ -2319,6 +2594,27 @@ async function processMetaWebhookPayload(
             customerName: rawContactName || contactDoc.identity.displayName || null,
             inboundText: text,
             currentStage: 'ROOT',
+            sharedLocation: effectiveLoc,
+            contactDoc,
+            personalOnly: false,
+            bypassDebounce: true,
+          });
+        } else if (
+          !personalOnly &&
+          !debounceQueues.has(targetConvId) &&
+          resolveCloudSubButtonMatch(text, liveConfig, effectiveStage)
+        ) {
+          const subHit = resolveCloudSubButtonMatch(text, liveConfig, effectiveStage)!;
+          pendingCloudActions.push({
+            to: msg.from,
+            e164Phone,
+            convId: targetConvId,
+            ownerId: targetOwnerId,
+            kind: 'button',
+            buttonId: `subbtn_${subHit.routeKey}_${subHit.button.id || ''}`,
+            customerName: rawContactName || contactDoc.identity.displayName || null,
+            inboundText: text,
+            currentStage: effectiveStage,
             sharedLocation: effectiveLoc,
             contactDoc,
             personalOnly: false,

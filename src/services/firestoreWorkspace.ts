@@ -12,7 +12,7 @@ import {
 } from 'firebase/firestore';
 import {OperationType, db, handleFirestoreError} from '../firebase';
 import {sanitizeFirestorePayload} from './firestoreSanitizer';
-import {NoaRoutingConfig} from '../types/noaServer';
+import {NoaMediaItem, NoaMenuConfig, NoaRoutingConfig} from '../types/noaServer';
 import {
   BridgeLiveSnapshot,
   CalendarEventDoc,
@@ -979,6 +979,79 @@ export async function toggleChatMuteOnLocalBridge(
     return res.ok;
   } catch {
     return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function syncRoutesToLocalBridge(
+  bridgeUrl: string | undefined,
+  payload: {
+    menuConfig: NoaMenuConfig;
+    mediaPool?: NoaMediaItem[];
+    version?: number;
+  },
+): Promise<{ok: boolean; endpoint: string; routesCount?: number; updatedAt?: string; error?: string}> {
+  const trimmed = resolveLocalBridgeUrl(bridgeUrl);
+  const endpoint = `${trimmed}/api/routes/update`;
+  if (!trimmed) {
+    return {ok: false, endpoint, error: 'לא הוגדרה כתובת שרת מקומי'};
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6500);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildBridgeHeaders(trimmed, true),
+      body: JSON.stringify({
+        menuConfig: payload.menuConfig,
+        ...(payload.mediaPool ? {mediaPool: payload.mediaPool} : {}),
+        ...(typeof payload.version === 'number' ? {version: payload.version} : {}),
+      }),
+      signal: controller.signal,
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        endpoint,
+        error: `תשובה לא תקינה מהשרת המקומי (HTTP ${res.status})`,
+      };
+    }
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      routesCount?: number;
+      updatedAt?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        endpoint,
+        error: data.error || `שגיאת שרת מקומי HTTP ${res.status}`,
+      };
+    }
+    return {
+      ok: true,
+      endpoint,
+      routesCount: data.routesCount,
+      updatedAt: data.updatedAt,
+    };
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    const httpsBlocked = isHttpsPageTargetingHttpLocal(trimmed);
+    return {
+      ok: false,
+      endpoint,
+      error: isTimeout
+        ? 'תם הזמן לחיבור לשרת המקומי'
+        : httpsBlocked
+          ? 'נדרשת כתובת מנהרת HTTPS פעילה לסנכרון ישיר'
+          : err instanceof Error
+            ? err.message
+            : 'השרת המקומי לא זמין',
+    };
   } finally {
     clearTimeout(timeout);
   }

@@ -130,8 +130,19 @@ export function subscribeNoaServerConfig(
       const hasStage4 = rawRoutes.some(
         (r) => String(r.key || '').trim() === '4' || r.stage === 'STAGE_4',
       );
-      const hydratedRoutes =
+      const hydratedRoutesBase =
         !hasStage4 && defaultStage4Route ? [...rawRoutes, defaultStage4Route] : rawRoutes;
+      const hydratedRoutes = hydratedRoutesBase.map((route) => {
+        const isStage4 = String(route.key || '').trim() === '4' || route.stage === 'STAGE_4';
+        if (isStage4 && (!Array.isArray(route.subQuestions) || route.subQuestions.length === 0)) {
+          return {
+            ...route,
+            imageUrl: route.imageUrl || defaultStage4Route?.imageUrl,
+            subQuestions: defaultStage4Route?.subQuestions || [],
+          };
+        }
+        return route;
+      });
 
       const defaultStage4Media = DEFAULT_NOA_SERVER_CONFIG.mediaPool.find(
         (m) => m.code === 'MENU_STAGE_4',

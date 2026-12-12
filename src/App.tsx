@@ -1681,6 +1681,8 @@ export default function App() {
           isSaving={isSavingNoaConfig}
           onSaveConfig={handleSaveNoaConfigSafe}
           onUpdateBridgeUrl={handleUpdateBridgeUrl}
+          bridgeReachable={bridgeSnapshot.reachable}
+          bridgeUrlResolved={resolvedBridgeUrl}
           taskChannelMode={taskChannelMode}
           onTaskChannelModeChange={setTaskChannelMode}
           onCreateSyncedTask={handleCreateSyncedTask}

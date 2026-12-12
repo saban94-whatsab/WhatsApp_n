@@ -101,6 +101,24 @@ const NOA_CONTACTS_API_URL = process.env.NOA_CONTACTS_API_URL || (
 
 let LIVE_CONFIG = ${embeddedConfig};
 
+const ROUTES_OVERRIDE_FILE = path.join(__dirname, 'data', 'runtime_routes_override.json');
+try {
+  if (fs.existsSync(ROUTES_OVERRIDE_FILE)) {
+    const rawOverride = JSON.parse(fs.readFileSync(ROUTES_OVERRIDE_FILE, 'utf8'));
+    if (rawOverride && typeof rawOverride === 'object') {
+      if (rawOverride.menuConfig && Array.isArray(rawOverride.menuConfig.routes)) {
+        LIVE_CONFIG.menuConfig = { ...LIVE_CONFIG.menuConfig, ...rawOverride.menuConfig };
+      }
+      if (Array.isArray(rawOverride.mediaPool) && rawOverride.mediaPool.length > 0) {
+        LIVE_CONFIG.mediaPool = rawOverride.mediaPool;
+      }
+      console.log('♻️ נטען עדכון מסלולים חי מקובץ מקומי (runtime_routes_override.json)');
+    }
+  }
+} catch (overrideErr) {
+  console.warn('⚠️ לא ניתן לטעון runtime_routes_override.json:', overrideErr?.message || overrideErr);
+}
+
 function toDirectMediaUrl(rawUrl) {
   const u = String(rawUrl || '').trim();
   if (!u) return '';
@@ -210,6 +228,83 @@ globalThis.formatNoaWhatsAppReply = formatNoaWhatsAppReply;
 const MENU_STAGE_4_IMAGE_URL =
   'https://raw.githubusercontent.com/saban94-whatsab/WhatsApp_n/refs/heads/main/public/MENU_STAGE_4.JPG';
 
+const BRANCH_HAHARASH_IMAGE_URL =
+  'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/harash.jpg';
+
+const BRANCH_HATALMID_IMAGE_URL =
+  'https://raw.githubusercontent.com/Saban-94/noa-invest/main/public/images/talmed.jpg';
+
+const WAZE_HAHARASH_URL =
+  'https://waze.com/ul?q=%D7%94%D7%97%D7%A8%D7%A9+10+%D7%94%D7%95%D7%93+%D7%94%D7%A9%D7%A8%D7%95%D7%9F&navigate=yes';
+
+const WAZE_HATALMID_URL =
+  'https://waze.com/ul?q=%D7%94%D7%AA%D7%9C%D7%9E%D7%99%D7%93+6+%D7%94%D7%95%D7%93+%D7%94%D7%A9%D7%A8%D7%95%D7%9F&navigate=yes';
+
+const DEFAULT_STAGE_4_SUB_QUESTIONS = [
+  {
+    id: 'q_stage4_branches',
+    promptText: '📍 תרצה שאציג לך כתובות ושעות של כל סניף?',
+    buttons: [
+      {
+        id: 'btn_branches_all',
+        label: 'כן, אשמח 👍',
+        triggers: ['כן', 'כן אשמח', 'אשמח', 'סניפים', 'כתובות', 'שעות'],
+        mediaCodes: ['BRANCH_HAHARASH', 'BRANCH_HATALMID'],
+        imageUrls: [BRANCH_HAHARASH_IMAGE_URL, BRANCH_HATALMID_IMAGE_URL],
+        replyText: [
+          '📍 *סניפי ח. סבן חומרי בניין בע"מ* 🏗️',
+          '',
+          '🏢 *סניף החרש 10, הוד השרון (ראשי ולוגיסטיקה):*',
+          "⏰ א'-ה': 06:30–17:00 | ו': 06:30–13:00",
+          '🚗 ניווט Waze: ' + WAZE_HAHARASH_URL,
+          '',
+          '🏢 *סניף התלמיד 6, הוד השרון (אולם תצוגה ופגישות):*',
+          "⏰ א'-ה': 07:00–17:00 | ו': 07:00–13:00",
+          '🚗 ניווט Waze: ' + WAZE_HATALMID_URL,
+          '',
+          '👉 השב *0️⃣* לחזרה לתפריט הראשי.'
+        ].join('\\n')
+      },
+      {
+        id: 'btn_branches_no',
+        label: 'לא, תודה',
+        triggers: ['לא', 'לא תודה', 'תודה', 'מספיק'],
+        replyText: 'בשמחה רבה! 🙏 אם תצטרך עזרה נוספת, השב *0️⃣* לחזרה לתפריט הראשי או כתוב לי ישירות.'
+      },
+      {
+        id: 'btn_branch_harash',
+        label: 'סניף החרש 10',
+        triggers: ['החרש', 'החרש 10', 'סניף החרש', 'סניף ראשי'],
+        mediaCodes: ['BRANCH_HAHARASH'],
+        imageUrls: [BRANCH_HAHARASH_IMAGE_URL],
+        replyText: [
+          '🏢 *סניף החרש 10, הוד השרון — ח. סבן חומרי בניין בע"מ*',
+          "⏰ שעות פעילות: א'-ה' 06:30–17:00 | שישי 06:30–13:00",
+          '📞 סידור והובלות: 077-2374865 | משרד: 09-7602010',
+          '🚗 ניווט Waze: ' + WAZE_HAHARASH_URL,
+          '',
+          '👉 השב *0️⃣* לחזרה לתפריט הראשי.'
+        ].join('\\n')
+      },
+      {
+        id: 'btn_branch_talmid',
+        label: 'סניף התלמיד 6',
+        triggers: ['התלמיד', 'התלמיד 6', 'סניף התלמיד', 'אולם תצוגה'],
+        mediaCodes: ['BRANCH_HATALMID'],
+        imageUrls: [BRANCH_HATALMID_IMAGE_URL],
+        replyText: [
+          '🏢 *סניף התלמיד 6, הוד השרון — ח. סבן (אולם תצוגה ופגישות)*',
+          "⏰ שעות פעילות: א'-ה' 07:00–17:00 | שישי 07:00–13:00",
+          '📞 ראמי: 050-8860896 | משרד: 09-7602010',
+          '🚗 ניווט Waze: ' + WAZE_HATALMID_URL,
+          '',
+          '👉 השב *0️⃣* לחזרה לתפריט הראשי.'
+        ].join('\\n')
+      }
+    ]
+  }
+];
+
 const MENU_STAGE_4 = {
   id: 'STAGE_4',
   triggers: ['4', '4️⃣', 'התקשר', 'ראמי', 'ח.סבן', 'ח. סבן', 'סידור', 'טלפון', 'חיוג'],
@@ -228,8 +323,147 @@ const MENU_STAGE_4 = {
     '09-7602010',
     '',
     '👉 השב *0️⃣* לחזרה לתפריט הראשי או כתוב ישירות מה צריך לסידור.'
-  ].join('\\n')
+  ].join('\\n'),
+  subQuestions: DEFAULT_STAGE_4_SUB_QUESTIONS
 };
+
+const pendingSubQuestions = new Map();
+
+function getRouteSubQuestions(route) {
+  if (route && Array.isArray(route.subQuestions) && route.subQuestions.length > 0) {
+    return route.subQuestions;
+  }
+  if (route && (String(route.key || '').trim() === '4' || route.stage === MENU_STAGE_4.id)) {
+    return DEFAULT_STAGE_4_SUB_QUESTIONS;
+  }
+  return [];
+}
+
+function formatSubQuestionPrompt(subQ) {
+  if (!subQ || !subQ.promptText) return '';
+  const btns = Array.isArray(subQ.buttons) ? subQ.buttons : [];
+  if (btns.length === 0) return String(subQ.promptText);
+  const optionsLines = btns.map((b, i) => \`\${i + 1}. \${b.label}\`);
+  return [
+    String(subQ.promptText).trim(),
+    '',
+    ...optionsLines,
+    '',
+    '👉 השב במספר או בטקסט הבחירה (או *0️⃣* לחזרה לתפריט הראשי).'
+  ].join('\\n');
+}
+
+function matchSubQuestionButton(rawInput, subQ, selectedId = '') {
+  if (!subQ || !Array.isArray(subQ.buttons) || subQ.buttons.length === 0) return null;
+  const sel = String(selectedId || '').trim();
+  if (sel) {
+    const byId = subQ.buttons.find((b) => b.id === sel || sel.endsWith(':' + b.id));
+    if (byId) return byId;
+  }
+  const clean = String(rawInput || '').trim();
+  if (!clean) return null;
+  const lower = clean.toLowerCase();
+  const cleanNoKeycap = lower.replace(/[\\uFE0F\\u20E3]/g, '').trim();
+
+  // Exact option index 1..N when sub-question is actively awaiting a response
+  const numIdx = Number(cleanNoKeycap);
+  if (Number.isInteger(numIdx) && numIdx >= 1 && numIdx <= subQ.buttons.length) {
+    return subQ.buttons[numIdx - 1];
+  }
+
+  for (const btn of subQ.buttons) {
+    const lbl = String(btn.label || '').toLowerCase().trim();
+    if (lbl && (lower === lbl || lower.includes(lbl) || lbl.includes(lower))) {
+      return btn;
+    }
+    const triggers = Array.isArray(btn.triggers) ? btn.triggers : [];
+    if (triggers.some((t) => {
+      const tt = String(t || '').toLowerCase().trim();
+      return tt && (lower === tt || lower.includes(tt));
+    })) {
+      return btn;
+    }
+  }
+  return null;
+}
+
+function resolveSubButtonMediaCandidates(btn) {
+  const candidates = [];
+  const seen = new Set();
+  const pushUrl = (rawUrl, source, label) => {
+    const direct = toDirectMediaUrl(rawUrl);
+    if (!direct || seen.has(direct)) return;
+    seen.add(direct);
+    candidates.push({ type: 'url', value: direct, source, label });
+  };
+
+  for (const code of Array.isArray(btn?.mediaCodes) ? btn.mediaCodes : []) {
+    const fromPool = lookupMediaFromPool(code);
+    if (fromPool) {
+      pushUrl(
+        fromPool,
+        'sub_btn_' + code,
+        code === 'BRANCH_HAHARASH' ? 'סניף החרש 10, הוד השרון' : code === 'BRANCH_HATALMID' ? 'סניף התלמיד 6, הוד השרון' : code
+      );
+    } else if (code === 'BRANCH_HAHARASH') {
+      pushUrl(BRANCH_HAHARASH_IMAGE_URL, 'sub_btn_harash', 'סניף החרש 10, הוד השרון');
+    } else if (code === 'BRANCH_HATALMID') {
+      pushUrl(BRANCH_HATALMID_IMAGE_URL, 'sub_btn_talmid', 'סניף התלמיד 6, הוד השרון');
+    }
+  }
+
+  for (const rawUrl of Array.isArray(btn?.imageUrls) ? btn.imageUrls : []) {
+    const lbl = String(rawUrl).includes('harash')
+      ? 'סניף החרש 10, הוד השרון'
+      : String(rawUrl).includes('talmed')
+        ? 'סניף התלמיד 6, הוד השרון'
+        : btn?.label || 'מדיה';
+    pushUrl(rawUrl, 'sub_btn_url', lbl);
+  }
+  return candidates;
+}
+
+async function sendSubButtonResponseAsNoa(chatId, btn, originalMsg) {
+  const replyText = String(btn?.replyText || btn?.label || '').trim();
+  const mediaList = resolveSubButtonMediaCandidates(btn);
+  if (mediaList.length === 0) {
+    await sendAsNoa(chatId, replyText, originalMsg);
+    return { caption: replyText, sentAsImage: false };
+  }
+
+  const firstSent = await sendImageWithCaptionAsNoa(chatId, {
+    candidates: [mediaList[0]],
+    caption: replyText,
+    productLabel: mediaList[0].label || btn.label || 'סניף ח. סבן',
+    originalMsg
+  });
+
+  // Send additional branch photos sequentially (e.g., both החרש 10 & התלמיד 6)
+  for (let i = 1; i < mediaList.length; i++) {
+    await sendImageWithCaptionAsNoa(chatId, {
+      candidates: [mediaList[i]],
+      caption: '📸 *' + (mediaList[i].label || 'סניף ח. סבן') + '*',
+      productLabel: mediaList[i].label || 'סניף ח. סבן',
+      originalMsg
+    });
+  }
+  return firstSent;
+}
+
+async function sendRouteSubQuestionPrompt(chatId, route, originalMsg) {
+  const subQs = getRouteSubQuestions(route);
+  if (!subQs || subQs.length === 0) {
+    pendingSubQuestions.delete(chatId);
+    return null;
+  }
+  const firstQ = subQs[0];
+  pendingSubQuestions.set(chatId, { routeKey: route?.key || '4', stage: route?.stage || 'STAGE_4', question: firstQ, ts: Date.now() });
+  const promptText = formatSubQuestionPrompt(firstQ);
+  if (promptText) {
+    await sendAsNoa(chatId, promptText, originalMsg);
+  }
+  return firstQ;
+}
 
 function handleStage4AndZero(rawInput = '', { onBackToMainMenu } = {}) {
   const clean = String(rawInput || '').trim();
@@ -3048,15 +3282,29 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
     const cleanMenuNoKeycap = cleanMenuText.replace(/[\\uFE0F\\u20E3]/g, '').trim();
 
     if (/^(0|0️⃣|תפריט|התחל|התחלה|חזור|חזרה|ראשי|שלום|היי|הי|אהלן|בוקר טוב|צהריים טובים|ערב טוב|סבן)$/i.test(cleanMenuNoKeycap)) {
+      pendingSubQuestions.delete(msg.from);
       await sendMenuWithImage(msg.from, profile, msg);
       commitTurn(buildDesignedMenuText(profile), 'ROOT', 'MENU');
       return;
+    }
+
+    // 1. Check active interactive sub-question (quick reply button click or text reply)
+    const activePending = pendingSubQuestions.get(msg.from);
+    const interactiveSelectedId = msg.selectedButtonId || msg.selectedRowId || '';
+    if (activePending && activePending.question && Date.now() - activePending.ts < 30 * 60 * 1000) {
+      const matchedSubBtn = matchSubQuestionButton(text, activePending.question, interactiveSelectedId);
+      if (matchedSubBtn) {
+        const sentSub = await sendSubButtonResponseAsNoa(msg.from, matchedSubBtn, msg);
+        commitTurn(sentSub?.caption || matchedSubBtn.replyText, activePending.stage || currentStage, 'SUB_ROUTE_BUTTON');
+        return;
+      }
     }
 
     const stage4Match = handleStage4AndZero(text, {
       onBackToMainMenu: () => ({ stage: 'ROOT', backToMenu: true })
     });
     if (stage4Match?.backToMenu) {
+      pendingSubQuestions.delete(msg.from);
       await sendMenuWithImage(msg.from, profile, msg);
       commitTurn(buildDesignedMenuText(profile), 'ROOT', 'MENU');
       return;
@@ -3073,6 +3321,11 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
         originalMsg: msg
       });
       commitTurn(sentRes.caption || stage4Reply, MENU_STAGE_4.id, 'ROUTE_4');
+      await sendRouteSubQuestionPrompt(
+        msg.from,
+        customStage4 || { key: '4', stage: MENU_STAGE_4.id, subQuestions: DEFAULT_STAGE_4_SUB_QUESTIONS },
+        msg
+      );
       return;
     }
 
@@ -3094,6 +3347,9 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
         } else {
           await sendAsNoa(msg.from, reply, msg);
           commitTurn(reply, nextSt, 'ROUTE_' + normalizedDigit);
+        }
+        if (getRouteSubQuestions(matchedRoute).length > 0) {
+          await sendRouteSubQuestionPrompt(msg.from, matchedRoute, msg);
         }
         return;
       }
@@ -3528,6 +3784,58 @@ app.post('/api/tasks/:id/test', async (req, res) => {
 app.post('/api/reload-config', async (_req, res) => {
   const synced = await syncDynamicConfigFromCloud();
   res.json({ ok: true, synced, version: LIVE_CONFIG.version });
+});
+
+app.post('/api/routes/update', (req, res) => {
+  try {
+    const { menuConfig, mediaPool, version } = req.body || {};
+    if (!menuConfig || typeof menuConfig !== 'object' || !Array.isArray(menuConfig.routes)) {
+      return res.status(400).json({ ok: false, error: 'invalid_menu_config' });
+    }
+    LIVE_CONFIG.menuConfig = {
+      ...(LIVE_CONFIG.menuConfig || {}),
+      ...menuConfig,
+      routes: menuConfig.routes
+    };
+    if (Array.isArray(mediaPool) && mediaPool.length > 0) {
+      LIVE_CONFIG.mediaPool = mediaPool;
+    }
+    if (typeof version === 'number' && Number.isFinite(version)) {
+      LIVE_CONFIG.version = version;
+    }
+    const updatedAt = new Date().toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' });
+    try {
+      fs.mkdirSync(path.dirname(ROUTES_OVERRIDE_FILE), { recursive: true });
+      const tmpPath = ROUTES_OVERRIDE_FILE + '.tmp.' + Date.now();
+      fs.writeFileSync(
+        tmpPath,
+        JSON.stringify(
+          {
+            menuConfig: LIVE_CONFIG.menuConfig,
+            mediaPool: LIVE_CONFIG.mediaPool,
+            version: LIVE_CONFIG.version,
+            updatedAt: new Date().toISOString()
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+      fs.renameSync(tmpPath, ROUTES_OVERRIDE_FILE);
+    } catch (diskErr) {
+      console.warn('⚠️ [/api/routes/update] שמירה לדיסק נכשלה (העדכון בזיכרון פעיל):', diskErr?.message || diskErr);
+    }
+    console.log(\`✅ [/api/routes/update] עודכנו \${LIVE_CONFIG.menuConfig.routes.length} מסלולים ותת-מסלולים בזמן אמת (\${updatedAt})\`);
+    return res.json({
+      ok: true,
+      routesCount: LIVE_CONFIG.menuConfig.routes.length,
+      updatedAt,
+      version: LIVE_CONFIG.version
+    });
+  } catch (err) {
+    console.error('❌ [/api/routes/update] שגיאה:', err?.message || err);
+    return res.status(500).json({ ok: false, error: err?.message || 'routes_update_failed' });
+  }
 });
 
 app.get('/api/catalog', async (req, res) => {

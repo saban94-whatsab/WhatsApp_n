@@ -1,6 +1,22 @@
 export type NoaBrainProvider = 'gemini' | 'claude';
 export type NoaCommandMode = 'scheduled' | 'manual_on' | 'manual_off';
 
+export interface NoaSubRouteButton {
+  id: string;
+  label: string;
+  replyText: string;
+  triggers?: string[];
+  mediaCodes?: string[];
+  imageUrls?: string[];
+  wazeUrl?: string;
+}
+
+export interface NoaSubRouteQuestion {
+  id: string;
+  promptText: string;
+  buttons: NoaSubRouteButton[];
+}
+
 export interface NoaMenuRoute {
   key: string;
   emoji: string;
@@ -8,6 +24,7 @@ export interface NoaMenuRoute {
   stage: string;
   autoReply: string;
   imageUrl?: string;
+  subQuestions?: NoaSubRouteQuestion[];
 }
 
 export interface NoaReplyCardStyle {
