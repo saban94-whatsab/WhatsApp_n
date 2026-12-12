@@ -9,12 +9,19 @@ import {
   Mic,
   Search,
   ShieldAlert,
+  Sparkles,
 } from 'lucide-react';
-import React from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
+import {
+  queryBridgeSemanticMemory,
+  searchWorkspaceConversationsSemantic,
+  SemanticSearchMatch,
+} from '../services/semanticConversationMemory';
 import {UnifiedChatFilter, UnifiedChatSummary} from '../types/noaWorkspace';
 
 interface ConversationListProps {
   chats: UnifiedChatSummary[];
+  allChats?: UnifiedChatSummary[];
   selectedKey: string;
   onSelect: (key: string) => void;
   searchQuery: string;
@@ -28,6 +35,8 @@ interface ConversationListProps {
     personal: number;
     openInquiries: number;
   };
+  bridgeUrl?: string;
+  bridgeReachable?: boolean;
   onSeedDemo?: () => void;
 }
 
@@ -64,6 +73,7 @@ function getStatusMeta(chat: UnifiedChatSummary): {label: string; className: str
 
 export const ConversationList: React.FC<ConversationListProps> = ({
   chats,
+  allChats,
   selectedKey,
   onSelect,
   searchQuery,
@@ -72,8 +82,78 @@ export const ConversationList: React.FC<ConversationListProps> = ({
   onFilterChange,
   isLoading,
   counts,
+  bridgeUrl = '',
+  bridgeReachable = false,
   onSeedDemo,
 }) => {
+  const [semanticMode, setSemanticMode] = useState(false);
+  const [bridgeSemanticHits, setBridgeSemanticHits] = useState<SemanticSearchMatch[]>([]);
+  const [isSearchingBridge, setIsSearchingBridge] = useState(false);
+
+  const sourceChats = allChats || chats;
+  const hasSemanticQuery = semanticMode && searchQuery.trim().length >= 2;
+
+  const localSemanticHits = useMemo(() => {
+    if (!hasSemanticQuery) return [];
+    return searchWorkspaceConversationsSemantic(searchQuery, sourceChats, {
+      filter,
+      topK: 15,
+      minScore: 0.11,
+    });
+  }, [hasSemanticQuery, searchQuery, sourceChats, filter]);
+
+  useEffect(() => {
+    if (!hasSemanticQuery || !bridgeReachable || !bridgeUrl) {
+      setBridgeSemanticHits([]);
+      setIsSearchingBridge(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsSearchingBridge(true);
+    const timer = window.setTimeout(() => {
+      const category =
+        filter === 'business' ? 'business' : filter === 'personal' ? 'personal' : 'all';
+      void queryBridgeSemanticMemory(bridgeUrl, searchQuery, {
+        category,
+        topK: 10,
+        minScore: 0.12,
+      })
+        .then((hits) => {
+          if (!cancelled) {
+            setBridgeSemanticHits(hits);
+            setIsSearchingBridge(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setBridgeSemanticHits([]);
+            setIsSearchingBridge(false);
+          }
+        });
+    }, 280);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [hasSemanticQuery, bridgeReachable, bridgeUrl, searchQuery, filter]);
+
+  const mergedSemanticHits = useMemo(() => {
+    if (!hasSemanticQuery) return [];
+    const byKey = new Map<string, SemanticSearchMatch>();
+    for (const hit of [...bridgeSemanticHits, ...localSemanticHits]) {
+      const dedupeKey = `${hit.chatKey}::${hit.text.slice(0, 48)}`;
+      const existing = byKey.get(dedupeKey);
+      if (!existing || hit.score > existing.score) {
+        byKey.set(dedupeKey, hit);
+      }
+    }
+    return Array.from(byKey.values())
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 15);
+  }, [hasSemanticQuery, bridgeSemanticHits, localSemanticHits]);
+
   return (
     <aside className="flex h-full w-full flex-col border-l border-slate-200 bg-white lg:w-84 xl:w-92 shrink-0">
       <div className="border-b border-slate-200 p-4 space-y-3">
@@ -87,23 +167,67 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             </p>
           </div>
           <span className="text-xs font-medium text-slate-500 tabular-nums shrink-0">
-            {chats.length} פעילות
+            {hasSemanticQuery ? `${mergedSemanticHits.length} התאמות` : `${chats.length} פעילות`}
           </span>
         </div>
 
-        <div className="relative">
-          <Search
-            className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="חיפוש שם, טלפון, חברה או אתר..."
-            aria-label="חיפוש שיחות"
-            className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 pr-9 pl-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:bg-white focus:outline-none"
-          />
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-1.5">
+            <div className="relative flex-1">
+              {semanticMode ? (
+                <Sparkles
+                  className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-emerald-600"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Search
+                  className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                  aria-hidden="true"
+                />
+              )}
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => onSearchChange(e.target.value)}
+                placeholder={
+                  semanticMode
+                    ? 'חיפוש סמנטי... (למשל: איך אדל מרגישה היום)'
+                    : 'חיפוש שם, טלפון, חברה או אתר...'
+                }
+                aria-label={semanticMode ? 'חיפוש סמנטי בשיחות' : 'חיפוש שיחות'}
+                className={`h-10 w-full rounded-lg border pr-9 pl-3 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none ${
+                  semanticMode
+                    ? 'border-emerald-300 bg-emerald-50/40 focus:border-emerald-600'
+                    : 'border-slate-200 bg-slate-50 focus:border-emerald-600'
+                }`}
+              />
+            </div>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setSemanticMode((prev) => !prev);
+              }}
+              aria-pressed={semanticMode}
+              title="מעבר לחיפוש סמנטי חכם לפי משמעות והטיות בעברית"
+              className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                semanticMode
+                  ? 'border-emerald-600 bg-emerald-600 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>סמנטי</span>
+            </button>
+          </div>
+          {semanticMode && (
+            <p className="text-[11px] text-emerald-800">
+              {isSearchingBridge
+                ? 'מחפש בזיכרון הסמנטי המקומי ובשיחות...'
+                : 'חיפוש לפי משמעות, שורשים והטיות בעברית בכל היסטוריית השיחות'}
+            </p>
+          )}
         </div>
 
         <div
@@ -127,7 +251,11 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => onFilterChange(opt.value)}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onFilterChange(opt.value);
+                }}
                 className={`min-h-8 rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                   active
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -159,6 +287,101 @@ export const ConversationList: React.FC<ConversationListProps> = ({
               </div>
             ))}
           </div>
+        ) : hasSemanticQuery ? (
+          mergedSemanticHits.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+              <Sparkles className="h-8 w-8 text-emerald-300" aria-hidden="true" />
+              <p className="mt-3 text-sm font-medium text-slate-900">
+                לא נמצאו תוצאות סמנטיות תואמות
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                נסה לנסח שאלה קצרה אחרת או לעבור לתצוגת "הכול".
+              </p>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSearchChange('');
+                }}
+                className="mt-4 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                ניקוי חיפוש
+              </button>
+            </div>
+          ) : (
+            mergedSemanticHits.map((hit) => {
+              const isSelected = hit.chatKey === selectedKey;
+              const isPersonal = hit.category === 'personal';
+              return (
+                <button
+                  key={hit.id}
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onSelect(hit.chatKey);
+                  }}
+                  className={`flex w-full items-start gap-3 px-4 py-3.5 text-right transition-colors focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-emerald-600 ${
+                    isSelected ? 'bg-emerald-50/75' : 'hover:bg-slate-50'
+                  }`}
+                >
+                  <div
+                    className={`flex h-10 w-10 items-center justify-center rounded-lg text-xs font-semibold shrink-0 ${
+                      isSelected
+                        ? 'bg-emerald-600 text-white'
+                        : isPersonal
+                          ? 'bg-amber-50 text-amber-800 border border-amber-200/80'
+                          : 'bg-slate-100 text-slate-700'
+                    }`}
+                  >
+                    {getInitials(hit.senderName)}
+                  </div>
+
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-sm font-semibold text-slate-900">
+                        {hit.senderName}
+                      </span>
+                      <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-700 tabular-nums shrink-0">
+                        {hit.matchPercent}% התאמה
+                      </span>
+                    </div>
+
+                    <p className="mt-1 line-clamp-2 text-xs text-slate-700">
+                      {hit.text || hit.replyText}
+                    </p>
+
+                    {hit.replyText && hit.text && (
+                      <p className="mt-1 truncate text-[11px] text-slate-500">
+                        נועה: {hit.replyText}
+                      </p>
+                    )}
+
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                      <span
+                        className={`inline-flex items-center gap-1 ${
+                          isPersonal ? 'text-amber-800' : 'text-slate-600'
+                        }`}
+                      >
+                        {isPersonal ? (
+                          <Heart className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <Briefcase className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        )}
+                        <span>{isPersonal ? 'אישי' : 'עסקי'}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{hit.source === 'bridge' ? 'מאגר שרת' : 'שיחה פעילה'}</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">
+                        {hit.timestamp ? hit.timestamp.slice(0, 16).replace('T', ' ') : ''}
+                      </span>
+                    </div>
+                  </div>
+                </button>
+              );
+            })
+          )
         ) : chats.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center p-6 text-center">
             <MessageSquare className="h-8 w-8 text-slate-300" aria-hidden="true" />
@@ -171,7 +394,9 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             {searchQuery || filter !== 'all' ? (
               <button
                 type="button"
-                onClick={() => {
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
                   onSearchChange('');
                   onFilterChange('all');
                 }}
@@ -183,7 +408,11 @@ export const ConversationList: React.FC<ConversationListProps> = ({
               onSeedDemo && (
                 <button
                   type="button"
-                  onClick={onSeedDemo}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onSeedDemo();
+                  }}
                   className="mt-4 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >
                   טען שיחות פתיחה ל-Firestore
@@ -201,7 +430,11 @@ export const ConversationList: React.FC<ConversationListProps> = ({
               <button
                 key={chat.key}
                 type="button"
-                onClick={() => onSelect(chat.key)}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSelect(chat.key);
+                }}
                 className={`flex w-full items-start gap-3 px-4 py-3.5 text-right transition-colors focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-emerald-600 ${
                   isSelected ? 'bg-emerald-50/75' : 'hover:bg-slate-50'
                 }`}

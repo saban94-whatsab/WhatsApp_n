@@ -767,13 +767,19 @@ export default function App() {
   }
 
   const handleSelectChat = (key: string) => {
-    setSelectedChatKey(key);
+    const normalizedKey = normalizePhoneKey(key) || key;
+    const target =
+      unifiedChats.find((c) => c.key === key) ||
+      unifiedChats.find((c) => c.phoneKey === normalizedKey) ||
+      unifiedChats.find((c) => c.phoneKey.slice(-9) === normalizedKey.slice(-9));
+    const resolvedKey = target?.key || key;
+
+    setSelectedChatKey(resolvedKey);
     setMobileShowThread(true);
     setSendError(null);
-    if (highlightedEvent && highlightedEvent.contactPhoneKey !== key) {
+    if (highlightedEvent && highlightedEvent.contactPhoneKey !== resolvedKey) {
       setHighlightedEvent(null);
     }
-    const target = unifiedChats.find((c) => c.key === key);
     if (target?.conversationId && target.unreadCount > 0) {
       void markConversationReadInFirestore(target.conversationId).catch(() => {});
     }
@@ -1546,6 +1552,7 @@ export default function App() {
           >
             <ConversationList
               chats={filteredChats}
+              allChats={unifiedChats}
               selectedKey={selectedChatKey}
               onSelect={handleSelectChat}
               searchQuery={searchQuery}
@@ -1554,6 +1561,8 @@ export default function App() {
               onFilterChange={setChatFilter}
               isLoading={loadingConversations && unifiedChats.length === 0}
               counts={chatCounts}
+              bridgeUrl={resolvedBridgeUrl}
+              bridgeReachable={bridgeSnapshot.reachable}
               onSeedDemo={() => void handleSeedDemo()}
             />
           </div>

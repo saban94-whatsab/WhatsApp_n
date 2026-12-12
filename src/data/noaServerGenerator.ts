@@ -2805,6 +2805,214 @@ const GEMINI_BACKUP_KEY = RAW_GEMINI_KEYS[1] || '';
 const brainHistories = new Map();
 const injectedOrderKeys = new Map();
 
+// ==============================================================================
+// מנוע זיכרון שיחות סמנטי (SemanticConversationStore — מקומי + Gemini Embeddings)
+// ==============================================================================
+const SEMANTIC_STORE_PATH = path.join(__dirname, 'data', 'memory', 'conversations_store.json');
+const SEMANTIC_VECTOR_DIM = 256;
+
+function normalizeHebrewAndTextSemantic(text = '') {
+  return String(text)
+    .toLowerCase()
+    .replace(/[\\u0591-\\u05C7]/g, '')
+    .replace(/[^\\u0590-\\u05FF\\u0600-\\u06FFa-z0-9\\s]/g, ' ')
+    .replace(/\\s+/g, ' ')
+    .trim();
+}
+
+function hashSemanticTokenToIndex(token, dim = SEMANTIC_VECTOR_DIM) {
+  let hash = 2166136261;
+  for (let i = 0; i < token.length; i++) {
+    hash ^= token.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return Math.abs(hash) % dim;
+}
+
+function buildLocalSemanticVector(text = '', dim = SEMANTIC_VECTOR_DIM) {
+  const vec = new Array(dim).fill(0);
+  const clean = normalizeHebrewAndTextSemantic(text);
+  if (!clean) return vec;
+
+  const words = clean.split(' ').filter((w) => w.length > 1);
+  for (const w of words) {
+    vec[hashSemanticTokenToIndex('w:' + w, dim)] += 1.5;
+    for (let i = 0; i <= w.length - 3; i++) {
+      vec[hashSemanticTokenToIndex('g3:' + w.slice(i, i + 3), dim)] += 0.8;
+    }
+    for (let i = 0; i <= w.length - 4; i++) {
+      vec[hashSemanticTokenToIndex('g4:' + w.slice(i, i + 4), dim)] += 1.0;
+    }
+  }
+
+  const norm = Math.sqrt(vec.reduce((sum, v) => sum + v * v, 0));
+  if (norm > 0) {
+    for (let i = 0; i < dim; i++) {
+      vec[i] = Number((vec[i] / norm).toFixed(6));
+    }
+  }
+  return vec;
+}
+
+async function computeSemanticVector(text, { apiKey = GEMINI_API_KEY } = {}) {
+  const clean = String(text || '').trim();
+  if (!clean) return new Array(SEMANTIC_VECTOR_DIM).fill(0);
+
+  if (apiKey) {
+    const modelsToTry = ['gemini-embedding-001', 'text-embedding-004'];
+    for (const model of modelsToTry) {
+      try {
+        const res = await fetch(
+          \`https://generativelanguage.googleapis.com/v1beta/models/\${model}:embedContent?key=\${encodeURIComponent(apiKey)}\`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: \`models/\${model}\`,
+              content: { parts: [{ text: clean.slice(0, 4000) }] }
+            })
+          }
+        );
+        if (res.ok) {
+          const data = await res.json();
+          const values = data?.embedding?.values;
+          if (Array.isArray(values) && values.length > 0) return values;
+        }
+      } catch (_) {}
+    }
+  }
+  return buildLocalSemanticVector(clean, SEMANTIC_VECTOR_DIM);
+}
+
+function cosineSimilaritySemantic(vecA = [], vecB = []) {
+  if (!Array.isArray(vecA) || !Array.isArray(vecB) || vecA.length === 0 || vecA.length !== vecB.length) {
+    return 0;
+  }
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < vecA.length; i++) {
+    dot += vecA[i] * vecB[i];
+    normA += vecA[i] * vecA[i];
+    normB += vecB[i] * vecB[i];
+  }
+  if (normA === 0 || normB === 0) return 0;
+  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
+class SemanticConversationStore {
+  constructor({ storePath = SEMANTIC_STORE_PATH } = {}) {
+    this.storePath = storePath;
+    this.records = [];
+    this.loaded = false;
+  }
+
+  async init() {
+    if (this.loaded) return;
+    try {
+      const raw = await fs.promises.readFile(this.storePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      this.records = Array.isArray(parsed) ? parsed : [];
+    } catch (_) {
+      this.records = [];
+    }
+    this.loaded = true;
+  }
+
+  async _persistToDisk() {
+    await fs.promises.mkdir(path.dirname(this.storePath), { recursive: true });
+    const tmpPath = \`\${this.storePath}.\${process.pid}.\${Date.now()}.tmp\`;
+    await fs.promises.writeFile(tmpPath, JSON.stringify(this.records, null, 2), 'utf8');
+    await fs.promises.rename(tmpPath, this.storePath);
+  }
+
+  async saveConversation({
+    chatId,
+    senderName = '',
+    role = 'user',
+    text = '',
+    replyText = '',
+    category = 'business',
+    metadata = {}
+  }) {
+    await this.init();
+    const combinedText = [senderName, text, replyText].filter(Boolean).join('\\n').trim();
+    if (!combinedText) return null;
+
+    const vector = await computeSemanticVector(combinedText, { apiKey: GEMINI_API_KEY });
+    const localVector = vector.length === SEMANTIC_VECTOR_DIM ? vector : buildLocalSemanticVector(combinedText, SEMANTIC_VECTOR_DIM);
+
+    const record = {
+      id: \`conv_\${Date.now()}_\${Math.random().toString(36).slice(2, 8)}\`,
+      timestamp: new Date().toISOString(),
+      chatId: String(chatId || '').trim(),
+      senderName: String(senderName || '').trim(),
+      role: String(role || 'user'),
+      category: category === 'personal' ? 'personal' : 'business',
+      text: String(text || '').trim(),
+      replyText: String(replyText || '').trim(),
+      combinedText,
+      vector,
+      localVector,
+      vectorDim: vector.length,
+      metadata: metadata && typeof metadata === 'object' ? metadata : {}
+    };
+
+    this.records.push(record);
+    if (this.records.length > 2500) {
+      this.records = this.records.slice(-2500);
+    }
+    await this._persistToDisk();
+    return record;
+  }
+
+  async searchSemantic(queryText, { topK = 5, minScore = 0.12, chatId = null, category = null } = {}) {
+    await this.init();
+    const cleanQuery = String(queryText || '').trim();
+    if (!cleanQuery) return [];
+
+    const queryVec = await computeSemanticVector(cleanQuery, { apiKey: GEMINI_API_KEY });
+    const queryLocalVec = queryVec.length === SEMANTIC_VECTOR_DIM ? queryVec : buildLocalSemanticVector(cleanQuery, SEMANTIC_VECTOR_DIM);
+
+    const scored = [];
+    for (const item of this.records) {
+      if (chatId && item.chatId !== chatId) continue;
+      if (category && category !== 'all' && item.category !== category) continue;
+
+      let score = 0;
+      if (Array.isArray(item.vector) && item.vector.length === queryVec.length) {
+        score = cosineSimilaritySemantic(queryVec, item.vector);
+      } else {
+        const itemLocalVec =
+          Array.isArray(item.localVector) && item.localVector.length === SEMANTIC_VECTOR_DIM
+            ? item.localVector
+            : buildLocalSemanticVector(item.combinedText || \`\${item.senderName} \${item.text} \${item.replyText}\`, SEMANTIC_VECTOR_DIM);
+        score = cosineSimilaritySemantic(queryLocalVec, itemLocalVec);
+      }
+
+      if (score >= minScore) {
+        scored.push({
+          id: item.id,
+          timestamp: item.timestamp,
+          chatId: item.chatId,
+          senderName: item.senderName,
+          role: item.role,
+          category: item.category,
+          text: item.text,
+          replyText: item.replyText,
+          metadata: item.metadata || {},
+          score: Number(score.toFixed(4))
+        });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, Math.max(1, Number(topK) || 5));
+  }
+}
+
+const semanticMemoryStore = new SemanticConversationStore();
+
 function activeBrainProvider() {
   return String(process.env.BRAIN_PROVIDER || LIVE_CONFIG.brainProvider || 'gemini').toLowerCase();
 }
@@ -3474,6 +3682,15 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
       intent: 'MUTED_INBOUND',
       sharedLocation: effectiveLocation
     });
+    semanticMemoryStore.saveConversation({
+      chatId: contactDoc.phoneKey || msg.from,
+      senderName: contactDoc?.identity?.displayName || phone,
+      role: 'user',
+      text,
+      replyText: '',
+      category: isPersonalOnlyContact(contactDoc) ? 'personal' : 'business',
+      metadata: { stage: 'MUTED', intent: 'MUTED_INBOUND', rawFrom: msg.from }
+    }).catch(() => {});
     return;
   }
 
@@ -3543,6 +3760,15 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
         intent
       });
     }
+    semanticMemoryStore.saveConversation({
+      chatId: contactDoc.phoneKey || msg.from,
+      senderName: contactDoc?.identity?.displayName || profile?.firstName || phone,
+      role: 'user',
+      text,
+      replyText: replyText || '',
+      category: personalOnly ? 'personal' : 'business',
+      metadata: { stage: nextStage || currentStage, intent, rawFrom: msg.from }
+    }).catch(() => {});
   };
 
   if (!personalOnly) {
@@ -3764,6 +3990,9 @@ function isRamiCommand(bodyText) {
   return (
     norm.startsWith('מוצר ') ||
     norm.startsWith('חבר ') ||
+    norm.startsWith('חיפוש סמנטי ') ||
+    norm.startsWith('חפשי בשיחות ') ||
+    norm.startsWith('זיכרון סמנטי ') ||
     norm.includes('השתקה') ||
     norm.includes('ביטול השתקה') ||
     norm.includes('חזרי לענות') ||
@@ -3799,6 +4028,24 @@ async function handleRamiControlCommand(msg) {
     } else {
       await replyTarget('לא נמצא מוצר תואם במילון_לוגסטי.');
     }
+    return true;
+  }
+
+  const semanticCmdMatch = textTrimmed.match(/^(?:חיפוש\\s*סמנטי|חפשי\\s*בשיחות|זיכרון\\s*סמנטי)\\s+(.+)$/i);
+  if (semanticCmdMatch && semanticCmdMatch[1]) {
+    const semQuery = semanticCmdMatch[1].trim();
+    const hits = await semanticMemoryStore.searchSemantic(semQuery, { topK: 5, minScore: 0.12 });
+    if (!hits.length) {
+      await replyTarget(\`🔍 *חיפוש סמנטי:* לא נמצאו שיחות תואמות עבור "\${semQuery}".\`);
+      return true;
+    }
+    const lines = hits.map((h, i) => {
+      const pct = Math.round(Number(h.score || 0) * 100);
+      const badge = h.category === 'personal' ? 'אישי' : 'עסקי';
+      const excerpt = String(h.text || h.replyText || '').replace(/\\s+/g, ' ').slice(0, 120);
+      return \`\${i + 1}. *\${h.senderName || h.chatId}* (\${badge} · \${pct}%)\\n   "\${excerpt}"\`;
+    });
+    await replyTarget(\`🧠 *תוצאות חיפוש סמנטי עבור:* "\${semQuery}"\\n\\n\${lines.join('\\n\\n')}\`);
     return true;
   }
 
@@ -4238,6 +4485,15 @@ app.post('/api/send', async (req, res) => {
           mediaSummary: sentAsImage ? \`[תמונה: \${productLabel || 'מוצר'}]\` : '',
           syncCloud: true
         });
+        semanticMemoryStore.saveConversation({
+          chatId: contactDoc.phoneKey || resolvedJid,
+          senderName: contactDoc?.identity?.displayName || resolvedJid,
+          role: 'assistant',
+          text: '',
+          replyText: finalCaption,
+          category: isPersonalOnlyContact(contactDoc) ? 'personal' : 'business',
+          metadata: { source: 'api_send', sentAsImage }
+        }).catch(() => {});
       }
     } catch (_) {}
 
@@ -4245,6 +4501,57 @@ app.post('/api/send', async (req, res) => {
   } catch (err) {
     console.error('❌ [/api/send] שגיאה:', err?.message || err);
     return res.status(500).json({ ok: false, error: err?.message || 'send_failed' });
+  }
+});
+
+app.get('/api/memory/semantic-search', async (req, res) => {
+  try {
+    const query = String(req.query.q || req.query.query || '').trim();
+    const topK = Math.min(25, Math.max(1, Number(req.query.topK || 8)));
+    const minScore = Number.isFinite(Number(req.query.minScore)) ? Number(req.query.minScore) : 0.12;
+    const chatId = req.query.chatId ? String(req.query.chatId).trim() : null;
+    const category = req.query.category ? String(req.query.category).trim() : null;
+    const results = await semanticMemoryStore.searchSemantic(query, { topK, minScore, chatId, category });
+    return res.json({ ok: true, totalIndexed: semanticMemoryStore.records.length, results });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'semantic_search_failed' });
+  }
+});
+
+app.post('/api/memory/semantic-search', async (req, res) => {
+  try {
+    const { query = '', q = '', topK = 8, minScore = 0.12, chatId = null, category = null } = req.body || {};
+    const effectiveQuery = String(query || q || '').trim();
+    const results = await semanticMemoryStore.searchSemantic(effectiveQuery, {
+      topK: Math.min(25, Math.max(1, Number(topK || 8))),
+      minScore: Number.isFinite(Number(minScore)) ? Number(minScore) : 0.12,
+      chatId: chatId ? String(chatId).trim() : null,
+      category: category ? String(category).trim() : null
+    });
+    return res.json({ ok: true, totalIndexed: semanticMemoryStore.records.length, results });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'semantic_search_failed' });
+  }
+});
+
+app.post('/api/memory/semantic-save', async (req, res) => {
+  try {
+    const { chatId, senderName, role, text, replyText, category, metadata } = req.body || {};
+    if (!text && !replyText) {
+      return res.status(400).json({ ok: false, error: 'missing_text' });
+    }
+    const saved = await semanticMemoryStore.saveConversation({
+      chatId: String(chatId || 'manual'),
+      senderName: String(senderName || ''),
+      role: String(role || 'user'),
+      text: String(text || ''),
+      replyText: String(replyText || ''),
+      category: category === 'personal' ? 'personal' : 'business',
+      metadata: metadata && typeof metadata === 'object' ? metadata : {}
+    });
+    return res.json({ ok: true, id: saved?.id || null, totalIndexed: semanticMemoryStore.records.length });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'semantic_save_failed' });
   }
 });
 
@@ -4347,6 +4654,8 @@ app.listen(PORT, '0.0.0.0', async () => {
   console.log(\`🚀 שרת נועה AI מאוחד פעיל על פורט \${PORT} (v\${LIVE_CONFIG.version})\`);
   console.log(\`🌐 כתובת מקומית: http://localhost:\${PORT}/api/send (תומך Private Network Access)\`);
   console.log(\`🔗 לחיבור מממשק HTTPS מרוחק/נייד, הרץ מנהרה: npx cloudflared tunnel --url http://localhost:\${PORT}\`);
+  await semanticMemoryStore.init().catch(() => {});
+  console.log(\`🧠 מאגר זיכרון שיחות סמנטי נטען: \${semanticMemoryStore.records.length} רשומות (\${SEMANTIC_STORE_PATH})\`);
   await syncDynamicConfigFromCloud();
   setInterval(() => {
     void syncDynamicConfigFromCloud();
