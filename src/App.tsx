@@ -41,6 +41,7 @@ import {
   isGroupIdentifier,
   isHarelContactKey,
   isPersonalContactKey,
+  normalizeBridgeUrlInput,
   normalizePhoneKey,
   resolveLocalBridgeUrl,
   sendViaLocalBridge,
@@ -303,12 +304,38 @@ export default function App() {
   );
 
   // Safe local bridge polling (checks configured bridgeUrl -> VITE_NOA_PUBLIC_URL -> http://localhost:3001)
-  const refreshBridge = useCallback(async () => {
-    setIsRefreshingBridge(true);
-    const snap = await fetchLocalBridgeSnapshot(resolvedBridgeUrl);
-    setBridgeSnapshot(snap);
-    setIsRefreshingBridge(false);
-  }, [resolvedBridgeUrl]);
+  const refreshBridge = useCallback(
+    async (overrideUrl?: string) => {
+      setIsRefreshingBridge(true);
+      const targetUrl = overrideUrl !== undefined ? resolveLocalBridgeUrl(overrideUrl) : resolvedBridgeUrl;
+      const snap = await fetchLocalBridgeSnapshot(targetUrl);
+      setBridgeSnapshot(snap);
+      setIsRefreshingBridge(false);
+    },
+    [resolvedBridgeUrl],
+  );
+
+  const handleUpdateBridgeUrl = useCallback(
+    async (rawUrl: string) => {
+      const normalized = normalizeBridgeUrlInput(rawUrl);
+      const nextConfig: NoaServerConfig = {...noaConfig, bridgeUrl: normalized};
+      setNoaConfig(nextConfig);
+      setSendError(null);
+      if (uid) {
+        await saveNoaServerConfig({
+          docId: noaConfigDocId,
+          uid,
+          userEmail: user?.email || '',
+          existsInDb: noaConfigExistsInDb,
+          config: nextConfig,
+        }).catch(() => {
+          setSyncWarning('שמירת כתובת השרת המקומי נתקלה בשגיאה זמנית.');
+        });
+      }
+      await refreshBridge(normalized);
+    },
+    [noaConfig, noaConfigDocId, noaConfigExistsInDb, refreshBridge, uid, user?.email],
+  );
 
   const handleDeliveryChannelChange = useCallback(
     (nextChannel: DeliveryChannelMode) => {
@@ -1453,6 +1480,7 @@ export default function App() {
               bridgeStatusError={bridgeSnapshot.error}
               isRefreshingBridge={isRefreshingBridge}
               onRefreshBridge={() => void refreshBridge()}
+              onUpdateBridgeUrl={handleUpdateBridgeUrl}
               deliveryChannel={deliveryChannel}
               onDeliveryChannelChange={handleDeliveryChannelChange}
               highlightedEvent={

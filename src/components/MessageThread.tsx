@@ -7,9 +7,11 @@ import {
   CheckCheck,
   Clock,
   Cloud,
+  Copy,
   ExternalLink,
   FileText,
   Image as ImageIcon,
+  Link2,
   MapPin,
   Mic,
   Package,
@@ -50,6 +52,7 @@ interface MessageThreadProps {
   bridgeStatusError?: string;
   isRefreshingBridge: boolean;
   onRefreshBridge: () => void;
+  onUpdateBridgeUrl: (url: string) => Promise<void>;
   deliveryChannel: DeliveryChannelMode;
   onDeliveryChannelChange: (channel: DeliveryChannelMode) => void;
   highlightedEvent: CalendarEventDoc | null;
@@ -250,6 +253,7 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
   bridgeStatusError,
   isRefreshingBridge,
   onRefreshBridge,
+  onUpdateBridgeUrl,
   deliveryChannel,
   onDeliveryChannelChange,
   highlightedEvent,
@@ -276,7 +280,38 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
     templates[0]?.sampleParams || [],
   );
   const [lightboxImage, setLightboxImage] = useState<LightboxPayload | null>(null);
+  const [isEditingBridgeUrl, setIsEditingBridgeUrl] = useState(false);
+  const [bridgeUrlDraft, setBridgeUrlDraft] = useState(bridgeUrlResolved);
+  const [isSavingBridgeUrl, setIsSavingBridgeUrl] = useState(false);
+  const [copiedTunnelCmd, setCopiedTunnelCmd] = useState(false);
   const timelineEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isEditingBridgeUrl) {
+      setBridgeUrlDraft(bridgeUrlResolved);
+    }
+  }, [bridgeUrlResolved, isEditingBridgeUrl]);
+
+  const handleSaveBridgeUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSavingBridgeUrl(true);
+    try {
+      await onUpdateBridgeUrl(bridgeUrlDraft);
+      setIsEditingBridgeUrl(false);
+    } finally {
+      setIsSavingBridgeUrl(false);
+    }
+  };
+
+  const handleCopyTunnelCommand = () => {
+    const cmd = 'npx cloudflared tunnel --url http://localhost:3001';
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(cmd).then(() => {
+        setCopiedTunnelCmd(true);
+        setTimeout(() => setCopiedTunnelCmd(false), 2000);
+      });
+    }
+  };
 
   const isCustomTemplate = selectedTemplateName === '__custom__' || templates.length === 0;
   const selectedTemplate: WhatsAppTemplate = isCustomTemplate
@@ -711,19 +746,42 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
       {sendError && (
         <div
           role="alert"
-          className="mx-4 mb-2 flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 sm:mx-6"
+          className="mx-4 mb-2 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 sm:mx-6"
         >
-          <div className="flex items-center gap-2 min-w-0">
-            <AlertCircle className="h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
-            <span className="break-words">{sendError}</span>
+          <div className="flex items-start gap-2 min-w-0 flex-1">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+            <span className="break-words leading-relaxed">{sendError}</span>
           </div>
-          <button
-            type="button"
-            onClick={onClearError}
-            className="font-medium text-red-900 underline whitespace-nowrap shrink-0"
-          >
-            סגור
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {effectiveRoute === 'local' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setIsEditingBridgeUrl(true)}
+                  className="rounded-md border border-red-300 bg-white px-2.5 py-1 text-[11px] font-medium text-red-900 hover:bg-red-100 whitespace-nowrap"
+                >
+                  הגדר כתובת HTTPS
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeliveryChannelChange('cloud');
+                    onClearError();
+                  }}
+                  className="rounded-md bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 whitespace-nowrap"
+                >
+                  עבור ל-Cloud API
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={onClearError}
+              className="font-medium text-red-900 underline whitespace-nowrap"
+            >
+              סגור
+            </button>
+          </div>
         </div>
       )}
 
@@ -869,19 +927,84 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={onRefreshBridge}
-              disabled={isRefreshingBridge}
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-emerald-700 disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              <RefreshCw
-                className={`h-3 w-3 ${isRefreshingBridge ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{isRefreshingBridge ? 'בודק...' : 'בדוק שרת מקומי'}</span>
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => setIsEditingBridgeUrl((prev) => !prev)}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-emerald-700 whitespace-nowrap shrink-0"
+              >
+                <Link2 className="h-3 w-3" aria-hidden="true" />
+                <span>{isEditingBridgeUrl ? 'סגור עריכה' : 'הגדר כתובת'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onRefreshBridge}
+                disabled={isRefreshingBridge}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-emerald-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${isRefreshingBridge ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{isRefreshingBridge ? 'בודק...' : 'בדוק שרת מקומי'}</span>
+              </button>
+            </div>
           </div>
+
+          {/* Inline Bridge URL Quick Configurator */}
+          {isEditingBridgeUrl && (
+            <form
+              onSubmit={handleSaveBridgeUrl}
+              className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="inline-bridge-url"
+                  className="font-medium text-slate-800"
+                >
+                  כתובת השרת המקומי (NOA_PUBLIC_URL / Tunnel HTTPS)
+                </label>
+                <button
+                  type="button"
+                  onClick={handleCopyTunnelCommand}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap"
+                >
+                  <Copy className="h-3 w-3" aria-hidden="true" />
+                  <span>
+                    {copiedTunnelCmd
+                      ? 'הועתק!'
+                      : 'העתק פקודת מנהרת HTTPS (cloudflared)'}
+                  </span>
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  id="inline-bridge-url"
+                  type="text"
+                  dir="ltr"
+                  value={bridgeUrlDraft}
+                  onChange={(e) => setBridgeUrlDraft(e.target.value)}
+                  placeholder="https://xxxx.trycloudflare.com או http://localhost:3001"
+                  className="h-9 min-w-[220px] flex-1 rounded-md border border-slate-300 bg-white px-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={isSavingBridgeUrl}
+                  className="h-9 rounded-md bg-emerald-700 px-3.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {isSavingBridgeUrl ? 'שומר ובודק...' : 'שמור ובדוק חיבור'}
+                </button>
+              </div>
+              <p className="text-[11px] leading-relaxed text-slate-500">
+                מעמוד HTTPS הדפדפן חוסם לרוב גישה ל-<span dir="ltr" className="font-mono">http://localhost:3001</span>. הרץ במחשב שלך{' '}
+                <span dir="ltr" className="font-mono text-slate-700">
+                  npx cloudflared tunnel --url http://localhost:3001
+                </span>{' '}
+                והדבק כאן את כתובת ה-<span dir="ltr" className="font-mono">https://</span> שמתקבלת (או הורד מחדש את <span dir="ltr" className="font-mono">noa_server_2.mjs</span> המעודכן עם תמיכת PNA).
+              </p>
+            </form>
+          )}
 
           {composerMode === 'text' ? (
             <form onSubmit={handleSubmitText} className="flex items-end gap-2">

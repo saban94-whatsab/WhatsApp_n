@@ -254,7 +254,7 @@ export async function createConversationInFirestore(params: {
       ownerId: params.uid,
       conversationId: convId,
       direction: 'outbound',
-      type: params.messageType,
+      type: params.messageType === 'template' ? 'template' : 'text',
       text: params.messageText.slice(0, 4096),
       timestampLabel: params.timestampLabel.slice(0, 32),
       status: params.status,
@@ -262,13 +262,6 @@ export async function createConversationInFirestore(params: {
     };
     if (params.wamid) msgPayload.wamid = params.wamid.slice(0, 256);
     if (params.templateName) msgPayload.templateName = params.templateName.slice(0, 128);
-    if (params.imageUrl) {
-      msgPayload.imageUrl = params.imageUrl.slice(0, 1024);
-      msgPayload.mediaUrl = params.imageUrl.slice(0, 1024);
-    }
-    if (params.caption) msgPayload.caption = params.caption.slice(0, 1024);
-    if (params.errorMessage) msgPayload.errorMessage = params.errorMessage.slice(0, 500);
-    if (params.deliveryChannelUsed) msgPayload.deliveryChannelUsed = params.deliveryChannelUsed;
     batch.set(msgRef, msgPayload);
 
     batch.set(logRef, {
@@ -333,7 +326,7 @@ export async function appendMessageInFirestore(params: {
       ownerId: params.uid,
       conversationId: convId,
       direction: params.direction,
-      type: params.messageType,
+      type: params.messageType === 'template' ? 'template' : 'text',
       text: params.text.slice(0, 4096),
       timestampLabel: params.timestampLabel.slice(0, 32),
       status: params.status,
@@ -341,13 +334,6 @@ export async function appendMessageInFirestore(params: {
     };
     if (params.wamid) msgPayload.wamid = params.wamid.slice(0, 256);
     if (params.templateName) msgPayload.templateName = params.templateName.slice(0, 128);
-    if (params.imageUrl) {
-      msgPayload.imageUrl = params.imageUrl.slice(0, 1024);
-      msgPayload.mediaUrl = params.imageUrl.slice(0, 1024);
-    }
-    if (params.caption) msgPayload.caption = params.caption.slice(0, 1024);
-    if (params.errorMessage) msgPayload.errorMessage = params.errorMessage.slice(0, 500);
-    if (params.deliveryChannelUsed) msgPayload.deliveryChannelUsed = params.deliveryChannelUsed;
     batch.set(msgRef, msgPayload);
 
     batch.set(logRef, {

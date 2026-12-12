@@ -2930,6 +2930,22 @@ async function handleRamiControlCommand(msg) {
 // ==============================================================================
 const PORT = Number(process.env.BRIDGE_PORT || process.env.PORT || 3001);
 const app = express();
+// תמיכה מלאה בחיבור מעמודי HTTPS (Vercel / AI Studio) אל http://localhost:3001 (Chrome Private Network Access) + מנהרות ngrok/cloudflared
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  res.setHeader('Access-Control-Allow-Origin', origin || '*');
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, Accept, ngrok-skip-browser-warning, bypass-tunnel-reminder'
+  );
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+  return next();
+});
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
@@ -3283,6 +3299,8 @@ function initWhatsAppClients() {
 
 app.listen(PORT, '0.0.0.0', async () => {
   console.log(\`🚀 שרת נועה AI מאוחד פעיל על פורט \${PORT} (v\${LIVE_CONFIG.version})\`);
+  console.log(\`🌐 כתובת מקומית: http://localhost:\${PORT}/api/send (תומך Private Network Access)\`);
+  console.log(\`🔗 לחיבור מממשק HTTPS מרוחק/נייד, הרץ מנהרה: npx cloudflared tunnel --url http://localhost:\${PORT}\`);
   await syncDynamicConfigFromCloud();
   setInterval(() => {
     void syncDynamicConfigFromCloud();

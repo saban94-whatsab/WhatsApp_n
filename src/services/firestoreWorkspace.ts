@@ -636,13 +636,46 @@ export function buildGoogleCalendarTemplateUrl(ev: CalendarEventDoc): string {
 
 export const DEFAULT_LOCAL_BRIDGE_URL = 'http://localhost:3001';
 
+export function normalizeBridgeUrlInput(raw?: string): string {
+  let cleaned = String(raw || '').trim();
+  if (!cleaned) return '';
+  cleaned = cleaned.replace(/\/(api\/send|api\/live-snapshot|api\/contacts|health)\/?$/i, '');
+  cleaned = cleaned.replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(cleaned)) {
+    const isLocal = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?$/i.test(cleaned);
+    cleaned = `${isLocal ? 'http' : 'https'}://${cleaned}`;
+  }
+  return cleaned;
+}
+
+export function isLocalhostBridgeUrl(url: string): boolean {
+  return /^http:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i.test(
+    String(url || '').trim(),
+  );
+}
+
+export function isHttpsPageTargetingHttpLocal(url: string): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.location.protocol === 'https:' && isLocalhostBridgeUrl(url);
+}
+
+function buildBridgeHeaders(url: string, withJsonBody = false): Record<string, string> {
+  const headers: Record<string, string> = {Accept: 'application/json'};
+  if (withJsonBody) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (!isLocalhostBridgeUrl(url)) {
+    headers['ngrok-skip-browser-warning'] = 'true';
+    headers['bypass-tunnel-reminder'] = 'true';
+  }
+  return headers;
+}
+
 export function resolveLocalBridgeUrl(configuredBridgeUrl?: string): string {
-  const fromConfig = String(configuredBridgeUrl || '').trim().replace(/\/+$/, '');
+  const fromConfig = normalizeBridgeUrlInput(configuredBridgeUrl);
   if (fromConfig) return fromConfig;
   const env = (import.meta as unknown as {env?: Record<string, string | undefined>}).env || {};
-  const fromEnv = String(env.VITE_NOA_PUBLIC_URL || env.VITE_NOA_BRIDGE_URL || '')
-    .trim()
-    .replace(/\/+$/, '');
+  const fromEnv = normalizeBridgeUrlInput(env.VITE_NOA_PUBLIC_URL || env.VITE_NOA_BRIDGE_URL || '');
   if (fromEnv) return fromEnv;
   return DEFAULT_LOCAL_BRIDGE_URL;
 }
@@ -666,11 +699,12 @@ export async function fetchLocalBridgeSnapshot(bridgeUrl?: string): Promise<Brid
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 3500);
+  const reqHeaders = buildBridgeHeaders(trimmed, false);
 
   try {
     const res = await fetch(`${trimmed}/api/live-snapshot?limit=80`, {
       signal: controller.signal,
-      headers: {Accept: 'application/json'},
+      headers: reqHeaders,
     });
 
     if (res.ok) {
@@ -722,8 +756,8 @@ export async function fetchLocalBridgeSnapshot(bridgeUrl?: string): Promise<Brid
 
     // Fallback to older noa_server_2.mjs versions that only expose /health + /api/contacts
     const [healthRes, contactsRes] = await Promise.all([
-      fetch(`${trimmed}/health`, {signal: controller.signal}),
-      fetch(`${trimmed}/api/contacts?limit=80`, {signal: controller.signal}),
+      fetch(`${trimmed}/health`, {signal: controller.signal, headers: reqHeaders}),
+      fetch(`${trimmed}/api/contacts?limit=80`, {signal: controller.signal, headers: reqHeaders}),
     ]);
 
     if (!healthRes.ok) {
@@ -751,12 +785,13 @@ export async function fetchLocalBridgeSnapshot(bridgeUrl?: string): Promise<Brid
       chatMutes: {},
     };
   } catch (err) {
-    const msg =
-      err instanceof Error
-        ? err.name === 'AbortError'
-          ? 'השרת המקומי לא הגיב בזמן (Timeout)'
-          : err.message
-        : 'השרת המקומי לא זמין כעת';
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    const rawMsg = err instanceof Error ? err.message : 'השרת המקומי לא זמין כעת';
+    const msg = isTimeout
+      ? 'השרת המקומי לא הגיב בזמן (Timeout)'
+      : isHttpsPageTargetingHttpLocal(trimmed)
+        ? 'חסום חיבור HTTPS אל http://localhost:3001 — נדרשת כתובת מנהרת HTTPS (cloudflared / ngrok)'
+        : rawMsg;
     return {
       reachable: false,
       checkedAt,
@@ -795,7 +830,7 @@ export async function sendViaLocalBridge(
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: buildBridgeHeaders(trimmed, true),
       body: JSON.stringify({
         jid,
         text,
@@ -830,12 +865,15 @@ export async function sendViaLocalBridge(
   } catch (err) {
     const isTimeout = err instanceof Error && err.name === 'AbortError';
     const rawDetail = err instanceof Error ? err.message : 'שגיאת רשת';
+    const httpsBlocked = isHttpsPageTargetingHttpLocal(trimmed);
     return {
       ok: false,
       endpoint,
       error: isTimeout
         ? `השרת המקומי (${endpoint}) לא הגיב בזמן (Timeout 9 שניות). בדוק ש-noa_server_2.mjs פועל.`
-        : `לא ניתן להתחבר לשרת המקומי (${endpoint}) — ${rawDetail}. ודא ש-noa_server_2.mjs רץ או הגדר NOA_PUBLIC_URL בהגדרות השרת.`,
+        : httpsBlocked
+          ? `הדפדפן חסם חיבור מעמוד HTTPS אל ${endpoint} (${rawDetail}). הפעל מנהרת HTTPS (למשל npx cloudflared tunnel --url http://localhost:3001) והדבק את כתובת ה-https כאן ב״הגדר כתובת״, או עבור זמנית ל-Cloud API.`
+          : `לא ניתן להתחבר לשרת המקומי (${endpoint}) — ${rawDetail}. ודא ש-noa_server_2.mjs פועל או עדכן את כתובת השרת ב״הגדר כתובת״.`,
     };
   } finally {
     clearTimeout(timeout);
@@ -847,14 +885,14 @@ export async function toggleChatMuteOnLocalBridge(
   phoneKey: string,
   muted: boolean,
 ): Promise<boolean> {
-  const trimmed = String(bridgeUrl || '').trim().replace(/\/+$/, '');
+  const trimmed = normalizeBridgeUrlInput(bridgeUrl);
   if (!trimmed) return false;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 4000);
   try {
     const res = await fetch(`${trimmed}/api/chat-mute`, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: buildBridgeHeaders(trimmed, true),
       body: JSON.stringify({phoneKey, muted}),
       signal: controller.signal,
     });
