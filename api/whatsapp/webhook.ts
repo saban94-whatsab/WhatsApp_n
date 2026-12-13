@@ -2589,8 +2589,20 @@ async function sendCloudOneSignalPushToRami(params: {
   category: string;
   data?: Record<string, unknown>;
 }): Promise<void> {
-  const restApiKey = String(process.env.ONESIGNAL_REST_API_KEY || '').trim();
+  let restApiKey = String(process.env.ONESIGNAL_REST_API_KEY || '').trim();
+  if ((restApiKey.startsWith('"') && restApiKey.endsWith('"')) || (restApiKey.startsWith("'") && restApiKey.endsWith("'"))) {
+    restApiKey = restApiKey.slice(1, -1).trim();
+  }
   if (!restApiKey || !CLOUD_ONESIGNAL_APP_ID) return;
+
+  let authScheme: 'Key' | 'Basic' = restApiKey.startsWith('os_v2_') ? 'Key' : 'Basic';
+  if (/^key\s+/i.test(restApiKey)) {
+    authScheme = 'Key';
+    restApiKey = restApiKey.replace(/^key\s+/i, '').trim();
+  } else if (/^basic\s+/i.test(restApiKey)) {
+    authScheme = 'Basic';
+    restApiKey = restApiKey.replace(/^basic\s+/i, '').trim();
+  }
 
   const now = Date.now();
   if (cloudPushDedupMap.size > 200) {
@@ -2609,12 +2621,13 @@ async function sendCloudOneSignalPushToRami(params: {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const postPush = async (targeting: Record<string, unknown>) => {
+  const postPush = async (targeting: Record<string, unknown>, schemeOverride?: 'Key' | 'Basic') => {
+    const scheme = schemeOverride || authScheme;
     const res = await fetch('https://api.onesignal.com/notifications', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
-        Authorization: `Key ${restApiKey}`,
+        Authorization: `${scheme} ${restApiKey}`,
       },
       signal: AbortSignal.timeout(6000),
       body: JSON.stringify({
@@ -2631,16 +2644,21 @@ async function sendCloudOneSignalPushToRami(params: {
       recipients?: number;
       errors?: unknown;
     };
-    return {ok: res.ok, json};
+    return {ok: res.ok, status: res.status, json};
   };
 
   try {
-    let out =
+    const initialTargeting =
       targets.length > 0
-        ? await postPush({include_aliases: {external_id: targets}})
-        : await postPush({included_segments: ['Total Subscriptions']});
+        ? {include_aliases: {external_id: targets}}
+        : {included_segments: ['Total Subscriptions']};
+    let out = await postPush(initialTargeting);
+    if (!out.ok && (out.status === 401 || out.status === 403) && !restApiKey.startsWith('os_v2_')) {
+      out = await postPush(initialTargeting, authScheme === 'Basic' ? 'Key' : 'Basic');
+    }
     const errTxt = JSON.stringify(out.json?.errors || '');
     if (
+      out.ok &&
       targets.length > 0 &&
       (!out.json?.id || Number(out.json?.recipients || 0) === 0 || /not subscribed/i.test(errTxt)) &&
       process.env.ONESIGNAL_STRICT_EXTERNAL_ID !== 'true'

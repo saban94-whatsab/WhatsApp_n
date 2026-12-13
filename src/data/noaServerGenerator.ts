@@ -2671,8 +2671,17 @@ async function sendMenuWithImage(jid, profile, originalMsg = null) {
 }
 
 const ONESIGNAL_APP_ID = String(process.env.ONESIGNAL_APP_ID || '84b888ea-c334-4529-abb4-5616fbaa6f5c').trim();
-const ONESIGNAL_REST_API_KEY = String(process.env.ONESIGNAL_REST_API_KEY || '').trim();
+const ONESIGNAL_RAW_REST_KEY = String(process.env.ONESIGNAL_REST_API_KEY || '').trim().replace(/^["']|["']$/g, '').trim();
+const ONESIGNAL_AUTH_SCHEME = /^basic\\s+/i.test(ONESIGNAL_RAW_REST_KEY)
+  ? 'Basic'
+  : /^key\\s+/i.test(ONESIGNAL_RAW_REST_KEY)
+    ? 'Key'
+    : ONESIGNAL_RAW_REST_KEY.startsWith('os_v2_')
+      ? 'Key'
+      : 'Basic';
+const ONESIGNAL_REST_API_KEY = ONESIGNAL_RAW_REST_KEY.replace(/^(?:key|basic)\\s+/i, '').trim();
 const ONESIGNAL_TARGET_EXTERNAL_IDS = csvEnv('ONESIGNAL_TARGET_EXTERNAL_IDS', 'rami_owner,972508861080,140901368230048');
+const ONESIGNAL_PUBLIC_URL = String(process.env.NOA_PUBLIC_APP_URL || '').trim().replace(/\\/+$/, '');
 const PUSH_DEDUP_TTL_MS = 30000;
 const recentPushAlerts = new Map();
 
@@ -2683,6 +2692,16 @@ function pruneRecentPushAlerts(now = Date.now()) {
       recentPushAlerts.delete(k);
     }
   }
+}
+
+function resolveOneSignalUrl(rawUrl = '') {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  if (/^https?:\\/\\//i.test(s)) return s;
+  if (s.startsWith('/') && /^https?:\\/\\//i.test(ONESIGNAL_PUBLIC_URL)) {
+    return \`\${ONESIGNAL_PUBLIC_URL}\${s}\`;
+  }
+  return '';
 }
 
 async function sendOneSignalPushToRami({
@@ -2715,21 +2734,24 @@ async function sendOneSignalPushToRami({
   }
   recentPushAlerts.set(effectiveDedup, now);
 
-  const postNotification = async (targeting) => {
+  const safeUrl = resolveOneSignalUrl(url);
+
+  const postNotification = async (targeting, schemeOverride) => {
+    const scheme = schemeOverride || ONESIGNAL_AUTH_SCHEME;
     const payload = {
       app_id: ONESIGNAL_APP_ID,
       target_channel: 'push',
       headings: { he: cleanTitle, en: cleanTitle },
       contents: { he: cleanMessage, en: cleanMessage },
       data: { category, dedupKey: effectiveDedup, ...data },
-      ...(url ? { url } : {}),
+      ...(safeUrl ? { url: safeUrl } : {}),
       ...targeting
     };
     const res = await fetch('https://api.onesignal.com/notifications', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
-        Authorization: \`Key \${ONESIGNAL_REST_API_KEY}\`
+        Authorization: \`\${scheme} \${ONESIGNAL_REST_API_KEY}\`
       },
       signal: AbortSignal.timeout(7000),
       body: JSON.stringify(payload)
@@ -2739,12 +2761,18 @@ async function sendOneSignalPushToRami({
   };
 
   try {
-    let out = ONESIGNAL_TARGET_EXTERNAL_IDS.length
-      ? await postNotification({ include_aliases: { external_id: ONESIGNAL_TARGET_EXTERNAL_IDS } })
-      : await postNotification({ included_segments: ['Total Subscriptions'] });
+    const initialTargeting = ONESIGNAL_TARGET_EXTERNAL_IDS.length
+      ? { include_aliases: { external_id: ONESIGNAL_TARGET_EXTERNAL_IDS } }
+      : { included_segments: ['Total Subscriptions'] };
+    let out = await postNotification(initialTargeting);
+
+    if (!out.ok && (out.status === 401 || out.status === 403) && !ONESIGNAL_REST_API_KEY.startsWith('os_v2_')) {
+      out = await postNotification(initialTargeting, ONESIGNAL_AUTH_SCHEME === 'Basic' ? 'Key' : 'Basic');
+    }
 
     const errTxt = JSON.stringify(out.json?.errors || '');
     const noAliasTargets =
+      out.ok &&
       ONESIGNAL_TARGET_EXTERNAL_IDS.length > 0 &&
       (!out.json?.id || Number(out.json?.recipients || 0) === 0 || /not subscribed/i.test(errTxt));
 

@@ -296,7 +296,27 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    const callOneSignal = async (targeting: Record<string, unknown>) => {
+    const normalizeOneSignalKey = (raw: string) => {
+      let k = String(raw || '').trim();
+      if ((k.startsWith('"') && k.endsWith('"')) || (k.startsWith("'") && k.endsWith("'"))) {
+        k = k.slice(1, -1).trim();
+      }
+      if (/^key\s+/i.test(k)) {
+        return {scheme: 'Key' as const, token: k.replace(/^key\s+/i, '').trim()};
+      }
+      if (/^basic\s+/i.test(k)) {
+        return {scheme: 'Basic' as const, token: k.replace(/^basic\s+/i, '').trim()};
+      }
+      if (k.startsWith('os_v2_')) {
+        return {scheme: 'Key' as const, token: k};
+      }
+      return {scheme: 'Basic' as const, token: k};
+    };
+
+    const parsedKey = normalizeOneSignalKey(restApiKey);
+
+    const callOneSignal = async (targeting: Record<string, unknown>, authSchemeOverride?: 'Key' | 'Basic') => {
+      const scheme = authSchemeOverride || parsedKey.scheme;
       const payload = {
         app_id: appId,
         target_channel: 'push',
@@ -316,7 +336,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
-          Authorization: `Key ${restApiKey}`,
+          Authorization: `${scheme} ${parsedKey.token}`,
         },
         signal: AbortSignal.timeout(8000),
         body: JSON.stringify(payload),
@@ -330,13 +350,25 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       return {ok: osRes.ok, status: osRes.status, data};
     };
 
-    let result =
+    const initialTargeting =
       targetIds.length > 0
-        ? await callOneSignal({include_aliases: {external_id: targetIds}})
-        : await callOneSignal({included_segments: ['Total Subscriptions']});
+        ? {include_aliases: {external_id: targetIds}}
+        : {included_segments: ['Total Subscriptions']};
+
+    let result = await callOneSignal(initialTargeting);
+
+    // If legacy vs v2 key scheme mismatch caused 401/403 Access Denied, try alternate scheme once
+    if (!result.ok && (result.status === 401 || result.status === 403) && !parsedKey.token.startsWith('os_v2_')) {
+      const altScheme = parsedKey.scheme === 'Basic' ? 'Key' : 'Basic';
+      const retryRes = await callOneSignal(initialTargeting, altScheme);
+      if (retryRes.ok || (retryRes.status !== 401 && retryRes.status !== 403)) {
+        result = retryRes;
+      }
+    }
 
     const errText = JSON.stringify(result.data?.errors || '');
     const noAliasRecipients =
+      result.ok &&
       targetIds.length > 0 &&
       (!result.data?.id || Number(result.data?.recipients || 0) === 0 || /not subscribed/i.test(errText));
 
@@ -345,13 +377,22 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     }
 
     if (!result.ok) {
+      const rawErr =
+        typeof result.data?.errors === 'string'
+          ? result.data.errors
+          : JSON.stringify(result.data?.errors || 'OneSignal push failed');
+      const isAuthRejected = result.status === 401 || result.status === 403 || /access denied/i.test(rawErr);
+      const isOrgKey = parsedKey.token.startsWith('os_v2_org_');
+      const helpfulError = isAuthRejected
+        ? isOrgKey
+          ? 'הוזן Organization/User API Key של OneSignal (os_v2_org_...) במקום App API Key (os_v2_app_...). יש להפיק App API Key תחת Settings → Keys & IDs ב-OneSignal ולעדכן את ONESIGNAL_REST_API_KEY ב-Vercel.'
+          : 'מפתח ONESIGNAL_REST_API_KEY ב-Vercel נדחה ע״י OneSignal. ודא שהוזן App API Key תקין (מתחיל ב-os_v2_app_...) מתוך OneSignal → Settings → Keys & IDs עבור App ID 84b888ea-c334-4529-abb4-5616fbaa6f5c, ללא מרכאות וללא הקידומת Key.'
+        : rawErr;
       return res.status(result.status >= 400 && result.status < 600 ? result.status : 502).json({
         ok: false,
         configured: true,
-        error:
-          typeof result.data?.errors === 'string'
-            ? result.data.errors
-            : JSON.stringify(result.data?.errors || 'OneSignal push failed'),
+        error: helpfulError,
+        rawError: rawErr,
       });
     }
 
