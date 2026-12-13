@@ -75,6 +75,21 @@ export function cosineSimilarity(vecA: number[], vecB: number[]): number {
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
+export function classifyConversationCategory(text = '', senderName = ''): 'business' | 'personal' {
+  const combined = normalizeHebrewAndText(`${senderName} ${text}`);
+  const bizScore = [
+    /שק(?:ים)?|בל(?:ה|ות)|מלט|חול|סומסום|טוף|טיט|גבס|בלוק|משטח/i,
+    /פלסטומר|תרמוקיר|ad\s?\d{2,4}|איטום|רובה|דבק|הובל|מנוף|פריק|הזמנ|מק[״"']?ט|סבן/i,
+  ].reduce((acc, rx) => acc + (rx.test(combined) ? 1 : 0), 0);
+
+  const personalScore = [
+    /אמא|אבא|משפח|אדל|אחי|אחותי|אשתי|בעלי|ילד/i,
+    /מרגיש(?:ה)?|בריאות|רופא|בבית|שבת שלום|נשמ|אוהב/i,
+  ].reduce((acc, rx) => acc + (rx.test(combined) ? 1 : 0), 0);
+
+  return personalScore > bizScore ? 'personal' : 'business';
+}
+
 export function searchWorkspaceConversationsSemantic(
   query: string,
   chats: UnifiedChatSummary[],

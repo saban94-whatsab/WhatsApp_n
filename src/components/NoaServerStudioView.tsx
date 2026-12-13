@@ -324,7 +324,10 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const handleDownloadFullServerMjs = (e?: React.SyntheticEvent) => {
+  const handleDownloadNamedServerMjs = (
+    filename: 'noa_server_2.mjs' | 'noa_server_v2_3.mjs',
+    e?: React.SyntheticEvent,
+  ) => {
     if (e) {
       e.preventDefault();
       e.stopPropagation();
@@ -334,14 +337,18 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'noa_server_2.mjs';
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
     setSaveNotice({
       ok: true,
-      text: 'קובץ השרת המלא noa_server_2.mjs הורד למחשב עם כל העריכות שלך והסנכרון הדינאמי.',
+      text: `קובץ השרת המלא ${filename} הורד למחשב עם הזיכרון הסמנטי, קטלוג ח. סבן והסנכרון הדינאמי.`,
     });
     setTimeout(() => setSaveNotice(null), 4000);
+  };
+
+  const handleDownloadFullServerMjs = (e?: React.SyntheticEvent) => {
+    handleDownloadNamedServerMjs('noa_server_2.mjs', e);
   };
 
   const handleCopyFullServerMjs = async () => {
@@ -2189,12 +2196,20 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                     <p className="text-xs font-semibold text-emerald-950">
                       הורדת קובץ השרת המלא להרצה (
                       <code dir="ltr" className="font-mono">
+                        noa_server_v2_3.mjs
+                      </code>{' '}
+                      /{' '}
+                      <code dir="ltr" className="font-mono">
                         noa_server_2.mjs
                       </code>
                       )
                     </p>
                     <p className="mt-0.5 text-[11px] text-emerald-800">
-                      כולל את כל ההגדרות, התפריט, הטלפונים, המדיה, הכלים והמשימות שערכת — פלוס משיכה חיה מ-
+                      כולל חיבור לזיכרון הסמנטי (
+                      <code dir="ltr" className="font-mono">
+                        semantic_conversation_memory.mjs
+                      </code>
+                      ), שליפה ישירה מקטלוג ח. סבן עם <code dir="ltr" className="font-mono">session.lastProduct</code>, ומשיכה חיה מ-
                       <code dir="ltr" className="font-mono">
                         /api/noa/config
                       </code>{' '}
@@ -2204,7 +2219,11 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => void handleCopyFullServerMjs()}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void handleCopyFullServerMjs();
+                      }}
                       className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-xs font-medium text-emerald-800 hover:bg-emerald-50"
                     >
                       {copiedFullServer ? (
@@ -2218,6 +2237,14 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                           <span>העתק קובץ מלא</span>
                         </>
                       )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => handleDownloadNamedServerMjs('noa_server_v2_3.mjs', e)}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-600 bg-white px-3 text-xs font-medium text-emerald-800 hover:bg-emerald-50"
+                    >
+                      <FileCode2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>הורד noa_server_v2_3.mjs</span>
                     </button>
                     <button
                       type="button"

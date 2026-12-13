@@ -23,6 +23,116 @@ function hashTokenToIndex(token, dim = VECTOR_DIM) {
   return Math.abs(hash) % dim;
 }
 
+const BUSINESS_SIGNAL_PATTERNS = [
+  /שק(?:ים)?|בל(?:ה|ות)|מלט|חול|סומסום|טוף|טיט|גבס|בלוק(?:ים)?|קלקר|פלט(?:ה|ות)|משטח/i,
+  /פלסטומר|תרמוקיר|ad\s?\d{2,4}|איטום|רובה|פריימר|דבק|צבע|צינור|ברזל/i,
+  /הובל(?:ה|ות)|מנוף|פריק(?:ה|ת)|משאית|סמיטריילר|סידור|הזמנ(?:ה|ות)|הצעת מחיר|מק[״"']?ט|חשבונית/i,
+  /אתר\s*בני(?:יה|ה)|קבלן|ח\.?\s*סבן|החרש\s*10|התלמיד\s*6|מילון\s*לוגסטי|סניף|מחסן/i,
+  /أسمنت|رمل|بلاط|غراء|شحن|ونش|موقع|طلب|كتالوج/i
+];
+
+const PERSONAL_SIGNAL_PATTERNS = [
+  /אמא|אבא|משפח(?:ה|תי)|אדל|אחי(?:ים)?|אחותי|אשתי|בעלי|ילד(?:ה|ים|ות)/i,
+  /מרגיש(?:ה)?|בריאות|רופא|תרופ(?:ה|ות)|מחל(?:ה|ות)|בבית|ארוח(?:ה|ת)\s*ערב|שבת\s*שלום/i,
+  /חבר\s*שלי|אח\s*שלי|געגוע|אוהב(?:ת)?|נשמ(?:ה|תי)|יום\s*הולדת|חופש(?:ה)?|טיול/i
+];
+
+export function classifyConversationCategory({
+  text = '',
+  replyText = '',
+  senderName = '',
+  chatId = '',
+  explicitCategory = 'auto',
+  metadata = {}
+} = {}) {
+  const meta = metadata && typeof metadata === 'object' ? metadata : {};
+  const combined = normalizeHebrewAndText([senderName, text, replyText].filter(Boolean).join(' '));
+
+  const isHardPersonal = Boolean(
+    meta.isMom ||
+    meta.isFriend ||
+    meta.personalOnly ||
+    meta.role === 'family' ||
+    meta.role === 'friend' ||
+    explicitCategory === 'family' ||
+    explicitCategory === 'friend'
+  );
+
+  let bizScore = 0;
+  for (const rx of BUSINESS_SIGNAL_PATTERNS) {
+    if (rx.test(combined)) bizScore += 1;
+  }
+
+  let personalScore = 0;
+  for (const rx of PERSONAL_SIGNAL_PATTERNS) {
+    if (rx.test(combined)) personalScore += 1;
+  }
+
+  let subCategory = 'business_general';
+  if (/הזמנ|כמה שקים|תוסיף|להוסיף להזמנה|מזמין/i.test(combined)) {
+    subCategory = 'business_order';
+  } else if (/הובל|מנוף|פריק|כתובת|נ\.?צ|waze|מיקום|סידור|משאית/i.test(combined)) {
+    subCategory = 'business_logistics';
+  } else if (/מוצר|מק[״"']?ט|מפרט|פלסטומר|תרמוקיר|ad\s?\d+|מילון/i.test(combined)) {
+    subCategory = 'business_product';
+  }
+
+  if (isHardPersonal) {
+    return {
+      category: 'personal',
+      subCategory: meta.isMom ? 'personal_family' : 'personal_chat',
+      confidence: 1,
+      source: 'hard_personal_isolation'
+    };
+  }
+
+  const normalizedExplicit = String(explicitCategory || '').trim().toLowerCase();
+  if (normalizedExplicit === 'personal') {
+    return {
+      category: 'personal',
+      subCategory: personalScore > 0 ? 'personal_family' : 'personal_chat',
+      confidence: 0.95,
+      source: 'explicit_personal'
+    };
+  }
+
+  if (normalizedExplicit === 'business') {
+    return {
+      category: 'business',
+      subCategory,
+      confidence: 0.95,
+      source: 'explicit_business'
+    };
+  }
+
+  // סיווג אוטומטי מלא כאשר לא הועברה קטגוריה קשיחה (auto / unknown / empty)
+  if (personalScore > bizScore) {
+    return {
+      category: 'personal',
+      subCategory: /אמא|אבא|משפח|אדל|ילד/i.test(combined) ? 'personal_family' : 'personal_chat',
+      confidence: Number(Math.min(0.98, 0.6 + personalScore * 0.15).toFixed(2)),
+      source: 'auto_classifier'
+    };
+  }
+
+  if (bizScore > 0) {
+    return {
+      category: 'business',
+      subCategory,
+      confidence: Number(Math.min(0.98, 0.6 + bizScore * 0.12).toFixed(2)),
+      source: 'auto_classifier'
+    };
+  }
+
+  const fallbackPersonal = String(chatId || '').includes('972523402355');
+  return {
+    category: fallbackPersonal ? 'personal' : 'business',
+    subCategory: fallbackPersonal ? 'personal_family' : 'business_general',
+    confidence: 0.5,
+    source: 'auto_default'
+  };
+}
+
 // יצירת וקטור סמנטי מקומי (מילים + תת-מחרוזות/n-grams להטיות בעברית)
 export function buildLocalSemanticVector(text = '', dim = VECTOR_DIM) {
   const vec = new Array(dim).fill(0);
@@ -107,6 +217,17 @@ export function cosineSimilarity(vecA = [], vecB = []) {
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
+export function formatCompactSemanticLines(results = []) {
+  return (results || []).map((hit, idx) => {
+    const pct = Math.round(Number(hit.score || 0) * 100);
+    const catBadge = hit.category === 'personal' ? 'אישי' : 'עסקי';
+    const tsShort = hit.timestamp ? String(hit.timestamp).slice(0, 16).replace('T', ' ') : '';
+    const msg = String(hit.text || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+    const rep = String(hit.replyText || '').replace(/\s+/g, ' ').trim().slice(0, 70);
+    return `${idx + 1}. [${pct}%|${catBadge}] ${hit.senderName || hit.chatId} (${tsShort}): ${msg || rep}${msg && rep ? ` -> ${rep}` : ''}`;
+  });
+}
+
 export class SemanticConversationStore {
   constructor({ storePath = DEFAULT_STORE_PATH, firestore = null, collectionName = 'noa_conversations_semantic', apiKey = process.env.GEMINI_API_KEY } = {}) {
     this.storePath = storePath;
@@ -136,20 +257,29 @@ export class SemanticConversationStore {
     await fs.rename(tmpPath, this.storePath);
   }
 
-  // שמירת תור שיחה (הודעה + תגובה + וקטור סמנטי + מטא-דאטה)
+  // שמירת תור שיחה (הודעה + תגובה + וקטור סמנטי + סיווג קטגוריה אוטומטי)
   async saveConversation({
     chatId,
     senderName = '',
     role = 'user',
     text = '',
     replyText = '',
-    category = 'business',
+    category = 'auto',
     metadata = {}
   }) {
     await this.init();
 
     const combinedText = [senderName, text, replyText].filter(Boolean).join('\n').trim();
     if (!combinedText) return null;
+
+    const classification = classifyConversationCategory({
+      text,
+      replyText,
+      senderName,
+      chatId,
+      explicitCategory: category,
+      metadata
+    });
 
     const vector = await computeSemanticVector(combinedText, { apiKey: this.apiKey });
     const localVector = vector.length === VECTOR_DIM ? vector : buildLocalSemanticVector(combinedText, VECTOR_DIM);
@@ -160,14 +290,21 @@ export class SemanticConversationStore {
       chatId: String(chatId || '').trim(),
       senderName: String(senderName || '').trim(),
       role: String(role || 'user'),
-      category: String(category || 'business'),
+      category: classification.category,
+      subCategory: classification.subCategory,
       text: String(text || '').trim(),
       replyText: String(replyText || '').trim(),
       combinedText,
       vector,
       localVector,
       vectorDim: vector.length,
-      metadata: metadata && typeof metadata === 'object' ? metadata : {}
+      metadata: {
+        ...(metadata && typeof metadata === 'object' ? metadata : {}),
+        autoCategory: classification.category,
+        subCategory: classification.subCategory,
+        classificationConfidence: classification.confidence,
+        classificationSource: classification.source
+      }
     };
 
     this.records.push(record);
@@ -222,6 +359,7 @@ export class SemanticConversationStore {
           senderName: item.senderName,
           role: item.role,
           category: item.category,
+          subCategory: item.subCategory || item.metadata?.subCategory || '',
           text: item.text,
           replyText: item.replyText,
           metadata: item.metadata || {},
@@ -236,24 +374,71 @@ export class SemanticConversationStore {
 }
 
 // ==============================================================================
-// הרצה ישירה משורת הפקודה (CLI) לחיפוש סמנטי מיידי
-// דוגמה: node semantic_conversation_memory.mjs "איך אדל מרגישה ומה עשו היום"
+// הרצה ישירה משורת הפקודה (CLI) לחיפוש סמנטי מיידי (תומך --compact)
+// דוגמאות:
+//   node semantic_conversation_memory.mjs "איך אדל מרגישה ומה עשו היום"
+//   node semantic_conversation_memory.mjs --compact "איך אדל מרגישה ומה עשו היום"
 // ==============================================================================
+export function parseSemanticCliArgs(argv = []) {
+  let compact = false;
+  let category = null;
+  let topK = 5;
+  const queryParts = [];
+
+  for (const arg of argv) {
+    if (arg === '--compact' || arg === '-c') {
+      compact = true;
+    } else if (arg.startsWith('--category=')) {
+      category = arg.slice('--category='.length).trim() || null;
+    } else if (arg.startsWith('--cat=')) {
+      category = arg.slice('--cat='.length).trim() || null;
+    } else if (arg.startsWith('--top=')) {
+      const n = Number(arg.slice('--top='.length));
+      if (Number.isFinite(n) && n > 0) topK = Math.min(25, Math.floor(n));
+    } else {
+      queryParts.push(arg);
+    }
+  }
+
+  return {
+    compact,
+    category,
+    topK,
+    query: queryParts.join(' ').trim()
+  };
+}
+
 const currentFile = fileURLToPath(import.meta.url);
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(currentFile)) {
-  const query = process.argv.slice(2).join(' ').trim();
+  const parsedArgs = parseSemanticCliArgs(process.argv.slice(2));
   const store = new SemanticConversationStore();
 
   (async () => {
     await store.init();
-    if (!query) {
+    if (!parsedArgs.query) {
       console.log(`ℹ️ נטענו ${store.records.length} שיחות מהמאגר: ${store.storePath}`);
-      console.log('💡 שימוש: node semantic_conversation_memory.mjs "איך אדל מרגישה ומה עשו היום"');
+      console.log('💡 שימוש: node semantic_conversation_memory.mjs [--compact] [--cat=personal|business] "איך אדל מרגישה ומה עשו היום"');
       return;
     }
 
-    const results = await store.searchSemantic(query, { topK: 5, minScore: 0.1 });
-    console.log(`\n🔍 תוצאות חיפוש סמנטי עבור: "${query}" (מתוך ${store.records.length} רשומות)\n`);
+    const results = await store.searchSemantic(parsedArgs.query, {
+      topK: parsedArgs.topK,
+      minScore: 0.1,
+      category: parsedArgs.category
+    });
+
+    if (parsedArgs.compact) {
+      if (results.length === 0) {
+        console.log('אין תוצאות תואמות.');
+        return;
+      }
+      for (const line of formatCompactSemanticLines(results)) {
+        console.log(line);
+      }
+      return;
+    }
+
+    console.log(`\n🔍 תוצאות חיפוש סמנטי עבור: "${parsedArgs.query}" (מתוך ${store.records.length} רשומות)\n`);
     if (results.length === 0) {
       console.log('לא נמצאו שיחות תואמות מעל סף הדמיון.');
       return;
@@ -261,7 +446,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(currentFil
 
     for (const [idx, hit] of results.entries()) {
       const pct = Math.round(hit.score * 100);
-      console.log(`${idx + 1}. [${pct}% התאמה | ${hit.category}] ${hit.senderName || hit.chatId} (${hit.timestamp})`);
+      const subTag = hit.subCategory ? `/${hit.subCategory}` : '';
+      console.log(`${idx + 1}. [${pct}% התאמה | ${hit.category}${subTag}] ${hit.senderName || hit.chatId} (${hit.timestamp})`);
       if (hit.text) console.log(`   💬 הודעה: ${hit.text}`);
       if (hit.replyText) console.log(`   🤖 תגובה: ${hit.replyText}`);
     }

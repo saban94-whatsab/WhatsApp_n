@@ -1274,76 +1274,151 @@ function resolveCloudMediaPoolMatches(queryText: string, liveConfig: LiveNoaConf
   return hits;
 }
 
+const CLOUD_SABAN_CATALOG_URL =
+  process.env.SABAN_CATALOG_URL?.trim() ||
+  'https://script.google.com/macros/s/AKfycbwlPtsyadNCPUqgNlTWGMTObqiGWsrJZJpNv9kTLnX_ptL-FcwAuBxo89DS1A5yoRjq/exec';
+
+let cloudCatalogCache: {items: Array<Record<string, unknown>>; ts: number} = {items: [], ts: 0};
+
+async function getCloudSabanCatalog(forceRefresh = false): Promise<Array<Record<string, unknown>>> {
+  const now = Date.now();
+  if (!forceRefresh && cloudCatalogCache.items.length > 0 && now - cloudCatalogCache.ts < 5 * 60 * 1000) {
+    return cloudCatalogCache.items;
+  }
+  const res = await fetch(CLOUD_SABAN_CATALOG_URL, {
+    method: 'GET',
+    redirect: 'follow',
+    signal: AbortSignal.timeout(6500),
+  });
+  if (!res.ok) return [];
+  const data = (await res.json().catch(() => ({}))) as {
+    products?: Array<Record<string, unknown>>;
+    rows?: Array<Record<string, unknown>>;
+    data?: Array<Record<string, unknown>>;
+  };
+  const items = Array.isArray(data.products)
+    ? data.products
+    : Array.isArray(data.rows)
+      ? data.rows
+      : Array.isArray(data.data)
+        ? data.data
+        : [];
+  cloudCatalogCache = {items, ts: now};
+  return items;
+}
+
 async function lookupCloudCatalogProductImage(
   queryText: string,
-): Promise<{urls: string[]; productLabel: string; defaultCaption?: string}> {
-  const gasUrl = String(process.env.GAS_WEBAPP_URL || '').trim();
-  if (!gasUrl || !isSafeCloudMediaUrl(gasUrl)) {
-    return {urls: [], productLabel: ''};
-  }
+): Promise<{urls: string[]; productLabel: string; defaultCaption?: string; matchedProduct?: Record<string, unknown>}> {
   try {
     const cleanQ = String(queryText || '')
-      .replace(/^(?:מוצר|מילון\s*לוגסטי|פרטי\s*מוצר|שלח(?:י)?\s*תמונה\s*(?:של)?|תמונה\s*(?:של)?)\s*/i, '')
+      .replace(/^(?:מוצר|כרטיס\s*מוצר|מפרט(?:\s*טכני)?|מילון\s*לוגסטי|פרטי\s*מוצר|שלח(?:י)?\s*תמונה\s*(?:של)?|תמונה\s*(?:של)?)\s*/i, '')
       .trim()
-      .slice(0, 80);
-    if (!cleanQ) return {urls: [], productLabel: ''};
+      .toLowerCase()
+      .slice(0, 120);
+    if (!cleanQ || cleanQ.length < 2) return {urls: [], productLabel: ''};
 
-    const res = await fetch(gasUrl, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      signal: AbortSignal.timeout(5000),
-      body: JSON.stringify({action: 'getCatalog', query: cleanQ, q: cleanQ}),
-    });
-    if (!res.ok) return {urls: [], productLabel: ''};
-    const data = (await res.json().catch(() => ({}))) as {
-      rows?: Array<Record<string, unknown>>;
-      products?: Array<Record<string, unknown>>;
-      data?: Array<Record<string, unknown>>;
-    };
-    const rows = Array.isArray(data.rows)
-      ? data.rows
-      : Array.isArray(data.products)
-        ? data.products
-        : Array.isArray(data.data)
-          ? data.data
-          : [];
-    if (!rows.length) return {urls: [], productLabel: ''};
+    let products = await getCloudSabanCatalog(false);
+    if (!products.length && process.env.GAS_WEBAPP_URL?.trim() && isSafeCloudMediaUrl(process.env.GAS_WEBAPP_URL.trim())) {
+      const res = await fetch(process.env.GAS_WEBAPP_URL.trim(), {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        signal: AbortSignal.timeout(5000),
+        body: JSON.stringify({action: 'getCatalog', query: cleanQ, q: cleanQ}),
+      });
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {
+          rows?: Array<Record<string, unknown>>;
+          products?: Array<Record<string, unknown>>;
+          data?: Array<Record<string, unknown>>;
+        };
+        products = data.products || data.rows || data.data || [];
+      }
+    }
+    if (!products.length) return {urls: [], productLabel: ''};
 
-    const top = rows[0];
-    const name = String(top.name || top['שם מוצר'] || top['שם'] || top.sku || cleanQ).trim();
-    const sku = String(top.sku || top['מק"ט'] || top['מקט'] || '').trim();
-    const pkg = String(top.pkg || top['אריזה'] || top.unit || top['יחידה'] || '').trim();
-    const weight = String(top.weightTon || top['משקל'] || '').trim();
+    let best: Record<string, unknown> | null = null;
+    let bestScore = 0;
+
+    for (const p of products) {
+      let score = 0;
+      const sku = String(p.sku || p['מק"ט'] || p['מקט'] || '').toLowerCase().trim();
+      const name = String(p.name || p['שם מוצר'] || p['שם'] || '').toLowerCase().trim();
+      const kw = Array.isArray(p.keywords)
+        ? p.keywords.join(' ').toLowerCase()
+        : String(p.keywords || '').toLowerCase();
+      const category = String(p.category || '').toLowerCase();
+      const techSpec = String(p.techSpec || '').toLowerCase();
+
+      if (sku && (cleanQ === sku || cleanQ.includes(sku))) score += 100;
+      if (name && (name.includes(cleanQ) || cleanQ.includes(name))) score += 75;
+      if (kw && kw.includes(cleanQ)) score += 60;
+
+      for (const tok of cleanQ.split(/[\s,./()״"'-]+/).filter((t) => t.length >= 2)) {
+        if (sku && sku === tok) score += 80;
+        if (name.includes(tok)) score += 15;
+        if (kw.includes(tok)) score += 15;
+        if (category.includes(tok)) score += 8;
+        if (techSpec.includes(tok)) score += 6;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = p;
+      }
+    }
+
+    if (!best || bestScore < 20) return {urls: [], productLabel: ''};
+
+    const name = String(best.name || best['שם מוצר'] || best.sku || cleanQ).trim();
+    const sku = String(best.sku || best['מק"ט'] || best['מקט'] || '').trim();
+    const category = String(best.category || '').trim();
+    const unit = String(best.unit || best.pkg || best['אריזה'] || best['יחידה'] || '').trim();
+    const weightKg = best.weightKg ?? best.weight ?? best['משקל'] ?? '';
+    const techSpec = String(best.techSpec || '').trim();
+    const deposit = String(best.deposit || '').trim();
+    const warehouse = String(best.warehouse || '').trim();
+    const driver = String(best.driver || '').trim();
+
     const rawCandidates = [
-      top.imageUrl,
-      top.image_url,
-      top.imgUrl,
-      top.img,
-      top.image,
-      top.photoUrl,
-      top.photo,
-      top.picture,
-      top.mediaUrl,
-      top['תמונה'],
-      top['תמונת מוצר'],
-      top['קישור תמונה'],
-      top['קישור לתמונה'],
+      best.imageUrl,
+      best.image_url,
+      best.imgUrl,
+      best.img,
+      best.image,
+      best.photoUrl,
+      best.photo,
+      best.picture,
+      best.mediaUrl,
+      best['תמונה'],
+      best['תמונת מוצר'],
     ]
       .map((v) => toDirectCloudMediaUrl(String(v || '').trim()))
       .filter((u) => u && isSafeCloudMediaUrl(u) && !/youtube\.com|youtu\.be/i.test(u));
 
     const captionLines = [
-      `📦 *${name}*`,
-      sku ? `• *מק"ט:* ${sku}` : null,
-      pkg || weight ? `• *אריזה / משקל:* ${[pkg, weight ? `${weight} טון` : ''].filter(Boolean).join(' · ')}` : null,
+      `🧱 *כרטיס מוצר: ${name}*`,
+      '━━━━━━━━━━━━━━━━━━━━━━━━',
+      sku ? `• *מק״ט:* ${sku}` : null,
+      category ? `• *קטגוריה:* ${category}` : null,
+      unit ? `• *יחידת מידה:* ${unit}` : null,
+      weightKg ? `• *משקל יח׳:* ${weightKg} ק״ג` : null,
+      techSpec ? `• *מפרט:* ${techSpec}` : null,
+      deposit ? `• *פיקדון:* ${deposit}` : null,
+      warehouse ? `• *מחסן:* ${warehouse}` : null,
+      driver ? `• *שיוך נהג ומשאית:* ${driver}` : null,
       '',
-      '👉 רוצה שאוסיף את המוצר להזמנה?',
+      '👉 *האם להוסיף את המוצר להזמנה או לשריין הובלה?*',
+      '1. ➕ הוסף להזמנה',
+      '2. 🚚 תאם הובלה',
+      '0. 0️⃣ תפריט ראשי',
     ].filter((l) => l !== null);
 
     return {
       urls: Array.from(new Set(rawCandidates)),
       productLabel: name || sku,
       defaultCaption: captionLines.join('\n'),
+      matchedProduct: best,
     };
   } catch {
     return {urls: [], productLabel: ''};
