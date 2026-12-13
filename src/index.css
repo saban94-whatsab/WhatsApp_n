@@ -11,13 +11,33 @@
   html {
     font-family: var(--font-sans);
     direction: rtl;
+    overscroll-behavior-y: contain;
+    -webkit-tap-highlight-color: transparent;
   }
 
   body {
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    overscroll-behavior-y: contain;
+    background-color: #F4F6F8;
+    color: #0F172A;
+  }
+
+  input,
+  textarea,
+  select {
+    font-size: 16px;
   }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }

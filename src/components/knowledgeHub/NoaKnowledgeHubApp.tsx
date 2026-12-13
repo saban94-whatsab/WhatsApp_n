@@ -1,0 +1,895 @@
+import {User, signOut} from 'firebase/auth';
+import {CheckCircle2, CloudOff, LogOut, RefreshCw} from 'lucide-react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {auth} from '../../firebase';
+import {
+  createSimulatorRunInFirestore,
+  deleteContactKnowledgeItemInFirestore,
+  markSimulatorRunSavedAsRuleInFirestore,
+  saveFullContactCardInFirestore,
+  subscribeContactKnowledgeItems,
+  subscribeSimulatorRuns,
+  upsertContactKnowledgeItemInFirestore,
+} from '../../services/firestoreKnowledgeHub';
+import {
+  createNoaInquiryInFirestore,
+  formatDisplayPhone,
+  isHarelContactKey,
+  normalizePhoneKey,
+} from '../../services/firestoreWorkspace';
+import {runNoaSimulation} from '../../services/noaSimulatorEngine';
+import {
+  cacheCloudContactsLocally,
+  flushSyncOutbox,
+  getAllLocalContacts,
+  getAllLocalKnowledgeItems,
+  getAllLocalSimulatorRuns,
+  putLocalContact,
+  putLocalKnowledgeItem,
+  putLocalSimulatorRun,
+  removeLocalKnowledgeItem,
+  saveLocalThenCloud,
+  subscribeSyncStatus,
+  verifyLocalRecordExists,
+} from '../../services/offlineSyncEngine';
+import {
+  ContactCardTabId,
+  ContactKnowledgeItemDoc,
+  KnowledgeHubScreenId,
+  NoaSimulatorRunDoc,
+  OutboxMutationItem,
+  SyncStatusSnapshot,
+  SyncStepStatus,
+} from '../../types/knowledgeHub';
+import {NoaServerConfig} from '../../types/noaServer';
+import {NoaInquiryDoc, WhatsappContactMemory} from '../../types/noaWorkspace';
+import {PWAInstallButton} from '../PWAInstallButton';
+import {BottomNav} from './BottomNav';
+import {ContactCardScreen} from './ContactCardScreen';
+import {ContactsScreen} from './ContactsScreen';
+import {KnowledgeCenterScreen} from './KnowledgeCenterScreen';
+import {SimulatorScreen} from './SimulatorScreen';
+import {SyncStatusScreen} from './SyncStatusScreen';
+import {UnsavedGuardSheet} from './UnsavedGuardSheet';
+
+interface NoaKnowledgeHubAppProps {
+  user: User;
+  isAdminUser: boolean;
+  cloudContacts: WhatsappContactMemory[];
+  inquiries: NoaInquiryDoc[];
+  noaConfig: NoaServerConfig;
+  bridgeReachable: boolean;
+  onOpenLegacyWorkspace: () => void;
+}
+
+type PendingNavigationIntent =
+  | {type: 'screen'; screen: KnowledgeHubScreenId}
+  | {type: 'card_tab'; tab: ContactCardTabId}
+  | {type: 'select_contact'; phoneKey: string};
+
+function readInitialScreen(): KnowledgeHubScreenId {
+  if (typeof window === 'undefined') return 'contacts';
+  const param = new URLSearchParams(window.location.search).get('screen');
+  if (
+    param === 'contacts' ||
+    param === 'card' ||
+    param === 'simulator' ||
+    param === 'knowledge' ||
+    param === 'sync'
+  ) {
+    return param;
+  }
+  return 'contacts';
+}
+
+export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
+  user,
+  isAdminUser,
+  cloudContacts,
+  inquiries,
+  noaConfig,
+  bridgeReachable,
+  onOpenLegacyWorkspace,
+}) => {
+  const uid = user.uid;
+
+  const [activeScreen, setActiveScreen] = useState<KnowledgeHubScreenId>(readInitialScreen);
+  const [activeCardTab, setActiveCardTab] = useState<ContactCardTabId>('identity');
+  const [selectedPhoneKey, setSelectedPhoneKey] = useState<string>('');
+
+  const [localContacts, setLocalContacts] = useState<WhatsappContactMemory[]>([]);
+  const [cloudKnowledge, setCloudKnowledge] = useState<ContactKnowledgeItemDoc[]>([]);
+  const [localKnowledge, setLocalKnowledge] = useState<ContactKnowledgeItemDoc[]>([]);
+  const [cloudSimRuns, setCloudSimRuns] = useState<NoaSimulatorRunDoc[]>([]);
+  const [localSimRuns, setLocalSimRuns] = useState<NoaSimulatorRunDoc[]>([]);
+
+  const [syncStatus, setSyncStatus] = useState<SyncStatusSnapshot>({
+    isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+    pendingCount: 0,
+    outbox: [],
+    lastSuccessfulSyncAtMs: null,
+    lastError: null,
+    isFlushing: false,
+  });
+
+  // Contact Card draft guard state
+  const [isCardDirty, setIsCardDirty] = useState(false);
+  const [cardSyncStep, setCardSyncStep] = useState<SyncStepStatus>('idle');
+  const [cardStatusMsg, setCardStatusMsg] = useState<string | null>(null);
+  const latestDraftToSaveRef = useRef<WhatsappContactMemory | null>(null);
+
+  // Simulator persistence state
+  const [isSimulating, setIsSimulating] = useState(false);
+  const [simHasPendingSave, setSimHasPendingSave] = useState(false);
+  const [simSyncStep, setSimSyncStep] = useState<SyncStepStatus>('idle');
+  const [simStatusMsg, setSimStatusMsg] = useState<string | null>(null);
+  const [lastSavedRunId, setLastSavedRunId] = useState<string | null>(null);
+
+  // Guard drawer state
+  const [guardIntent, setGuardIntent] = useState<PendingNavigationIntent | null>(null);
+  const [isGuardSaving, setIsGuardSaving] = useState(false);
+
+  // 1. Load local IndexedDB caches immediately on mount (<15ms startup even offline)
+  const refreshLocalCaches = useCallback(async () => {
+    const [contacts, knowledge, runs] = await Promise.all([
+      getAllLocalContacts(),
+      getAllLocalKnowledgeItems(),
+      getAllLocalSimulatorRuns(),
+    ]);
+    setLocalContacts(contacts);
+    setLocalKnowledge(knowledge);
+    setLocalSimRuns(runs);
+  }, []);
+
+  useEffect(() => {
+    void refreshLocalCaches();
+    return subscribeSyncStatus((snap) => setSyncStatus(snap));
+  }, [refreshLocalCaches]);
+
+  // Cache cloud contacts into IndexedDB safely when snapshot arrives
+  useEffect(() => {
+    if (cloudContacts.length > 0) {
+      void cacheCloudContactsLocally(cloudContacts).then(() => getAllLocalContacts().then(setLocalContacts));
+    }
+  }, [cloudContacts]);
+
+  // 2. Subscribe to Firestore knowledge subcollection for active contact
+  useEffect(() => {
+    if (!uid || !selectedPhoneKey || selectedPhoneKey.startsWith('temp_')) {
+      setCloudKnowledge([]);
+      return;
+    }
+    return subscribeContactKnowledgeItems(
+      uid,
+      isAdminUser,
+      selectedPhoneKey,
+      (items) => {
+        setCloudKnowledge(items);
+        items.forEach((item) => {
+          void putLocalKnowledgeItem(item);
+        });
+      },
+      () => {
+        // Offline / partial failure falls back seamlessly to IndexedDB localKnowledge
+      },
+    );
+  }, [uid, isAdminUser, selectedPhoneKey]);
+
+  // 3. Subscribe to Firestore simulator runs
+  useEffect(() => {
+    if (!uid) return;
+    return subscribeSimulatorRuns(
+      uid,
+      isAdminUser,
+      (runs) => {
+        setCloudSimRuns(runs);
+        runs.slice(0, 30).forEach((run) => {
+          void putLocalSimulatorRun(run);
+        });
+      },
+      () => {
+        // Offline falls back to IndexedDB localSimRuns
+      },
+    );
+  }, [uid, isAdminUser]);
+
+  // Merge cloud + local contacts (local wins if pending in outbox or newer updatedAtMs)
+  const pendingPhoneKeys = useMemo(
+    () => new Set(syncStatus.outbox.map((m) => m.targetPhoneKey).filter(Boolean)),
+    [syncStatus.outbox],
+  );
+
+  const mergedContacts = useMemo(() => {
+    const map = new Map<string, WhatsappContactMemory>();
+    for (const c of cloudContacts) {
+      if (c.phoneKey) map.set(c.phoneKey, c);
+    }
+    for (const local of localContacts) {
+      if (!local.phoneKey) continue;
+      const existing = map.get(local.phoneKey);
+      if (
+        !existing ||
+        pendingPhoneKeys.has(local.phoneKey) ||
+        (local.updatedAtMs || 0) > (existing.updatedAtMs || 0)
+      ) {
+        map.set(local.phoneKey, local);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
+  }, [cloudContacts, localContacts, pendingPhoneKeys]);
+
+  // Default first contact if none selected
+  useEffect(() => {
+    if (!selectedPhoneKey && mergedContacts.length > 0) {
+      setSelectedPhoneKey(mergedContacts[0].phoneKey);
+    }
+  }, [selectedPhoneKey, mergedContacts]);
+
+  const activeContact = useMemo(
+    () => mergedContacts.find((c) => c.phoneKey === selectedPhoneKey) || null,
+    [mergedContacts, selectedPhoneKey],
+  );
+
+  const activeContactKnowledge = useMemo(() => {
+    const map = new Map<string, ContactKnowledgeItemDoc>();
+    for (const k of cloudKnowledge) map.set(k.id, k);
+    for (const k of localKnowledge) {
+      if (k.contactPhoneKey === selectedPhoneKey) {
+        const existing = map.get(k.id);
+        if (!existing || k.updatedAtMs >= existing.updatedAtMs) {
+          map.set(k.id, k);
+        }
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.updatedAtMs - a.updatedAtMs;
+    });
+  }, [cloudKnowledge, localKnowledge, selectedPhoneKey]);
+
+  const mergedSimRuns = useMemo(() => {
+    const map = new Map<string, NoaSimulatorRunDoc>();
+    for (const r of cloudSimRuns) map.set(r.id, r);
+    for (const r of localSimRuns) {
+      const existing = map.get(r.id);
+      if (!existing || r.updatedAtMs >= existing.updatedAtMs) {
+        map.set(r.id, r);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+  }, [cloudSimRuns, localSimRuns]);
+
+  // 4. Outbox Cloud Executor + Automatic Online / Visibility Flush
+  const executeOutboxMutation = useCallback(
+    async (item: OutboxMutationItem) => {
+      if (item.type === 'contact_upsert') {
+        const contact = item.payload.contact as WhatsappContactMemory;
+        await saveFullContactCardInFirestore({uid, contact});
+        return;
+      }
+      if (item.type === 'knowledge_upsert') {
+        const knowledgeItem = item.payload.item as ContactKnowledgeItemDoc;
+        await upsertContactKnowledgeItemInFirestore({uid, item: knowledgeItem});
+        return;
+      }
+      if (item.type === 'knowledge_delete') {
+        const phoneKey = String(item.payload.phoneKey || item.targetPhoneKey);
+        const itemId = String(item.payload.itemId || '');
+        if (phoneKey && itemId) {
+          await deleteContactKnowledgeItemInFirestore(phoneKey, itemId);
+        }
+        return;
+      }
+      if (item.type === 'simulator_run_create') {
+        const run = item.payload.run as NoaSimulatorRunDoc;
+        await createSimulatorRunInFirestore({uid, run});
+        return;
+      }
+      if (item.type === 'simulator_run_mark_saved') {
+        const runId = String(item.payload.runId || '');
+        if (runId) {
+          await markSimulatorRunSavedAsRuleInFirestore(runId, true);
+        }
+      }
+    },
+    [uid],
+  );
+
+  const handleFlushOutbox = useCallback(
+    async (mutationId?: string) => {
+      await flushSyncOutbox(executeOutboxMutation, mutationId);
+      await refreshLocalCaches();
+    },
+    [executeOutboxMutation, refreshLocalCaches],
+  );
+
+  useEffect(() => {
+    const onOnline = () => {
+      void handleFlushOutbox();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        void handleFlushOutbox();
+      }
+    };
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [handleFlushOutbox]);
+
+  // Keep global Service Worker guard flag updated
+  useEffect(() => {
+    const locked =
+      isCardDirty ||
+      simHasPendingSave ||
+      syncStatus.pendingCount > 0 ||
+      cardSyncStep === 'saving_local' ||
+      cardSyncStep === 'uploading_cloud';
+
+    window.__NOA_UNSAVED_GUARD__ = locked;
+    if (!locked && window.__NOA_PENDING_SW_UPDATE__) {
+      const applyUpdate = window.__NOA_PENDING_SW_UPDATE__;
+      window.__NOA_PENDING_SW_UPDATE__ = null;
+      void applyUpdate(true);
+    }
+  }, [isCardDirty, simHasPendingSave, syncStatus.pendingCount, cardSyncStep]);
+
+  // Android Hardware Back Guard
+  useEffect(() => {
+    if (!isCardDirty && !simHasPendingSave) return;
+    const handlePopState = () => {
+      window.history.pushState({noaGuard: true}, '');
+      setGuardIntent({type: 'screen', screen: 'contacts'});
+    };
+    window.history.pushState({noaGuard: true}, '');
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [isCardDirty, simHasPendingSave]);
+
+  // 5. Mutations (Local -> Cloud -> Verify)
+  const saveContactCard = useCallback(
+    async (draft: WhatsappContactMemory): Promise<boolean> => {
+      latestDraftToSaveRef.current = draft;
+      const stamped: WhatsappContactMemory = {
+        ...draft,
+        ownerId: draft.ownerId || uid,
+        updatedAtMs: Date.now(),
+      };
+
+      const res = await saveLocalThenCloud({
+        type: 'contact_upsert',
+        targetPhoneKey: stamped.phoneKey,
+        label: `כרטיס ${stamped.identity.displayName || formatDisplayPhone(stamped.phoneKey)}`,
+        payload: {contact: stamped},
+        writeLocal: async () => {
+          await putLocalContact(stamped);
+          await refreshLocalCaches();
+        },
+        verifyLocal: () => verifyLocalRecordExists('contacts', stamped.phoneKey),
+        syncCloud: async () => {
+          await saveFullContactCardInFirestore({uid, contact: stamped});
+        },
+        onStep: setCardSyncStep,
+      });
+
+      setCardStatusMsg(res.message);
+      if (res.ok) {
+        setIsCardDirty(false);
+        return true;
+      }
+      return false;
+    },
+    [uid, refreshLocalCaches],
+  );
+
+  const handleCreateNewContact = useCallback(
+    async (input: {
+      displayName: string;
+      phone: string;
+      role: 'business' | 'family' | 'friend';
+      companyName?: string;
+      notes?: string;
+    }): Promise<{ok: boolean; message: string}> => {
+      const phoneKey = normalizePhoneKey(input.phone);
+      if (!phoneKey) {
+        return {ok: false, message: 'מספר הטלפון אינו תקין'};
+      }
+      const nowIso = new Date().toISOString();
+      const isHarel = isHarelContactKey(phoneKey, noaConfig.routingConfig);
+      const isPersonal = input.role === 'family' || input.role === 'friend';
+
+      const newDoc: WhatsappContactMemory = {
+        phoneKey,
+        ownerId: uid,
+        rawIdentifiers: [phoneKey, `${phoneKey}@c.us`],
+        identity: {
+          phoneKey,
+          rawIdentifiers: [phoneKey, `${phoneKey}@c.us`],
+          displayName: input.displayName,
+          role: isHarel ? 'blocked' : input.role,
+          tier: isPersonal
+            ? input.role === 'family'
+              ? 'FAMILY_CORE'
+              : 'PERSONAL_FRIENDS'
+            : 'BUSINESS',
+          isMom: false,
+          isFriend: input.role === 'friend',
+          isHarel,
+        },
+        business_context: isPersonal
+          ? {
+              customerNo: '',
+              companyName: '',
+              sites: [],
+              defaultUnloading: '',
+              preferredBranch: '',
+              openOrdersSummary: '',
+              lastOrderAt: '',
+            }
+          : {
+              customerNo: '',
+              companyName: input.companyName || '',
+              sites: [],
+              defaultUnloading: '',
+              preferredBranch: '',
+              openOrdersSummary: input.notes || '',
+              lastOrderAt: '',
+            },
+        personal_context: isPersonal
+          ? {
+              relationshipNotes: input.notes || '',
+              preferences: '',
+              toneRules: '',
+              lastPersonalNoteAt: nowIso,
+            }
+          : {
+              relationshipNotes: '',
+              preferences: '',
+              toneRules: '',
+              lastPersonalNoteAt: '',
+            },
+        conversation_state: {
+          stage: isPersonal ? 'PERSONAL' : 'ROOT',
+          lastIntent: '',
+          sharedLocation: null,
+          lastSeenAt: nowIso,
+          messageCount: 0,
+          isMuted: isHarel,
+        },
+        recent_turns: [],
+        updatedAtMs: Date.now(),
+        source: 'firestore',
+      };
+
+      const res = await saveLocalThenCloud({
+        type: 'contact_upsert',
+        targetPhoneKey: phoneKey,
+        label: `יצירת איש קשר ${input.displayName}`,
+        payload: {contact: newDoc},
+        writeLocal: async () => {
+          await putLocalContact(newDoc);
+          await refreshLocalCaches();
+        },
+        verifyLocal: () => verifyLocalRecordExists('contacts', phoneKey),
+        syncCloud: async () => {
+          await saveFullContactCardInFirestore({uid, contact: newDoc});
+        },
+        onStep: setCardSyncStep,
+      });
+
+      if (res.ok) {
+        setSelectedPhoneKey(phoneKey);
+        setActiveScreen('card');
+        setActiveCardTab('identity');
+        setCardStatusMsg(res.message);
+        return {ok: true, message: res.message};
+      }
+      return {ok: false, message: res.error || res.message};
+    },
+    [uid, noaConfig.routingConfig, refreshLocalCaches],
+  );
+
+  const handleSaveKnowledgeItem = useCallback(
+    async (item: ContactKnowledgeItemDoc): Promise<boolean> => {
+      const normalizedItem: ContactKnowledgeItemDoc = {
+        ...item,
+        ownerId: item.ownerId || uid,
+        updatedAtMs: Date.now(),
+      };
+
+      const res = await saveLocalThenCloud({
+        type: 'knowledge_upsert',
+        targetPhoneKey: normalizedItem.contactPhoneKey,
+        label: `ידע: ${normalizedItem.title}`,
+        payload: {item: normalizedItem},
+        writeLocal: async () => {
+          await putLocalKnowledgeItem(normalizedItem);
+          await refreshLocalCaches();
+        },
+        verifyLocal: () => verifyLocalRecordExists('knowledge_items', normalizedItem.id),
+        syncCloud: async () => {
+          await upsertContactKnowledgeItemInFirestore({uid, item: normalizedItem});
+        },
+        onStep: setCardSyncStep,
+      });
+
+      setCardStatusMsg(res.message);
+      return res.ok;
+    },
+    [uid, refreshLocalCaches],
+  );
+
+  const handleDeleteKnowledgeItem = useCallback(
+    async (itemId: string): Promise<boolean> => {
+      if (!selectedPhoneKey) return false;
+      const res = await saveLocalThenCloud({
+        type: 'knowledge_delete',
+        targetPhoneKey: selectedPhoneKey,
+        label: 'מחיקת פריט ידע',
+        payload: {phoneKey: selectedPhoneKey, itemId},
+        writeLocal: async () => {
+          await removeLocalKnowledgeItem(itemId);
+          await refreshLocalCaches();
+        },
+        verifyLocal: async () => true,
+        syncCloud: async () => {
+          await deleteContactKnowledgeItemInFirestore(selectedPhoneKey, itemId);
+        },
+        onStep: setCardSyncStep,
+      });
+      setCardStatusMsg(res.message);
+      return res.ok;
+    },
+    [selectedPhoneKey, refreshLocalCaches],
+  );
+
+  const handleRunSimulation = useCallback(
+    async (input: {
+      phoneKey: string;
+      tempName?: string;
+      question: string;
+    }): Promise<NoaSimulatorRunDoc | null> => {
+      setIsSimulating(true);
+      setSimStatusMsg('מריץ סימולציה ושומר תוצאה...');
+      try {
+        const contact =
+          input.phoneKey === '__temp__'
+            ? null
+            : mergedContacts.find((c) => c.phoneKey === input.phoneKey) || null;
+        const contactRules = contact
+          ? localKnowledge
+              .concat(cloudKnowledge)
+              .filter((k) => k.contactPhoneKey === contact.phoneKey)
+          : [];
+
+        const runDoc = await runNoaSimulation({
+          uid,
+          contact,
+          tempName: input.tempName,
+          question: input.question,
+          knowledgeItems: contactRules,
+          noaConfig,
+        });
+
+        const res = await saveLocalThenCloud({
+          type: 'simulator_run_create',
+          targetPhoneKey: runDoc.contactPhoneKey,
+          label: `סימולציה: ${runDoc.question.slice(0, 36)}`,
+          payload: {run: runDoc},
+          writeLocal: async () => {
+            await putLocalSimulatorRun(runDoc);
+            await refreshLocalCaches();
+          },
+          verifyLocal: () => verifyLocalRecordExists('simulator_runs', runDoc.id),
+          syncCloud: async () => {
+            await createSimulatorRunInFirestore({uid, run: runDoc});
+          },
+          onStep: setSimSyncStep,
+        });
+
+        setSimStatusMsg(res.message);
+        if (res.ok) {
+          setLastSavedRunId(runDoc.id);
+        }
+        return runDoc;
+      } finally {
+        setIsSimulating(false);
+      }
+    },
+    [uid, mergedContacts, localKnowledge, cloudKnowledge, noaConfig, refreshLocalCaches],
+  );
+
+  const handleSaveRunAsKnowledge = useCallback(
+    async (run: NoaSimulatorRunDoc): Promise<boolean> => {
+      if (!run.contactPhoneKey || run.contactPhoneKey.startsWith('temp_')) return false;
+      const now = Date.now();
+      const newRule: ContactKnowledgeItemDoc = {
+        id: `know_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        ownerId: uid,
+        contactPhoneKey: run.contactPhoneKey,
+        scope: run.scope,
+        category: run.scope === 'personal' ? 'tone_rule' : 'general',
+        title: run.question.slice(0, 80),
+        content: run.answer.slice(0, 600),
+        source: 'simulator',
+        pinned: true,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+
+      const savedRuleOk = await handleSaveKnowledgeItem(newRule);
+      if (!savedRuleOk) return false;
+
+      const updatedRun: NoaSimulatorRunDoc = {
+        ...run,
+        savedAsRule: true,
+        updatedAtMs: Date.now(),
+      };
+      await saveLocalThenCloud({
+        type: 'simulator_run_mark_saved',
+        targetPhoneKey: run.contactPhoneKey,
+        label: 'סימון תוצאת סימולטור כידע קבוע',
+        payload: {runId: run.id},
+        writeLocal: async () => {
+          await putLocalSimulatorRun(updatedRun);
+          await refreshLocalCaches();
+        },
+        verifyLocal: () => verifyLocalRecordExists('simulator_runs', run.id),
+        syncCloud: async () => {
+          await markSimulatorRunSavedAsRuleInFirestore(run.id, true);
+        },
+      });
+      return true;
+    },
+    [uid, handleSaveKnowledgeItem, refreshLocalCaches],
+  );
+
+  // 6. Guarded Navigation Pipeline
+  const applyNavigationIntent = useCallback((intent: PendingNavigationIntent) => {
+    if (intent.type === 'screen') {
+      setActiveScreen(intent.screen);
+      return;
+    }
+    if (intent.type === 'card_tab') {
+      setActiveCardTab(intent.tab);
+      return;
+    }
+    if (intent.type === 'select_contact') {
+      setSelectedPhoneKey(intent.phoneKey);
+      setActiveScreen('card');
+      setActiveCardTab('identity');
+    }
+  }, []);
+
+  const requestGuardedAction = useCallback(
+    (intent: PendingNavigationIntent) => {
+      if (isCardDirty || simHasPendingSave) {
+        setGuardIntent(intent);
+        return;
+      }
+      applyNavigationIntent(intent);
+    },
+    [isCardDirty, simHasPendingSave, applyNavigationIntent],
+  );
+
+  const handleGuardSaveAndContinue = async () => {
+    if (!guardIntent) return;
+    if (simHasPendingSave) {
+      setGuardIntent(null);
+      return;
+    }
+    if (latestDraftToSaveRef.current || activeContact) {
+      setIsGuardSaving(true);
+      const targetDraft = latestDraftToSaveRef.current || activeContact!;
+      const ok = await saveContactCard(targetDraft);
+      setIsGuardSaving(false);
+      if (ok) {
+        const nextIntent = guardIntent;
+        setGuardIntent(null);
+        applyNavigationIntent(nextIntent);
+      }
+    }
+  };
+
+  return (
+    <div className="flex min-h-dvh flex-col bg-[#F4F6F8] text-[#0F172A]">
+      {/* Compact Mobile-First Header */}
+      <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-[#CBD5E1] bg-white px-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <img
+            src="/icon.svg"
+            alt="לוגו נועה AI"
+            className="h-8 w-8 shrink-0 rounded-lg"
+            width={32}
+            height={32}
+          />
+          <div className="min-w-0 leading-tight">
+            <span className="block truncate text-sm font-bold text-[#0F172A]">
+              נועה AI · מרכז הידע
+            </span>
+            <span className="flex items-center gap-1 text-[11px] font-medium text-[#475569]">
+              {!syncStatus.isOnline ? (
+                <>
+                  <CloudOff className="h-3 w-3 text-[#B45309]" aria-hidden="true" />
+                  <span className="text-[#B45309]">לא מקוון · נשמר במכשיר</span>
+                </>
+              ) : syncStatus.pendingCount > 0 ? (
+                <>
+                  <RefreshCw className="h-3 w-3 text-[#B45309]" aria-hidden="true" />
+                  <span className="text-[#B45309] tabular-nums">
+                    {syncStatus.pendingCount} ממתינים לסנכרון
+                  </span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="h-3 w-3 text-[#15803D]" aria-hidden="true" />
+                  <span className="text-[#15803D]">הכול מסונכרן</span>
+                </>
+              )}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <PWAInstallButton compact />
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              void signOut(auth);
+            }}
+            aria-label="התנתקות"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#CBD5E1] bg-white text-[#475569] hover:text-[#0F172A]"
+          >
+            <LogOut className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Active Screen */}
+      <main className="flex-1 overflow-x-hidden">
+        {activeScreen === 'contacts' && (
+          <ContactsScreen
+            contacts={mergedContacts}
+            selectedPhoneKey={selectedPhoneKey}
+            pendingPhoneKeys={pendingPhoneKeys}
+            routingConfig={noaConfig.routingConfig}
+            onSelectContact={(phoneKey) =>
+              requestGuardedAction({type: 'select_contact', phoneKey})
+            }
+            onCreateContact={handleCreateNewContact}
+          />
+        )}
+
+        {activeScreen === 'card' && (
+          <ContactCardScreen
+            contact={activeContact}
+            knowledgeItems={activeContactKnowledge}
+            routingConfig={noaConfig.routingConfig}
+            activeTab={activeCardTab}
+            isDirty={isCardDirty}
+            syncStep={cardSyncStep}
+            statusMessage={cardStatusMsg}
+            onChangeTab={(tab) => requestGuardedAction({type: 'card_tab', tab})}
+            onDirtyChange={(dirty) => {
+              setIsCardDirty(dirty);
+              if (dirty) {
+                setCardSyncStep('dirty');
+                setCardStatusMsg('יש שינויים שלא נשמרו');
+              }
+            }}
+            onBackToContacts={() =>
+              requestGuardedAction({type: 'screen', screen: 'contacts'})
+            }
+            onSaveDraft={saveContactCard}
+            onSaveKnowledgeItem={handleSaveKnowledgeItem}
+            onDeleteKnowledgeItem={handleDeleteKnowledgeItem}
+            onOpenInSimulator={() =>
+              requestGuardedAction({type: 'screen', screen: 'simulator'})
+            }
+            onCreateHandoffReminder={async () => {
+              if (!activeContact) return;
+              await createNoaInquiryInFirestore({
+                uid,
+                contactPhoneKey: activeContact.phoneKey,
+                contactName:
+                  activeContact.identity.displayName ||
+                  formatDisplayPhone(activeContact.phoneKey),
+                scope:
+                  activeContact.identity.role === 'family' ||
+                  activeContact.identity.role === 'friend'
+                    ? 'personal'
+                    : 'business',
+                category: 'handoff',
+                summary: `תזכורת חזרה ממרכז הידע: ${activeContact.identity.displayName}`,
+                status: 'handed_off',
+                assignee: 'ראמי',
+              });
+              setCardStatusMsg('נפתחה פניית חזרה לראמי');
+            }}
+          />
+        )}
+
+        {activeScreen === 'simulator' && (
+          <SimulatorScreen
+            contacts={mergedContacts}
+            selectedPhoneKey={selectedPhoneKey}
+            runs={mergedSimRuns}
+            isSimulating={isSimulating}
+            syncStep={simSyncStep}
+            saveStatusMessage={simStatusMsg}
+            lastSavedRunId={lastSavedRunId}
+            onSelectContactKey={(pk) => {
+              if (pk !== '__temp__') {
+                setSelectedPhoneKey(pk);
+              }
+            }}
+            onRunSimulation={handleRunSimulation}
+            onSaveRunAsKnowledge={handleSaveRunAsKnowledge}
+            onUnlockNextQuestion={() => setSimStatusMsg(null)}
+            onSaveStateChange={setSimHasPendingSave}
+          />
+        )}
+
+        {activeScreen === 'knowledge' && (
+          <KnowledgeCenterScreen
+            contacts={mergedContacts}
+            allKnowledgeItemsCount={localKnowledge.length + cloudKnowledge.length}
+            simulatorRuns={mergedSimRuns}
+            inquiries={inquiries}
+            noaConfig={noaConfig}
+            syncStatus={syncStatus}
+            bridgeReachable={bridgeReachable}
+            onOpenLegacyStudio={onOpenLegacyWorkspace}
+          />
+        )}
+
+        {activeScreen === 'sync' && (
+          <SyncStatusScreen
+            syncStatus={syncStatus}
+            onSyncAllNow={() => handleFlushOutbox()}
+            onRetryItem={(id) => handleFlushOutbox(id)}
+          />
+        )}
+      </main>
+
+      {/* Fixed 5-Item Mobile Bottom Navigation */}
+      <BottomNav
+        activeScreen={activeScreen}
+        pendingCount={syncStatus.pendingCount}
+        isOnline={syncStatus.isOnline}
+        onSelectScreen={(screen) => requestGuardedAction({type: 'screen', screen})}
+      />
+
+      {/* Save-Before-Next Guard Sheet */}
+      <UnsavedGuardSheet
+        open={Boolean(guardIntent)}
+        reason={
+          simHasPendingSave
+            ? 'שמירת השאלה והתוצאה בענן ובמכשיר עדיין בתהליך.'
+            : 'שמור את השינויים בכרטיס לפני המעבר כדי שנועה תשתמש במידע המעודכן.'
+        }
+        canDiscard={!simHasPendingSave}
+        isSaving={isGuardSaving}
+        onSaveAndContinue={!simHasPendingSave ? () => void handleGuardSaveAndContinue() : undefined}
+        onStay={() => setGuardIntent(null)}
+        onDiscard={
+          !simHasPendingSave
+            ? () => {
+                setIsCardDirty(false);
+                setCardSyncStep('idle');
+                setCardStatusMsg(null);
+                const next = guardIntent;
+                setGuardIntent(null);
+                if (next) applyNavigationIntent(next);
+              }
+            : undefined
+        }
+      />
+    </div>
+  );
+};

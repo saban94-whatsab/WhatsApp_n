@@ -1,0 +1,398 @@
+import {NoaServerConfig} from '../types/noaServer';
+import {ContactKnowledgeItemDoc, NoaSimulatorRunDoc} from '../types/knowledgeHub';
+import {WhatsappContactMemory} from '../types/noaWorkspace';
+import {
+  formatDisplayPhone,
+  isGroupIdentifier,
+  isHarelContactKey,
+  isPersonalContactKey,
+} from './firestoreWorkspace';
+import {classifyConversationCategory, normalizeHebrewAndText} from './semanticConversationMemory';
+
+export const SABAN_CATALOG_URL =
+  'https://script.google.com/macros/s/AKfycbwlPtsyadNCPUqgNlTWGMTObqiGWsrJZJpNv9kTLnX_ptL-FcwAuBxo89DS1A5yoRjq/exec';
+
+export interface CatalogProductEntry {
+  sku: string;
+  name: string;
+  keywords: string;
+  slangKeywords?: string;
+  techSpec?: string;
+  manufacturer?: string;
+  usage?: string;
+  standard?: string;
+  consumption?: string;
+  packaging?: string;
+  imageUrl?: string;
+  priceList?: string;
+  discount?: string;
+  netPrice?: string;
+}
+
+const BUILTIN_FALLBACK_CATALOG: CatalogProductEntry[] = [
+  {
+    sku: 'AD700',
+    name: 'פלסטומר AD700 (25 ק״ג)',
+    keywords: 'פלסטומר ad700 700 תרמוקיר בידוד טיח תרמי طين عازل',
+    slangKeywords: 'פלאסטומר 700 ad',
+    manufacturer: 'תרמוקיר (Thermokir)',
+    usage: 'טיח תרמי אקוסטי קל ליישום חיצוני ופנימי',
+    standard: 'ת״י 1414 / EN 998-1',
+    consumption: 'כ-6–7 ק״ג למ״ר בעובי 1 ס״מ',
+    packaging: 'שק 25 ק״ג (40 שקים במשטח)',
+    imageUrl: '',
+  },
+  {
+    sku: 'BG-BOND',
+    name: 'דבק קרמיקה C2TE סבן / בי.ג׳י',
+    keywords: 'דבק קרמיקה פורצלן גרניט ריצוף חיפוי c2te بلاط غراء',
+    slangKeywords: 'דבק פורצלן דבק רצפים',
+    manufacturer: 'בי.ג׳י בונד / ח. סבן',
+    usage: 'הדבקת אריחי פורצלן וקרמיקה במידות גדולות פנים וחוץ',
+    standard: 'EN 12004 C2TE',
+    consumption: 'כ-5 ק״ג למ״ר במאלג׳ 10 מ״מ',
+    packaging: 'שק 25 ק״ג',
+  },
+  {
+    sku: 'CEM-25',
+    name: 'מלט פורטלנד אפור (25 ק״ג)',
+    keywords: 'מלט שקים צמנט אפור בטון יציקה اسمنت شوال',
+    slangKeywords: 'מלט אפור שק מלט',
+    manufacturer: 'נשר מפעלי מלט',
+    usage: 'הכנת בטון, טיח, תשתית וריצוף',
+    standard: 'ת״י 1',
+    consumption: 'לפי יחס התערובת הנדרש באתר',
+    packaging: 'שק 25 ק״ג / משטח 64 שקים',
+  },
+  {
+    sku: 'SUMSUM-B',
+    name: 'באלה סומסום / חול מחצבה (כ-1 טון)',
+    keywords: 'סומסום חול בלה באלה רצפים מצע ביג בג رمل سمسم بالة',
+    slangKeywords: 'בלה חול ביגבג סומסום',
+    manufacturer: 'מחצבות ח. סבן',
+    usage: 'מצע לריצוף, מילוי וטיח חוץ',
+    standard: 'ת״י 3',
+    consumption: 'כ-1.6 טון למ״ק',
+    packaging: 'שק ענק (באלה) ~1 טון להרמה במנוף',
+  },
+];
+
+let catalogCache: {items: CatalogProductEntry[]; ts: number} = {items: [], ts: 0};
+
+export async function getLiveSabanCatalog(forceRefresh = false): Promise<{
+  items: CatalogProductEntry[];
+  source: 'gas_live' | 'cache' | 'fallback';
+}> {
+  const now = Date.now();
+  if (!forceRefresh && catalogCache.items.length > 0 && now - catalogCache.ts < 5 * 60 * 1000) {
+    return {items: catalogCache.items, source: 'cache'};
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(SABAN_CATALOG_URL, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = (await res.json()) as {products?: Array<Record<string, unknown>>};
+    const raw = Array.isArray(data?.products) ? data.products : [];
+    const mapped: CatalogProductEntry[] = raw.map((p) => ({
+      sku: String(p.sku || p.makat || ''),
+      name: String(p.name || p.title || ''),
+      keywords: String(p.keywords || ''),
+      slangKeywords: String(p.slangKeywords || p.slang || ''),
+      techSpec: String(p.techSpec || p.spec || ''),
+      manufacturer: String(p.manufacturer || 'ח. סבן'),
+      usage: String(p.usage || ''),
+      standard: String(p.standard || ''),
+      consumption: String(p.consumption || ''),
+      packaging: String(p.packaging || ''),
+      imageUrl: String(p.imageUrl || ''),
+      priceList: String(p.priceList || ''),
+      discount: String(p.discount || ''),
+      netPrice: String(p.netPrice || ''),
+    })).filter((item) => item.name || item.sku);
+
+    if (mapped.length > 0) {
+      catalogCache = {items: mapped, ts: now};
+      return {items: mapped, source: 'gas_live'};
+    }
+  } catch {
+    // Fallback below
+  }
+
+  return {items: BUILTIN_FALLBACK_CATALOG, source: 'fallback'};
+}
+
+function matchCatalogProduct(query: string, items: CatalogProductEntry[]): CatalogProductEntry | null {
+  const cleanQ = normalizeHebrewAndText(query);
+  if (!cleanQ) return null;
+  const qTokens = cleanQ.split(' ').filter((w) => w.length >= 2);
+
+  let best: CatalogProductEntry | null = null;
+  let bestScore = 0;
+
+  for (const item of items) {
+    let score = 0;
+    const sku = normalizeHebrewAndText(item.sku);
+    const name = normalizeHebrewAndText(item.name);
+    const kw = normalizeHebrewAndText(`${item.keywords} ${item.slangKeywords || ''}`);
+
+    if (sku && (cleanQ === sku || cleanQ.includes(sku))) score += 100;
+    if (name && (name.includes(cleanQ) || cleanQ.includes(name))) score += 75;
+    if (kw && kw.includes(cleanQ)) score += 60;
+
+    for (const token of qTokens) {
+      if (sku && sku.includes(token)) score += 45;
+      if (name && name.includes(token)) score += 28;
+      if (kw && kw.includes(token)) score += 20;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = item;
+    }
+  }
+
+  return bestScore >= 28 ? best : null;
+}
+
+export interface RunSimulatorParams {
+  uid: string;
+  contact: WhatsappContactMemory | null;
+  tempName?: string;
+  tempPhone?: string;
+  question: string;
+  knowledgeItems: ContactKnowledgeItemDoc[];
+  noaConfig: NoaServerConfig;
+}
+
+export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaSimulatorRunDoc> {
+  const now = Date.now();
+  const rawQuestion = params.question.trim();
+  const qNorm = normalizeHebrewAndText(rawQuestion);
+  const phoneKey =
+    params.contact?.phoneKey ||
+    params.tempPhone?.replace(/[^\d]/g, '') ||
+    `temp_${now.toString(36)}`;
+  const contactName =
+    params.contact?.identity.displayName ||
+    params.tempName?.trim() ||
+    (params.contact ? formatDisplayPhone(params.contact.phoneKey) : 'לקוח זמני בסימולטור');
+
+  // 1. Iron Rule Check: Harel & @g.us
+  const isBlockedGroup = isGroupIdentifier(phoneKey) || isGroupIdentifier(params.tempPhone || '');
+  const isBlockedHarel =
+    Boolean(params.contact?.identity.isHarel) ||
+    isHarelContactKey(phoneKey, params.noaConfig.routingConfig) ||
+    isHarelContactKey(params.tempPhone || '', params.noaConfig.routingConfig);
+
+  if (isBlockedGroup || isBlockedHarel || params.contact?.identity.role === 'blocked') {
+    return {
+      id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      ownerId: params.uid,
+      contactPhoneKey: phoneKey,
+      contactName,
+      question: rawQuestion,
+      answer:
+        '⛔ חסימת ברזל פעילה: נועה אינה משיבה אוטומטית למספר חסום (הראל / קבוצת ווטסאפ). ההודעה סומנה למעקב ידני בלבד אצל ראמי.',
+      toolUsed: 'safety_iron_rule_block',
+      memoryUsed: 'חוק ברזל: הראל (050-5227724 / 261572232536250) וקבוצות @g.us חסומים',
+      scope: 'business',
+      confidence: 100,
+      expectedStage: 'BLOCKED',
+      handoffRequired: true,
+      handoffReason: 'מספר חסום על פי חוק ברזל — דורש החלטת ראמי בלבד',
+      savedAsRule: false,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+  }
+
+  // 2. Scope & Context Isolation
+  const personalFlags = params.contact
+    ? isPersonalContactKey(params.contact, params.contact.phoneKey, params.noaConfig.routingConfig)
+    : {isPersonal: false, isMom: false, isFriend: false};
+  const heuristicScope = classifyConversationCategory(rawQuestion, contactName);
+  const scope: 'business' | 'personal' = personalFlags.isPersonal
+    ? 'personal'
+    : params.contact
+      ? 'business'
+      : heuristicScope;
+
+  const relevantKnowledge = params.knowledgeItems
+    .filter((k) => k.scope === scope)
+    .slice(0, 6);
+
+  const memorySummaryParts: string[] = [];
+  if (scope === 'personal') {
+    if (params.contact?.personal_context.relationshipNotes) {
+      memorySummaryParts.push(`הקשר אישי: ${params.contact.personal_context.relationshipNotes.slice(0, 80)}`);
+    }
+    if (params.contact?.personal_context.toneRules) {
+      memorySummaryParts.push(`טון: ${params.contact.personal_context.toneRules.slice(0, 60)}`);
+    }
+  } else {
+    if (params.contact?.business_context.companyName) {
+      memorySummaryParts.push(`חברה: ${params.contact.business_context.companyName}`);
+    }
+    if (params.contact?.business_context.sites?.length) {
+      memorySummaryParts.push(`אתר: ${params.contact.business_context.sites[0]}`);
+    }
+    if (params.contact?.business_context.defaultUnloading) {
+      memorySummaryParts.push(`פריקה: ${params.contact.business_context.defaultUnloading}`);
+    }
+  }
+  if (relevantKnowledge.length > 0) {
+    memorySummaryParts.push(`${relevantKnowledge.length} כללי ידע קבועים`);
+  }
+  const memoryUsed =
+    memorySummaryParts.join(' · ') ||
+    (scope === 'personal' ? 'פרופיל אישי נקי (ללא מידע עסקי)' : 'זיהוי הקשר עסקי בסיסי');
+
+  // 3. Personal / Family Isolation Reply (never exposes business tools/catalog)
+  if (scope === 'personal') {
+    const toneHint = params.contact?.personal_context.toneRules || 'חם, קצר ואישי בעברית';
+    const prefHint = params.contact?.personal_context.preferences || '';
+    const extraRule = relevantKnowledge[0]?.content ? `\n(זוכרת גם: ${relevantKnowledge[0].content})` : '';
+    const urgentPersonal = /דחוף|כאב|בית חולים|עזרה|תתקשר/.test(qNorm);
+
+    const answer = urgentPersonal
+      ? `היי ${contactName} ❤️ ראיתי את ההודעה שלך, אני מעבירה את זה מיד לראמי שיחזור אליך בהקדם.`
+      : `היי ${contactName} 😊 קיבלתי את ההודעה שלך. ${prefHint ? `רשמתי לעצמי לפי מה שאת מעדיפה (${prefHint}). ` : ''}אני מעדכנת את ראמי שיחזור אליך ברגע שיתפנה.${extraRule}`;
+
+    return {
+      id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      ownerId: params.uid,
+      contactPhoneKey: phoneKey,
+      contactName,
+      question: rawQuestion,
+      answer,
+      toolUsed: urgentPersonal ? 'handoff_to_human' : 'personal_context_memory',
+      memoryUsed: `${memoryUsed} · טון: ${toneHint.slice(0, 45)}`,
+      scope: 'personal',
+      confidence: urgentPersonal ? 94 : 91,
+      expectedStage: urgentPersonal ? 'HANDOFF_RAMI' : 'PERSONAL',
+      handoffRequired: urgentPersonal,
+      handoffReason: urgentPersonal ? 'פנייה אישית/משפחתית דחופה לראמי' : '',
+      savedAsRule: false,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+  }
+
+  // 4. Business Flow Simulation (Catalog, Orders, Delivery/Ituran, Routes, Handoff)
+  const {items: catalog} = await getLiveSabanCatalog(false);
+  const matchedProduct = matchCatalogProduct(rawQuestion, catalog);
+
+  let toolUsed = 'find_customer';
+  let expectedStage = 'ACTIVE_ORDER';
+  let confidence = 88;
+  let handoffRequired = false;
+  let handoffReason = '';
+  let answer = '';
+
+  const branchHint = params.contact?.business_context.preferredBranch || 'הסניף הקרוב (ח. סבן)';
+  const siteHint = params.contact?.business_context.sites?.[0] || '';
+  const unloadingHint = params.contact?.business_context.defaultUnloading || '';
+
+  if (matchedProduct) {
+    toolUsed = 'lookup_logistics_product';
+    expectedStage = 'PRODUCT_CARD';
+    confidence = 96;
+    const isRamiOwner = params.contact?.identity.role === 'owner';
+    const specLines = [
+      `*🧱 ${matchedProduct.name}*`,
+      matchedProduct.sku ? `• מק״ט: ${matchedProduct.sku}` : '',
+      matchedProduct.manufacturer ? `• יצרן: ${matchedProduct.manufacturer}` : '',
+      matchedProduct.usage ? `• שימוש: ${matchedProduct.usage}` : '',
+      matchedProduct.standard ? `• תקן: ${matchedProduct.standard}` : '',
+      matchedProduct.consumption ? `• צריכה משוערת: ${matchedProduct.consumption}` : '',
+      matchedProduct.packaging ? `• אריזה: ${matchedProduct.packaging}` : '',
+      isRamiOwner && matchedProduct.netPrice ? `• נטו לראמי (לפני מע״מ): ${matchedProduct.netPrice}` : '',
+      matchedProduct.techSpec && !matchedProduct.usage ? `• מפרט: ${matchedProduct.techSpec}` : '',
+    ].filter(Boolean);
+
+    answer = `${specLines.join('\n')}\n\n${
+      siteHint ? `לפי הכרטיס שלך, אתר הפרויקט הפעיל הוא *${siteHint}*. ` : ''
+    }האם להוסיף את המוצר להזמנה או לשריין הובלה?`;
+  } else if (/איפה הנהג|משאית|איתוראן|מתי מגיע|הובלה בדרך|שעת הגעה/.test(qNorm)) {
+    toolUsed = 'get_ituran_truck_status';
+    expectedStage = 'DELIVERY_TRACKING';
+    confidence = 92;
+    answer = `היי ${contactName}, בדקתי עכשיו במערכת הובלות ואיתוראן של ח. סבן 🚚\n${
+      siteHint ? `• יעד הפריקה הרשום: *${siteHint}*\n` : ''
+    }• סטטוס: הנהג במסלול הפצה מתואם ואשלח לך התראת הגעה נקודתית.\nרוצה שאוודא מול הסדרן את חלון השעות המדויק?`;
+  } else if (/מחיר|הנחה|הצעת מחיר|זול יותר|מחירון|תלונה|בעיה|זיכוי|חשבונית/.test(qNorm)) {
+    toolUsed = 'handoff_to_human';
+    expectedStage = 'HANDOFF_RAMI';
+    confidence = 89;
+    handoffRequired = true;
+    handoffReason = /מחיר|הנחה|הצעת מחיר/.test(qNorm)
+      ? 'בקשת תמחור/הנחה מיוחדת — סמכות ראמי'
+      : 'בירור הנהלת חשבונות / שירות לקוחות מול ראמי';
+    answer = `היי ${contactName}, קיבלתי את הפנייה שלך והעברתי את הפרטים ישירות לראמי (${branchHint}) לטיפול אישי מהיר 👨‍💼.\n${
+      relevantKnowledge[0] ? `לקחתי בחשבון גם את ההנחיה השמורה שלך (${relevantKnowledge[0].title}). ` : ''
+    }אחזור אליך מיד עם תשובה סופית.`;
+  } else if (/הזמנה|רוצה להזמין|תזמיני|לשלוח|שק|שקים|בלות|משטח|מנוף|במפר/.test(qNorm)) {
+    toolUsed = 'inject_order_to_sheet';
+    expectedStage = 'ORDER_CONFIRM';
+    confidence = 91;
+    answer = `בשמחה ${contactName} ✅ פתחתי טיוטת הזמנה עבורך:\n${
+      siteHint ? `• אתר אספקה: *${siteHint}*\n` : '• אתר אספקה: נא לאשר כתובת מדויקת\n'
+    }${
+      unloadingHint ? `• אופן פריקה קבוע: *${unloadingHint}*\n` : '• אופן פריקה: מנוף / רמפה — נא לציין\n'
+    }• תוכן הבקשה: ${rawQuestion}\n\nלאשר ולהעביר לתכנון הובלה לבוקר?`;
+  } else if (/סטטוס הזמנה|מה עם ההזמנה|הזמנות פתוחות|הזמנתי/.test(qNorm)) {
+    toolUsed = 'get_orders';
+    expectedStage = 'ORDER_STATUS';
+    confidence = 90;
+    const openSummary = params.contact?.business_context.openOrdersSummary;
+    answer = openSummary
+      ? `היי ${contactName}, הנה הסטטוס העדכני מהכרטיס שלך:\n• ${openSummary}\nרוצה לעדכן פריט או לתאם שעת פריקה?`
+      : `היי ${contactName}, בדקתי בכרטיס הלקוח (${branchHint}) — כרגע לא מופיעה הזמנה פתוחה על המספר הזה. אם הוזמן על שם קבלן אחר שלח לי מספר טלפון או מספר הזמנה ואבדוק מיד.`;
+  } else {
+    // Check menu route match
+    const matchedRoute = params.noaConfig.menuConfig.routes.find(
+      (r) => r.key === rawQuestion || normalizeHebrewAndText(r.label).includes(qNorm),
+    );
+    if (matchedRoute) {
+      toolUsed = 'menu_route_router';
+      expectedStage = matchedRoute.stage || 'MENU_SUBROUTE';
+      confidence = 95;
+      answer = matchedRoute.autoReply || `${matchedRoute.emoji} ${matchedRoute.label}`;
+    } else {
+      toolUsed = 'find_customer';
+      expectedStage = 'CLARIFY_NEED';
+      confidence = 82;
+      const ruleNote = relevantKnowledge[0]
+        ? `\n📌 זוכרת לפי ההנחיה הקבועה שלך: ${relevantKnowledge[0].title}.`
+        : '';
+      answer = `היי ${contactName} 👋 כאן נועה מח. סבן חומרי בניין.\nאיך אוכל לעזור עכשיו?\n1️⃣ הזמנת חומרים וכרטיס מוצר\n2️⃣ תיאום ומעקב הובלה (${branchHint})\n3️⃣ שיחה ישירה עם ראמי${ruleNote}`;
+    }
+  }
+
+  return {
+    id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    ownerId: params.uid,
+    contactPhoneKey: phoneKey,
+    contactName,
+    question: rawQuestion,
+    answer,
+    toolUsed,
+    memoryUsed,
+    scope: 'business',
+    confidence,
+    expectedStage,
+    handoffRequired,
+    handoffReason,
+    savedAsRule: false,
+    createdAtMs: now,
+    updatedAtMs: now,
+  };
+}

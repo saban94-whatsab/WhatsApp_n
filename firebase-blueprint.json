@@ -622,6 +622,184 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ContactKnowledgeItem": {
+      "title": "ContactKnowledgeItem",
+      "description": "Permanent accumulated knowledge entry scoped to a specific WhatsApp contact and separated by business/personal context.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "contactPhoneKey": {
+          "type": "string",
+          "description": "Parent WhatsApp contact document phoneKey.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "scope": {
+          "type": "string",
+          "description": "Strict context isolation tag.",
+          "enum": ["business", "personal"]
+        },
+        "category": {
+          "type": "string",
+          "description": "Knowledge item classification.",
+          "enum": ["preference", "site", "product_rule", "tone_rule", "general"]
+        },
+        "title": {
+          "type": "string",
+          "description": "Short rule or preference headline.",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "content": {
+          "type": "string",
+          "description": "Detailed knowledge instruction for Noa.",
+          "minLength": 1,
+          "maxLength": 1500
+        },
+        "source": {
+          "type": "string",
+          "description": "Origin of knowledge entry.",
+          "enum": ["manual", "simulator", "whatsapp"]
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether this item is pinned in top context."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "contactPhoneKey",
+        "scope",
+        "category",
+        "title",
+        "content",
+        "source",
+        "pinned",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "NoaSimulatorRun": {
+      "title": "NoaSimulatorRun",
+      "description": "Persisted simulator question, reply, routing metrics, and knowledge conversion tracking.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "contactPhoneKey": {
+          "type": "string",
+          "description": "Target contact phoneKey or temp key.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "contactName": {
+          "type": "string",
+          "description": "Target contact display name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "question": {
+          "type": "string",
+          "description": "Question sent to Noa simulator.",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "answer": {
+          "type": "string",
+          "description": "Generated WhatsApp response from Noa.",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "toolUsed": {
+          "type": "string",
+          "description": "Primary tool invoked during simulation.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "memoryUsed": {
+          "type": "string",
+          "description": "Summary of contact memory and knowledge injected.",
+          "maxLength": 500
+        },
+        "scope": {
+          "type": "string",
+          "description": "Classified conversation scope.",
+          "enum": ["business", "personal"]
+        },
+        "confidence": {
+          "type": "integer",
+          "description": "Response confidence score 0..100."
+        },
+        "expectedStage": {
+          "type": "string",
+          "description": "Predicted next conversation stage.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "handoffRequired": {
+          "type": "boolean",
+          "description": "Whether human handoff to Rami is needed."
+        },
+        "handoffReason": {
+          "type": "string",
+          "description": "Optional reason when handoff is triggered.",
+          "maxLength": 300
+        },
+        "savedAsRule": {
+          "type": "boolean",
+          "description": "Whether converted to permanent contact knowledge."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "contactPhoneKey",
+        "contactName",
+        "question",
+        "answer",
+        "toolUsed",
+        "memoryUsed",
+        "scope",
+        "confidence",
+        "expectedStage",
+        "handoffRequired",
+        "handoffReason",
+        "savedAsRule",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -655,6 +833,12 @@
       },
       "description": "Dedicated persistent contact memory documents keyed by normalized phoneKey."
     },
+    "/whatsapp_contacts/{phoneKey}/knowledge_items/{itemId}": {
+      "schema": {
+        "$ref": "#/entities/ContactKnowledgeItem"
+      },
+      "description": "Permanent accumulated knowledge rules stored in a bounded subcollection per contact."
+    },
     "/calendar_events/{eventId}": {
       "schema": {
         "$ref": "#/entities/CalendarEvent"
@@ -666,6 +850,12 @@
         "$ref": "#/entities/NoaInquiry"
       },
       "description": "Live inquiries, handoffs to Rami, and callbacks synced across devices."
+    },
+    "/noa_simulator_runs/{runId}": {
+      "schema": {
+        "$ref": "#/entities/NoaSimulatorRun"
+      },
+      "description": "Persisted simulator questions, AI replies, and performance metrics."
     }
   }
 }

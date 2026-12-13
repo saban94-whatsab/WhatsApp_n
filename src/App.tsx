@@ -13,6 +13,7 @@ import {OfflineIndicator} from './components/OfflineIndicator';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {RamiCalendarView} from './components/RamiCalendarView';
 import {TemplatesView} from './components/TemplatesView';
+import {NoaKnowledgeHubApp} from './components/knowledgeHub/NoaKnowledgeHubApp';
 import {APPROVED_TEMPLATES} from './data/initialData';
 import {DEFAULT_NOA_SERVER_CONFIG} from './data/noaServerDefaults';
 import {auth} from './firebase';
@@ -122,6 +123,7 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [syncWarning, setSyncWarning] = useState<string | null>(null);
 
+  const [workspaceMode, setWorkspaceMode] = useState<'knowledge_hub' | 'legacy_studio'>('knowledge_hub');
   const [activeTab, setActiveTab] = useState<ActiveTab>('inbox');
   const [settingsSubTab, setSettingsSubTab] = useState<'api' | 'templates'>('api');
 
@@ -764,6 +766,20 @@ export default function App() {
 
   if (!user) {
     return <AuthGate />;
+  }
+
+  if (workspaceMode === 'knowledge_hub') {
+    return (
+      <NoaKnowledgeHubApp
+        user={user}
+        isAdminUser={isAdminUser}
+        cloudContacts={Array.from(contactMemoryByPhoneKey.values())}
+        inquiries={mergedInquiries}
+        noaConfig={noaConfig}
+        bridgeReachable={bridgeSnapshot.reachable}
+        onOpenLegacyWorkspace={() => setWorkspaceMode('legacy_studio')}
+      />
+    );
   }
 
   const handleSelectChat = (key: string) => {
@@ -1472,6 +1488,13 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setWorkspaceMode('knowledge_hub')}
+            className="inline-flex min-h-10 items-center rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-[#075E54] hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            מרכז הידע הנייד
+          </button>
           <PWAInstallButton />
           <button
             type="button"

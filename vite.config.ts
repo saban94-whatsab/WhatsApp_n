@@ -11,7 +11,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         includeAssets: [
           'icon.svg',
           'apple-touch-icon.png',
@@ -21,17 +21,31 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Kapso WA — WhatsApp Cloud Workspace',
-          short_name: 'Kapso WA',
-          description: 'סביבת עבודה מקצועית בסגנון Kapso לניהול שיחות ותבניות מול Meta WhatsApp Cloud API.',
-          theme_color: '#0F172A',
-          background_color: '#F8FAFC',
+          name: 'נועה AI – מרכז הידע של ראמי',
+          short_name: 'נועה ידע',
+          description: 'מרכז הידע של ראמי לניהול אנשי קשר, זיכרון שיחה וסימולטור נועה AI במובייל אנדרואיד.',
+          theme_color: '#075E54',
+          background_color: '#F4F6F8',
           display: 'standalone',
-          orientation: 'any',
+          orientation: 'portrait-primary',
           start_url: '/',
           scope: '/',
           dir: 'rtl',
           lang: 'he',
+          shortcuts: [
+            {
+              name: 'אנשי קשר',
+              short_name: 'אנשי קשר',
+              url: '/?screen=contacts',
+              icons: [{src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+            {
+              name: 'סימולטור נועה',
+              short_name: 'סימולטור',
+              url: '/?screen=simulator',
+              icons: [{src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+          ],
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -93,9 +107,6 @@ export default defineConfig(() => {
           type: 'module',
         },
       }),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
@@ -118,10 +129,7 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };

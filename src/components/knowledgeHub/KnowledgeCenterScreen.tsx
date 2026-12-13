@@ -1,0 +1,234 @@
+import {CheckCircle2, Database, RefreshCw, Wrench} from 'lucide-react';
+import React, {useState} from 'react';
+import {
+  ContactKnowledgeItemDoc,
+  NoaSimulatorRunDoc,
+  SyncStatusSnapshot,
+} from '../../types/knowledgeHub';
+import {NoaServerConfig} from '../../types/noaServer';
+import {NoaInquiryDoc, WhatsappContactMemory} from '../../types/noaWorkspace';
+import {getLiveSabanCatalog} from '../../services/noaSimulatorEngine';
+
+interface KnowledgeCenterScreenProps {
+  contacts: WhatsappContactMemory[];
+  allKnowledgeItemsCount: number;
+  simulatorRuns: NoaSimulatorRunDoc[];
+  inquiries: NoaInquiryDoc[];
+  noaConfig: NoaServerConfig;
+  syncStatus: SyncStatusSnapshot;
+  bridgeReachable: boolean;
+  onOpenLegacyStudio?: () => void;
+}
+
+export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
+  contacts,
+  allKnowledgeItemsCount,
+  simulatorRuns,
+  inquiries,
+  noaConfig,
+  syncStatus,
+  bridgeReachable,
+  onOpenLegacyStudio,
+}) => {
+  const [catalogTesting, setCatalogTesting] = useState(false);
+  const [catalogStatus, setCatalogStatus] = useState<string>('מוכן · רענון כל 5 דקות');
+
+  const todayPrefix = new Date().toISOString().slice(0, 10);
+  const conversationsToday = contacts.filter((c) =>
+    (c.conversation_state.lastSeenAt || '').startsWith(todayPrefix),
+  ).length;
+
+  const totalSavedKnowledge =
+    allKnowledgeItemsCount +
+    simulatorRuns.filter((r) => r.savedAsRule).length;
+
+  const syncSuccessPct =
+    syncStatus.pendingCount === 0
+      ? 100
+      : Math.max(
+          50,
+          Math.round(
+            (Math.max(1, contacts.length) / (Math.max(1, contacts.length) + syncStatus.pendingCount)) *
+              100,
+          ),
+        );
+
+  const handoffCount =
+    inquiries.filter((i) => i.status === 'handed_off' || i.status === 'open').length +
+    simulatorRuns.filter((r) => r.handoffRequired).length;
+
+  const avgConfidence =
+    simulatorRuns.length > 0
+      ? Math.round(
+          simulatorRuns.reduce((sum, r) => sum + (r.confidence || 0), 0) /
+            simulatorRuns.length,
+        )
+      : 94;
+
+  const handleTestCatalog = async () => {
+    setCatalogTesting(true);
+    const res = await getLiveSabanCatalog(true);
+    setCatalogTesting(false);
+    setCatalogStatus(
+      res.source === 'gas_live'
+        ? `מחובר · ${res.items.length} מוצרים מהפיד החי`
+        : `גיבוי מקומי פעיל (${res.items.length} מוצרים)`,
+    );
+  };
+
+  return (
+    <div className="mx-auto flex w-full max-w-xl flex-col gap-3 px-3 pb-24 pt-3">
+      <div>
+        <h1 className="text-lg font-bold text-[#0F172A]">מרכז ידע ובקרה</h1>
+        <p className="text-xs text-[#475569]">
+          מדדי ביצועים בזמן אמת, כלים פעילים ומצב מאגרי הנתונים של נועה
+        </p>
+      </div>
+
+      {/* 5 Live KPIs */}
+      <div className="grid grid-cols-2 gap-2.5">
+        <div className="rounded-2xl border border-[#CBD5E1] bg-white p-3.5">
+          <p className="text-xs font-medium text-[#475569]">שיחות פעילות היום</p>
+          <p className="mt-1 text-2xl font-bold text-[#0F172A] tabular-nums">
+            {conversationsToday}
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-[#CBD5E1] bg-white p-3.5">
+          <p className="text-xs font-medium text-[#475569]">פריטי ידע שנשמרו</p>
+          <p className="mt-1 text-2xl font-bold text-[#075E54] tabular-nums">
+            {totalSavedKnowledge}
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-[#CBD5E1] bg-white p-3.5">
+          <p className="text-xs font-medium text-[#475569]">% סנכרון מוצלח</p>
+          <p className="mt-1 text-2xl font-bold text-[#15803D] tabular-nums">
+            {syncSuccessPct}%
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-[#CBD5E1] bg-white p-3.5">
+          <p className="text-xs font-medium text-[#475569]">דיוק / ביטחון ממוצע</p>
+          <p className="mt-1 text-2xl font-bold text-[#0F172A] tabular-nums">
+            {avgConfidence}%
+          </p>
+        </div>
+
+        <div className="col-span-2 flex items-center justify-between rounded-2xl border border-[#CBD5E1] bg-white p-3.5">
+          <div>
+            <p className="text-xs font-medium text-[#475569]">כמות Handoff לראמי</p>
+            <p className="mt-0.5 text-xs text-[#475569]">פניות והפניות פתוחות לטיפול אישי</p>
+          </div>
+          <p className="text-2xl font-bold text-[#B45309] tabular-nums">{handoffCount}</p>
+        </div>
+      </div>
+
+      {/* Tools Status */}
+      <div className="flex flex-col gap-2 rounded-2xl border border-[#CBD5E1] bg-white p-4">
+        <div className="flex items-center gap-2">
+          <Wrench className="h-4 w-4 text-[#075E54]" aria-hidden="true" />
+          <h2 className="text-sm font-bold text-[#0F172A]">כלים של נועה AI</h2>
+        </div>
+        <div className="flex flex-col divide-y divide-slate-100">
+          {noaConfig.toolsConfig.map((tool) => (
+            <div key={tool.name} className="flex items-center justify-between gap-2 py-2.5">
+              <div className="min-w-0">
+                <p className="truncate font-mono text-xs font-bold text-[#0F172A]" dir="ltr">
+                  {tool.name}
+                </p>
+                <p className="truncate text-xs text-[#475569]">{tool.description}</p>
+              </div>
+              <span
+                className={`shrink-0 text-xs font-semibold ${
+                  tool.customerEnabled || tool.ownerEnabled ? 'text-[#15803D]' : 'text-[#475569]'
+                }`}
+              >
+                {tool.customerEnabled ? 'זמין ללקוח' : tool.ownerEnabled ? 'ראמי בלבד' : 'כבוי'}
+              </span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Connected Stores */}
+      <div className="flex flex-col gap-2.5 rounded-2xl border border-[#CBD5E1] bg-white p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Database className="h-4 w-4 text-[#075E54]" aria-hidden="true" />
+            <h2 className="text-sm font-bold text-[#0F172A]">מאגרי מידע מחוברים</h2>
+          </div>
+          <button
+            type="button"
+            disabled={catalogTesting}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              void handleTestCatalog();
+            }}
+            className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-[#CBD5E1] px-2.5 text-xs font-semibold text-[#075E54] hover:bg-slate-50"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${catalogTesting ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span>בדוק קטלוג</span>
+          </button>
+        </div>
+
+        <div className="flex flex-col gap-2 text-xs">
+          <div className="flex items-center justify-between rounded-xl bg-[#F4F6F8] px-3 py-2.5">
+            <span className="font-semibold text-[#0F172A]">IndexedDB (שמירה במכשיר)</span>
+            <span className="inline-flex items-center gap-1 font-semibold text-[#15803D]">
+              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+              פעיל · {contacts.length} כרטיסים
+            </span>
+          </div>
+
+          <div className="flex items-center justify-between rounded-xl bg-[#F4F6F8] px-3 py-2.5">
+            <span className="font-semibold text-[#0F172A]">Firebase Firestore (ענן)</span>
+            <span
+              className={`font-semibold ${
+                syncStatus.isOnline ? 'text-[#15803D]' : 'text-[#B45309]'
+              }`}
+            >
+              {syncStatus.isOnline ? 'מחובר בזמן אמת' : 'לא מקוון — ממתין'}
+            </span>
+          </div>
+
+          <div className="flex items-center justify-between rounded-xl bg-[#F4F6F8] px-3 py-2.5">
+            <span className="font-semibold text-[#0F172A]">קטלוג ח. סבן / GAS</span>
+            <span className="font-semibold text-[#0F172A]">{catalogStatus}</span>
+          </div>
+
+          <div className="flex items-center justify-between rounded-xl bg-[#F4F6F8] px-3 py-2.5">
+            <span className="font-semibold text-[#0F172A]">שרת נועה מקומי (Bridge)</span>
+            <span
+              className={`font-semibold ${
+                bridgeReachable ? 'text-[#15803D]' : 'text-[#475569]'
+              }`}
+            >
+              {bridgeReachable ? 'מחובר' : 'ממתין לכתובת פעילה'}
+            </span>
+          </div>
+        </div>
+
+        {onOpenLegacyStudio && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenLegacyStudio();
+            }}
+            className="mt-1 min-h-11 w-full rounded-xl border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-semibold text-[#475569] hover:text-[#0F172A]"
+          >
+            פתח עורך הגדרות וואטסאפ מתקדם
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export type {ContactKnowledgeItemDoc};

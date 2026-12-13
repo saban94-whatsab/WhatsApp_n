@@ -6,6 +6,8 @@
 3. Every delivery log in `/conversations/{conversationId}/logs/{logId}` must belong to an existing parent conversation owned by the caller (`get(...)` Master Gate), match `conversationId` in path, and match `ownerId == request.auth.uid`.
 4. All phone numbers (PII) reside inside `/conversations/{conversationId}` and are strictly readable only by the document owner or verified bootstrapped admin (`saban94.ituran@gmail.com`).
 5. Every `allow list` rule explicitly enforces `resource.data.ownerId == request.auth.uid || isAdmin()`.
+6. Every knowledge item in `/whatsapp_contacts/{phoneKey}/knowledge_items/{itemId}` enforces the Master Gate on parent `/whatsapp_contacts/{phoneKey}` (`exists(...)` + ownerId match) and validates `contactPhoneKey == phoneKey`.
+7. Every simulator run in `/noa_simulator_runs/{runId}` is owned by `request.auth.uid`, validates `confidence` (0..100) and `scope` (`business`/`personal`), and only allows updating `savedAsRule` + `updatedAt` by owner (or full admin access).
 
 ## 2. The "Dirty Dozen" Payloads (Expected: PERMISSION_DENIED)
 1. Unauthenticated read on `/conversations/conv_1` -> DENIED (catch-all & auth gate).
@@ -20,3 +22,8 @@
 10. Update `/conversations/conv_1` changing `ownerId` or `createdAt` (Immortal Field tampering) -> DENIED.
 11. Update `/conversations/conv_1` with ghost field or invalid `status: 'hacked'` -> DENIED by `isValidConversation()` & `affectedKeys().hasOnly()`.
 12. Create `/conversations/conv_1/messages/msg_1` where `conv_1` does not exist or belongs to another owner -> DENIED by Master Gate `get()`.
+13. Create `/whatsapp_contacts/972501234567/knowledge_items/k_1` where parent contact is missing or owned by another user -> DENIED by Master Gate `isContactOwner()`.
+14. Create `/whatsapp_contacts/972501234567/knowledge_items/k_1` with mismatched `contactPhoneKey` -> DENIED by `data.contactPhoneKey == phoneKey`.
+15. Create `/noa_simulator_runs/run_1` with `confidence: 150` or forged `createdAt` -> DENIED by range + timestamp validation.
+16. Update `/noa_simulator_runs/run_1` changing `question` or `answer` as non-admin -> DENIED by `affectedKeys().hasOnly(['savedAsRule', 'updatedAt'])`.
+

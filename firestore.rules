@@ -45,6 +45,16 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
     }
 
+    function isContactOwner(phoneKey) {
+      return exists(/databases/$(database)/documents/whatsapp_contacts/$(phoneKey))
+        && get(/databases/$(database)/documents/whatsapp_contacts/$(phoneKey)).data.ownerId == request.auth.uid;
+    }
+
+    function isContactOwnerAfter(phoneKey) {
+      return existsAfter(/databases/$(database)/documents/whatsapp_contacts/$(phoneKey))
+        && getAfter(/databases/$(database)/documents/whatsapp_contacts/$(phoneKey)).data.ownerId == request.auth.uid;
+    }
+
     function isValidConversation(data) {
       return data.keys().hasAll([
         'ownerId',
@@ -493,6 +503,43 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidContactKnowledgeItem(data, phoneKey) {
+      return data.keys().hasAll([
+        'ownerId',
+        'contactPhoneKey',
+        'scope',
+        'category',
+        'title',
+        'content',
+        'source',
+        'pinned',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'contactPhoneKey',
+        'scope',
+        'category',
+        'title',
+        'content',
+        'source',
+        'pinned',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.contactPhoneKey is string && data.contactPhoneKey == phoneKey
+      && data.scope is string && data.scope in ['business', 'personal']
+      && data.category is string && data.category in ['preference', 'site', 'product_rule', 'tone_rule', 'general']
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+      && data.content is string && data.content.size() >= 1 && data.content.size() <= 1500
+      && data.source is string && data.source in ['manual', 'simulator', 'whatsapp']
+      && data.pinned is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     match /whatsapp_contacts/{phoneKey} {
       allow get: if isValidId(phoneKey) && (isOwner(existing().ownerId) || isAdmin());
       allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
@@ -526,6 +573,52 @@ service cloud.firestore {
         );
 
       allow delete: if isValidId(phoneKey) && (isOwner(existing().ownerId) || isAdmin());
+
+      match /knowledge_items/{itemId} {
+        allow get: if isValidId(phoneKey)
+          && isValidId(itemId)
+          && isVerified()
+          && (isOwner(existing().ownerId) || isContactOwner(phoneKey) || isAdmin());
+
+        allow list: if isValidId(phoneKey)
+          && isVerified()
+          && (existing().ownerId == request.auth.uid || isAdmin())
+          && (isContactOwner(phoneKey) || isAdmin());
+
+        allow create: if isVerified()
+          && isValidId(phoneKey)
+          && isValidId(itemId)
+          && isValidContactKnowledgeItem(incoming(), phoneKey)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isContactOwner(phoneKey) || isContactOwnerAfter(phoneKey) || isAdmin());
+
+        allow update: if isVerified()
+          && isValidId(phoneKey)
+          && isValidId(itemId)
+          && isValidContactKnowledgeItem(incoming(), phoneKey)
+          && (isOwner(existing().ownerId) || isContactOwner(phoneKey) || isAdmin())
+          && incoming().ownerId == existing().ownerId
+          && incoming().contactPhoneKey == existing().contactPhoneKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin()
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'category',
+              'title',
+              'content',
+              'pinned',
+              'updatedAt'
+            ])
+          );
+
+        allow delete: if isValidId(phoneKey)
+          && isValidId(itemId)
+          && isVerified()
+          && (isOwner(existing().ownerId) || isContactOwner(phoneKey) || isAdmin());
+      }
     }
 
     function isValidCalendarEvent(data) {
@@ -690,6 +783,87 @@ service cloud.firestore {
         );
 
       allow delete: if isValidId(inquiryId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    function isValidNoaSimulatorRun(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'contactPhoneKey',
+        'contactName',
+        'question',
+        'answer',
+        'toolUsed',
+        'memoryUsed',
+        'scope',
+        'confidence',
+        'expectedStage',
+        'handoffRequired',
+        'handoffReason',
+        'savedAsRule',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'contactPhoneKey',
+        'contactName',
+        'question',
+        'answer',
+        'toolUsed',
+        'memoryUsed',
+        'scope',
+        'confidence',
+        'expectedStage',
+        'handoffRequired',
+        'handoffReason',
+        'savedAsRule',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.contactPhoneKey is string && data.contactPhoneKey.size() >= 1 && data.contactPhoneKey.size() <= 128
+      && data.contactName is string && data.contactName.size() >= 1 && data.contactName.size() <= 120
+      && data.question is string && data.question.size() >= 1 && data.question.size() <= 2000
+      && data.answer is string && data.answer.size() >= 1 && data.answer.size() <= 4000
+      && data.toolUsed is string && data.toolUsed.size() >= 1 && data.toolUsed.size() <= 120
+      && data.memoryUsed is string && data.memoryUsed.size() <= 500
+      && data.scope is string && data.scope in ['business', 'personal']
+      && data.confidence is int && data.confidence >= 0 && data.confidence <= 100
+      && data.expectedStage is string && data.expectedStage.size() >= 1 && data.expectedStage.size() <= 64
+      && data.handoffRequired is bool
+      && data.handoffReason is string && data.handoffReason.size() <= 300
+      && data.savedAsRule is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    match /noa_simulator_runs/{runId} {
+      allow get: if isValidId(runId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified()
+        && isValidId(runId)
+        && isValidNoaSimulatorRun(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(runId)
+        && isValidNoaSimulatorRun(incoming())
+        && (isOwner(existing().ownerId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'savedAsRule',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isValidId(runId) && (isOwner(existing().ownerId) || isAdmin());
     }
   }
 }
