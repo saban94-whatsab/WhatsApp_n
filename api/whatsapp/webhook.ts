@@ -223,6 +223,7 @@ interface CloudContactMemoryDoc {
     sharedLocation: SharedLocationData | null;
     lastSeenAt: string;
     messageCount: number;
+    isMuted?: boolean;
   };
   recent_turns: ContactMemoryTurn[];
   createdAt?: unknown;
@@ -791,6 +792,7 @@ async function loadOrInitCloudContactMemory(
       sharedLocation: sharedLocation || existing?.conversation_state?.sharedLocation || null,
       lastSeenAt: nowIso,
       messageCount: Number(existing?.conversation_state?.messageCount || 0),
+      isMuted: Boolean(existing?.conversation_state?.isMuted),
     },
     recent_turns: Array.isArray(existing?.recent_turns) ? existing!.recent_turns.slice(-24) : [],
     createdAt: existing?.createdAt || fieldValue.serverTimestamp(),
@@ -848,6 +850,7 @@ async function saveCloudContactTurns(
     sharedLocation: opts.sharedLocation || contactDoc.conversation_state.sharedLocation || null,
     lastSeenAt: nowIso,
     messageCount: contactDoc.conversation_state.messageCount + (opts.userText?.trim() ? 1 : 0),
+    isMuted: Boolean(contactDoc.conversation_state?.isMuted),
   };
   contactDoc.updatedAt = fieldValue.serverTimestamp();
 
@@ -2565,6 +2568,90 @@ function isImmediateControlText(text: string, e164Phone: string, liveConfig: Liv
   );
 }
 
+const CLOUD_ONESIGNAL_APP_ID = String(
+  process.env.ONESIGNAL_APP_ID || '84b888ea-c334-4529-abb4-5616fbaa6f5c',
+).trim();
+const cloudPushDedupMap = new Map<string, number>();
+
+function isCloudSystemOrMenuNoise(text: string): boolean {
+  const s = String(text || '').trim();
+  if (!s) return true;
+  if (/^\[הודעת טקסט ריקה\]$/i.test(s)) return true;
+  if (/תפריט\s*ראשי|בחר\s*מסלול|השב\s*\*?0️⃣?\*?.*תפריט/i.test(s) && s.length > 80) return true;
+  if (/ברוך הבא ל-\*?ח\.\s*סבן/i.test(s) && s.length > 60) return true;
+  return false;
+}
+
+async function sendCloudOneSignalPushToRami(params: {
+  title: string;
+  message: string;
+  dedupKey: string;
+  category: string;
+  data?: Record<string, unknown>;
+}): Promise<void> {
+  const restApiKey = String(process.env.ONESIGNAL_REST_API_KEY || '').trim();
+  if (!restApiKey || !CLOUD_ONESIGNAL_APP_ID) return;
+
+  const now = Date.now();
+  if (cloudPushDedupMap.size > 200) {
+    for (const [k, ts] of cloudPushDedupMap.entries()) {
+      if (now - ts > 30_000) cloudPushDedupMap.delete(k);
+    }
+  }
+  const prev = cloudPushDedupMap.get(params.dedupKey);
+  if (prev && now - prev < 30_000) return;
+  cloudPushDedupMap.set(params.dedupKey, now);
+
+  const targets = String(
+    process.env.ONESIGNAL_TARGET_EXTERNAL_IDS || 'rami_owner,972508861080,140901368230048',
+  )
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const postPush = async (targeting: Record<string, unknown>) => {
+    const res = await fetch('https://api.onesignal.com/notifications', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        Authorization: `Key ${restApiKey}`,
+      },
+      signal: AbortSignal.timeout(6000),
+      body: JSON.stringify({
+        app_id: CLOUD_ONESIGNAL_APP_ID,
+        target_channel: 'push',
+        headings: {he: params.title.slice(0, 140), en: params.title.slice(0, 140)},
+        contents: {he: params.message.slice(0, 480), en: params.message.slice(0, 480)},
+        data: {category: params.category, ...(params.data || {})},
+        ...targeting,
+      }),
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      id?: string;
+      recipients?: number;
+      errors?: unknown;
+    };
+    return {ok: res.ok, json};
+  };
+
+  try {
+    let out =
+      targets.length > 0
+        ? await postPush({include_aliases: {external_id: targets}})
+        : await postPush({included_segments: ['Total Subscriptions']});
+    const errTxt = JSON.stringify(out.json?.errors || '');
+    if (
+      targets.length > 0 &&
+      (!out.json?.id || Number(out.json?.recipients || 0) === 0 || /not subscribed/i.test(errTxt)) &&
+      process.env.ONESIGNAL_STRICT_EXTERNAL_ID !== 'true'
+    ) {
+      await postPush({included_segments: ['Total Subscriptions']});
+    }
+  } catch (err) {
+    console.warn('Cloud OneSignal push error:', err instanceof Error ? err.message : err);
+  }
+}
+
 function sanitizeId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
   return cleaned || `id_${Date.now()}`;
@@ -2994,6 +3081,53 @@ async function processMetaWebhookPayload(
         const effectiveLoc =
           inboundResolved.sharedLocation || contactDoc.conversation_state?.sharedLocation || null;
         const immediateControl = isImmediateControlText(text, e164Phone, liveConfig);
+
+        const isOwnerControlOrChameleon =
+          isRamiCloudSender(e164Phone, liveConfig) &&
+          (immediateControl || /^(?:זיקית|תפקיד)\s+\S+$|^(?:איפוס זיקית|זיקית איפוס|מצב זיקית)$/i.test(text));
+        const isMutedChat = Boolean(contactDoc.conversation_state?.isMuted);
+
+        if (
+          !liveConfig.allMuted &&
+          !isMutedChat &&
+          !isOwnerControlOrChameleon &&
+          !isCloudSystemOrMenuNoise(text)
+        ) {
+          const senderLabel = contactDoc.identity.displayName || rawContactName || e164Phone;
+          const isRamiDirectInquiry =
+            !personalOnly &&
+            (interactiveMeta.actionId === 'menu_rami' ||
+              digitRouteMatch?.stage === 'RAMI_PRIVATE' ||
+              effectiveStage === 'RAMI_PRIVATE' ||
+              /פנייה\s*לראמי|לדבר\s*עם\s*ראמי|העברה\s*לראמי|נציג|דחוף/i.test(text));
+          const pushTitle = personalOnly
+            ? contactDoc.identity.isMom
+              ? '❤️ הודעה מאמא לראמי'
+              : `💬 הודעה אישית אל ראמי · ${senderLabel}`
+            : isRamiDirectInquiry
+              ? `🤝 פנייה לראמי מווטסאפ · ${senderLabel}`
+              : `📥 פנייה עסקית מווטסאפ · ${senderLabel}`;
+          await sendCloudOneSignalPushToRami({
+            title: pushTitle,
+            message: `${e164Phone}: ${text.replace(/\s+/g, ' ').slice(0, 220)}`,
+            dedupKey: `wa_cloud:${wamid}`,
+            category: personalOnly
+              ? 'whatsapp_personal'
+              : isRamiDirectInquiry
+                ? 'handoff'
+                : 'whatsapp_business',
+            data: {
+              phone: e164Phone,
+              convId: targetConvId,
+              stage: effectiveStage || 'ROOT',
+              personalOnly,
+            },
+          });
+        }
+
+        if (isMutedChat) {
+          continue;
+        }
 
         if (isButtonReply && interactiveMeta.actionId) {
           pendingCloudActions.push({

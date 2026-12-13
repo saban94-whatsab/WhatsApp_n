@@ -1,5 +1,5 @@
-import {BellRing, CheckCircle2, Database, RefreshCw, Send, ShieldCheck, Wrench} from 'lucide-react';
-import React, {useState} from 'react';
+import {Bell, BellRing, CheckCircle2, Database, RefreshCw, Send, ShieldCheck, Smartphone, Wrench} from 'lucide-react';
+import React, {useEffect, useState} from 'react';
 import {
   ContactKnowledgeItemDoc,
   NoaSimulatorRunDoc,
@@ -11,14 +11,24 @@ import {
   buildClientDailyReportText,
   getLiveSabanCatalog,
 } from '../../services/noaSimulatorEngine';
+import {
+  ONESIGNAL_APP_ID,
+  OneSignalClientStatus,
+  RAMI_ONESIGNAL_EXTERNAL_ID,
+  getOneSignalClientStatus,
+  requestRamiPushOptIn,
+  sendOneSignalTestPush,
+} from '../../services/oneSignalClient';
 
 interface KnowledgeCenterScreenProps {
+  uid?: string;
   contacts: WhatsappContactMemory[];
   allKnowledgeItemsCount: number;
   simulatorRuns: NoaSimulatorRunDoc[];
   inquiries: NoaInquiryDoc[];
   noaConfig: NoaServerConfig;
   syncStatus: SyncStatusSnapshot;
+  bridgeUrl?: string;
   bridgeReachable: boolean;
   onActivateOwnerChannel?: () => Promise<boolean>;
   onSendDailyReportNow?: (reportText: string) => Promise<{ok: boolean; message: string}>;
@@ -26,12 +36,14 @@ interface KnowledgeCenterScreenProps {
 }
 
 export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
+  uid,
   contacts,
   allKnowledgeItemsCount,
   simulatorRuns,
   inquiries,
   noaConfig,
   syncStatus,
+  bridgeUrl,
   bridgeReachable,
   onActivateOwnerChannel,
   onSendDailyReportNow,
@@ -43,6 +55,34 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
   const [sendingReport, setSendingReport] = useState(false);
   const [ownerChannelMsg, setOwnerChannelMsg] = useState<string | null>(null);
   const [reportPreview, setReportPreview] = useState<string | null>(null);
+  const [pushStatus, setPushStatus] = useState<OneSignalClientStatus>({
+    supported: typeof window !== 'undefined' && 'Notification' in window,
+    ready: false,
+    permission:
+      typeof window !== 'undefined' && 'Notification' in window
+        ? Notification.permission
+        : 'unsupported',
+    optedIn: false,
+    subscriptionId: '',
+    externalId: '',
+  });
+  const [enablingPush, setEnablingPush] = useState(false);
+  const [testingPush, setTestingPush] = useState(false);
+  const [pushFeedback, setPushFeedback] = useState<{ok: boolean; text: string} | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const loadPushState = async () => {
+      const status = await getOneSignalClientStatus();
+      if (active) setPushStatus(status);
+    };
+    void loadPushState();
+    const timer = setTimeout(() => void loadPushState(), 1800);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, []);
 
   const todayPrefix = new Date().toISOString().slice(0, 10);
   const conversationsToday = contacts.filter((c) =>
@@ -125,6 +165,35 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
     setSendingReport(false);
     setOwnerChannelMsg(res.message);
   };
+
+  const handleEnableDevicePush = async () => {
+    setEnablingPush(true);
+    setPushFeedback(null);
+    const res = await requestRamiPushOptIn(RAMI_ONESIGNAL_EXTERNAL_ID, uid);
+    setEnablingPush(false);
+    setPushStatus(res);
+    setPushFeedback({
+      ok: res.ok,
+      text: res.ok
+        ? `התראות Push הופעלו במכשיר של ראמי (External ID: ${res.externalId || RAMI_ONESIGNAL_EXTERNAL_ID}).`
+        : res.error || 'הפעלת התראות Push נכשלה.',
+    });
+  };
+
+  const handleSendTestPush = async () => {
+    setTestingPush(true);
+    setPushFeedback(null);
+    const res = await sendOneSignalTestPush({bridgeUrl, bridgeReachable});
+    setTestingPush(false);
+    setPushFeedback({
+      ok: res.ok,
+      text: res.ok
+        ? `התראת בדיקה נשלחה דרך ${res.channel === 'local_bridge' ? 'השרת המקומי' : 'שרת הענן Vercel'} אל מכשירי ראמי.`
+        : res.error || 'שליחת התראת הבדיקה נכשלה.',
+    });
+  };
+
+  const pushConnected = pushStatus.permission === 'granted' && pushStatus.optedIn;
 
   return (
     <div className="mx-auto flex w-full max-w-xl flex-col gap-3 px-3 pb-24 pt-3">
@@ -251,6 +320,90 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
           <pre className="whitespace-pre-wrap rounded-xl border border-emerald-200 bg-[#E7F8EE] p-3 font-sans text-xs leading-relaxed text-[#0F172A]">
             {reportPreview}
           </pre>
+        )}
+      </div>
+
+      {/* OneSignal Mobile Push Notification Card */}
+      <div className="flex flex-col gap-2.5 rounded-2xl border border-[#CBD5E1] bg-white p-4">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Smartphone className="h-4 w-4 text-[#075E54]" aria-hidden="true" />
+            <div>
+              <h2 className="text-sm font-bold text-[#0F172A]">
+                התראות Push למכשיר של ראמי (OneSignal)
+              </h2>
+              <p className="text-[11px] text-[#475569]" dir="ltr">
+                App ID: {ONESIGNAL_APP_ID} · ID: {pushStatus.externalId || RAMI_ONESIGNAL_EXTERNAL_ID}
+              </p>
+            </div>
+          </div>
+          <span
+            className={`shrink-0 text-xs font-bold ${
+              pushConnected
+                ? 'text-[#15803D]'
+                : pushStatus.permission === 'denied'
+                  ? 'text-[#B91C1C]'
+                  : 'text-[#B45309]'
+            }`}
+          >
+            {pushConnected
+              ? 'מחובר למכשיר'
+              : pushStatus.permission === 'denied'
+                ? 'חסום בדפדפן'
+                : 'ממתין לאישור'}
+          </span>
+        </div>
+
+        <p className="text-xs leading-relaxed text-[#475569]">
+          קבל התראת פוש מיידית לאנדרואיד בכל משימה חדשה, תזכורת לוח זמנים, פניית ווטסאפ נכנסת או העברה לטיפול ראמי.
+        </p>
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <button
+            type="button"
+            disabled={enablingPush || !pushStatus.supported}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              void handleEnableDevicePush();
+            }}
+            className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-[#075E54] bg-white px-3 py-2 text-xs font-bold text-[#075E54] hover:bg-emerald-50 disabled:opacity-50"
+          >
+            <Bell className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>
+              {enablingPush
+                ? 'מפעיל הרשאות...'
+                : pushConnected
+                  ? 'רענן רישום מכשיר'
+                  : 'הפעל התראות Push במכשיר'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={testingPush}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              void handleSendTestPush();
+            }}
+            className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl bg-[#075E54] px-3 py-2 text-xs font-bold text-white hover:bg-[#064e46] disabled:opacity-50"
+          >
+            <BellRing className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{testingPush ? 'שולח פוש...' : 'שלח התראת בדיקה למכשיר'}</span>
+          </button>
+        </div>
+
+        {pushFeedback && (
+          <div
+            className={`rounded-xl border px-3 py-2 text-xs font-medium ${
+              pushFeedback.ok
+                ? 'border-emerald-200 bg-emerald-50 text-[#0F172A]'
+                : 'border-amber-200 bg-amber-50 text-[#0F172A]'
+            }`}
+          >
+            {pushFeedback.text}
+          </div>
         )}
       </div>
 

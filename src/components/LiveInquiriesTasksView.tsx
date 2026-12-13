@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  Bell,
   BellOff,
   Briefcase,
   Calendar,
@@ -17,6 +18,12 @@ import {
 } from 'lucide-react';
 import React, {useMemo, useState} from 'react';
 import {formatDisplayPhone, normalizePhoneKey} from '../services/firestoreWorkspace';
+import {
+  RAMI_ONESIGNAL_EXTERNAL_ID,
+  getOneSignalClientStatus,
+  requestRamiPushOptIn,
+  sendOneSignalTestPush,
+} from '../services/oneSignalClient';
 import {TaskChannelMode, TaskWhatsAppDispatchResult} from '../services/taskSyncService';
 import {NoaTaskItem} from '../types/noaServer';
 import {
@@ -115,6 +122,7 @@ function summarizeDispatchFeedback(
   const syncParts = ['Firestore'];
   if (savedToCalendar) syncParts.push('יומן ראמי');
   if (dispatch.savedToBridge) syncParts.push('tasks.json');
+  if (dispatch.pushResult?.ok) syncParts.push('התראת Push (OneSignal)');
 
   if (dispatch.ok) {
     return {
@@ -124,8 +132,10 @@ function summarizeDispatchFeedback(
     };
   }
   return {
-    ok: false,
-    title: `${prefix} · נשמר בממשק אך שליחת הווטסאפ נכשלה`,
+    ok: dispatch.pushResult?.ok ? true : false,
+    title: dispatch.pushResult?.ok
+      ? `${prefix} · התראת Push נשלחה (וואטסאפ ממתין לחיבור)`
+      : `${prefix} · נשמר בממשק אך שליחת הווטסאפ נכשלה`,
     detail: `${dispatch.error || 'ערוץ הווטסאפ אינו זמין כרגע'} · סונכרן אל: ${syncParts.join(' + ')}`,
   };
 }
@@ -169,6 +179,7 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
   const [taskPlace, setTaskPlace] = useState('');
   const [savingTask, setSavingTask] = useState(false);
   const [runningTest, setRunningTest] = useState(false);
+  const [testingPush, setTestingPush] = useState(false);
   const [checkingTaskId, setCheckingTaskId] = useState<string | null>(null);
   const [taskFeedback, setTaskFeedback] = useState<SyncedTaskFeedback | null>(null);
 
@@ -296,6 +307,39 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
     }
   };
 
+  const handleEnableOrTestPush = async () => {
+    if (testingPush) return;
+    setTestingPush(true);
+    setTaskFeedback(null);
+    try {
+      const current = await getOneSignalClientStatus();
+      if (current.permission !== 'granted' || !current.optedIn) {
+        const optRes = await requestRamiPushOptIn(RAMI_ONESIGNAL_EXTERNAL_ID);
+        if (!optRes.ok) {
+          setTaskFeedback({
+            ok: false,
+            title: 'הפעלת התראות Push במכשיר נדרשת',
+            detail: optRes.error || 'אשר התראות בדפדפן כדי לקבל פוש על משימות ופניות.',
+          });
+          return;
+        }
+      }
+      const pushRes = await sendOneSignalTestPush({
+        bridgeUrl,
+        bridgeReachable: bridgeSnapshot.reachable,
+      });
+      setTaskFeedback({
+        ok: pushRes.ok,
+        title: pushRes.ok ? 'התראת Push (OneSignal) נשלחה למכשיר' : 'שליחת התראת Push נכשלה',
+        detail: pushRes.ok
+          ? `ערוץ שליחה: ${pushRes.channel === 'local_bridge' ? 'שרת מקומי' : 'Vercel API'} · מזהה חיצוני: ${RAMI_ONESIGNAL_EXTERNAL_ID}`
+          : pushRes.error || 'ודא שהוגדר ONESIGNAL_REST_API_KEY במשתני הסביבה.',
+      });
+    } finally {
+      setTestingPush(false);
+    }
+  };
+
   const handedOffCount = inquiries.filter((i) => i.status === 'handed_off' || i.status === 'open').length;
   const activeTasksCount = tasks.filter((t) => t.status === 'active').length;
 
@@ -337,6 +381,16 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleEnableOrTestPush()}
+              disabled={testingPush}
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+            >
+              <Bell className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+              <span>{testingPush ? 'בודק Push...' : 'התראת Push בדיקה'}</span>
+            </button>
+
             <button
               type="button"
               onClick={() => void handleRunQuickTest()}

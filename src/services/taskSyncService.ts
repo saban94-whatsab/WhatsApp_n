@@ -1,5 +1,9 @@
 import {NoaTaskItem} from '../types/noaServer';
 import {buildBridgeHeaders, normalizePhoneKey, resolveLocalBridgeUrl} from './firestoreWorkspace';
+import {
+  OneSignalPushTriggerResult,
+  triggerOneSignalPushViaServer,
+} from './oneSignalClient';
 import {sendWhatsAppMessage} from './whatsappApi';
 
 export type TaskChannelMode = 'auto' | 'local' | 'cloud';
@@ -11,24 +15,35 @@ export interface TaskWhatsAppDispatchResult {
   messageId?: string;
   error?: string;
   cardText: string;
+  pushResult?: OneSignalPushTriggerResult;
 }
 
 const WEEK_DAYS_HE = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת'];
 
 export function formatTaskWhatsAppCardClient(
   task: NoaTaskItem,
-  opts: {isTest?: boolean; isCheck?: boolean} = {},
+  opts: {isTest?: boolean; isCheck?: boolean; action?: 'create' | 'activate'} = {},
 ): string {
   const isPrivate = task.kind === 'private';
   const kindLabel = isPrivate ? 'פרטי 🔒' : 'עבודה 💼';
-  const emoji = opts.isTest ? '🧪' : opts.isCheck ? '🔎' : isPrivate ? '🔒' : '💼';
+  const emoji = opts.isTest
+    ? '🧪'
+    : opts.isCheck
+      ? '🔎'
+      : opts.action === 'activate'
+        ? '⚡'
+        : isPrivate
+          ? '🔒'
+          : '💼';
   const headline = opts.isTest
     ? 'בדיקת משימה וווטסאפ לראמי'
     : opts.isCheck
       ? 'בדיקת משימה פעילה'
-      : isPrivate
-        ? 'משימה פרטית חדשה נוספה'
-        : 'משימת עבודה חדשה נוספה';
+      : opts.action === 'activate'
+        ? 'משימה הופעלה בלוח המשימות'
+        : isPrivate
+          ? 'משימה פרטית חדשה נוספה'
+          : 'משימת עבודה חדשה נוספה';
 
   const scheduleLabel =
     task.dow != null && WEEK_DAYS_HE[Number(task.dow)]
@@ -54,6 +69,74 @@ export function formatTaskWhatsAppCardClient(
   return lines.join('\n');
 }
 
+function parseBridgePushResult(data?: Record<string, unknown>): OneSignalPushTriggerResult | undefined {
+  const raw =
+    (data?.push as Record<string, unknown> | undefined) ||
+    ((data?.whatsapp as Record<string, unknown> | undefined)?.push as
+      | Record<string, unknown>
+      | undefined);
+  if (!raw || typeof raw !== 'object') return undefined;
+  if (raw.ok === true && !raw.skipped) {
+    return {
+      ok: true,
+      deduplicated: Boolean(raw.deduplicated),
+      channel: 'local_bridge',
+      notificationId: typeof raw.notificationId === 'string' ? raw.notificationId : undefined,
+      recipients: typeof raw.recipients === 'number' ? raw.recipients : undefined,
+    };
+  }
+  return undefined;
+}
+
+function buildTaskPushInput(
+  task: NoaTaskItem,
+  opts: {
+    isTest?: boolean;
+    isCheck?: boolean;
+    action?: 'create' | 'activate';
+    bridgeUrl?: string;
+    bridgeReachable?: boolean;
+  },
+) {
+  const actionKey = opts.isTest
+    ? 'test'
+    : opts.isCheck
+      ? 'check'
+      : opts.action === 'activate'
+        ? 'activate'
+        : 'create';
+
+  const title = opts.isTest
+    ? '🧪 בדיקת משימה והתראה — נועה AI'
+    : opts.isCheck
+      ? '🔎 בדיקת משימה פעילה'
+      : opts.action === 'activate'
+        ? '⚡ משימה הופעלה בלוח המשימות'
+        : task.kind === 'private'
+          ? '🔒 משימה פרטית חדשה'
+          : '💼 משימת עבודה חדשה';
+
+  const message =
+    [task.title, task.dueTime || task.dueDate || '', task.place || ''].filter(Boolean).join(' · ') ||
+    task.title;
+
+  return {
+    title,
+    message,
+    category: 'task' as const,
+    dedupKey: `task:${task.id}:${actionKey}`,
+    url: '/?screen=knowledge',
+    ignoreMute: true,
+    bridgeUrl: opts.bridgeUrl,
+    bridgeReachable: opts.bridgeReachable,
+    data: {
+      taskId: task.id,
+      kind: task.kind,
+      action: actionKey,
+    },
+  };
+}
+
 export async function dispatchTaskToRamiWhatsApp(params: {
   task: NoaTaskItem;
   ownerPhone: string;
@@ -63,12 +146,37 @@ export async function dispatchTaskToRamiWhatsApp(params: {
   channelMode: TaskChannelMode;
   isTest?: boolean;
   isCheck?: boolean;
+  action?: 'create' | 'activate';
 }): Promise<TaskWhatsAppDispatchResult> {
-  const {task, ownerPhone, bridgeUrl, bridgeReachable, bridgeNoaReady, channelMode, isTest, isCheck} =
-    params;
-  const cardText = formatTaskWhatsAppCardClient(task, {isTest, isCheck});
+  const {
+    task,
+    ownerPhone,
+    bridgeUrl,
+    bridgeReachable,
+    bridgeNoaReady,
+    channelMode,
+    isTest,
+    isCheck,
+    action,
+  } = params;
+  const cardText = formatTaskWhatsAppCardClient(task, {isTest, isCheck, action});
   const trimmedBridge = resolveLocalBridgeUrl(bridgeUrl);
   const normalizedOwner = normalizePhoneKey(ownerPhone || '972508861080') || '972508861080';
+
+  const ensureOneSignalPush = async (
+    bridgePush?: OneSignalPushTriggerResult,
+  ): Promise<OneSignalPushTriggerResult> => {
+    if (bridgePush?.ok) return bridgePush;
+    return triggerOneSignalPushViaServer(
+      buildTaskPushInput(task, {
+        isTest,
+        isCheck,
+        action,
+        bridgeUrl: trimmedBridge,
+        bridgeReachable,
+      }),
+    );
+  };
 
   const postToBridge = async (
     endpoint: string,
@@ -106,6 +214,7 @@ export async function dispatchTaskToRamiWhatsApp(params: {
   };
 
   let savedToBridge = false;
+  let capturedBridgePush: OneSignalPushTriggerResult | undefined;
 
   // 1) Local bridge route (when channelMode === 'local' OR 'auto' with reachable bridge)
   if (trimmedBridge && (channelMode === 'local' || (channelMode === 'auto' && bridgeReachable))) {
@@ -114,34 +223,39 @@ export async function dispatchTaskToRamiWhatsApp(params: {
         channel: channelMode,
         task,
       });
+      capturedBridgePush = parseBridgePushResult(checkRes.data) || capturedBridgePush;
       if (checkRes.ok) {
         const wa = (checkRes.data?.whatsapp || {}) as Record<string, unknown>;
         if (wa.ok) {
+          const pushResult = await ensureOneSignalPush(capturedBridgePush);
           return {
             ok: true,
             channelUsed: wa.channelUsed === 'cloud' ? 'cloud' : 'local',
             savedToBridge: true,
             messageId: typeof wa.messageId === 'string' ? wa.messageId : undefined,
             cardText,
+            pushResult,
           };
         }
         if (channelMode === 'local') {
+          const pushResult = await ensureOneSignalPush(capturedBridgePush);
           return {
             ok: false,
             channelUsed: 'local',
             savedToBridge: true,
             error: String(wa.error || 'וואטסאפ מקומי בשרת אינו מוכן לשליחה'),
             cardText,
+            pushResult,
           };
         }
       } else if (channelMode === 'local') {
-        // Fallback for older local server without /api/tasks/:id/test: try /api/send
         const fallbackSend = await postToBridge('/api/send', {
           jid: `${normalizedOwner}@c.us`,
           text: cardText,
         });
+        const pushResult = await ensureOneSignalPush(capturedBridgePush);
         if (fallbackSend.ok) {
-          return {ok: true, channelUsed: 'local', savedToBridge: false, cardText};
+          return {ok: true, channelUsed: 'local', savedToBridge: false, cardText, pushResult};
         }
         return {
           ok: false,
@@ -149,34 +263,73 @@ export async function dispatchTaskToRamiWhatsApp(params: {
           savedToBridge: false,
           error: checkRes.error || fallbackSend.error || 'שליחה דרך השרת המקומי נכשלה',
           cardText,
+          pushResult,
         };
       }
-    } else {
-      const createRes = await postToBridge('/api/tasks', {
-        ...task,
+    } else if (action === 'activate') {
+      const activateRes = await postToBridge(`/api/tasks/${encodeURIComponent(task.id)}/activate`, {
         channel: channelMode,
-        isTest: Boolean(isTest),
-        skipNotify: false,
       });
-      if (createRes.ok) {
+      capturedBridgePush = parseBridgePushResult(activateRes.data) || capturedBridgePush;
+      if (activateRes.ok) {
         savedToBridge = true;
-        const wa = (createRes.data?.whatsapp || {}) as Record<string, unknown>;
+        const wa = (activateRes.data?.whatsapp || {}) as Record<string, unknown>;
         if (wa.ok) {
+          const pushResult = await ensureOneSignalPush(capturedBridgePush);
           return {
             ok: true,
             channelUsed: wa.channelUsed === 'cloud' ? 'cloud' : 'local',
             savedToBridge: true,
             messageId: typeof wa.messageId === 'string' ? wa.messageId : undefined,
             cardText,
+            pushResult,
           };
         }
         if (channelMode === 'local') {
+          const pushResult = await ensureOneSignalPush(capturedBridgePush);
+          return {
+            ok: false,
+            channelUsed: 'local',
+            savedToBridge: true,
+            error: String(wa.error || 'המשימה הופעלה אך הוואטסאפ המקומי אינו מחובר'),
+            cardText,
+            pushResult,
+          };
+        }
+      }
+    }
+
+    if (!isCheck) {
+      const createRes = await postToBridge('/api/tasks', {
+        ...task,
+        channel: channelMode,
+        isTest: Boolean(isTest),
+        skipNotify: false,
+      });
+      capturedBridgePush = parseBridgePushResult(createRes.data) || capturedBridgePush;
+      if (createRes.ok) {
+        savedToBridge = true;
+        const wa = (createRes.data?.whatsapp || {}) as Record<string, unknown>;
+        if (wa.ok) {
+          const pushResult = await ensureOneSignalPush(capturedBridgePush);
+          return {
+            ok: true,
+            channelUsed: wa.channelUsed === 'cloud' ? 'cloud' : 'local',
+            savedToBridge: true,
+            messageId: typeof wa.messageId === 'string' ? wa.messageId : undefined,
+            cardText,
+            pushResult,
+          };
+        }
+        if (channelMode === 'local') {
+          const pushResult = await ensureOneSignalPush(capturedBridgePush);
           return {
             ok: false,
             channelUsed: 'local',
             savedToBridge: true,
             error: String(wa.error || 'המשימה נשמרה ב-tasks.json אך הוואטסאפ המקומי לא מחובר'),
             cardText,
+            pushResult,
           };
         }
       } else if (channelMode === 'local') {
@@ -184,8 +337,9 @@ export async function dispatchTaskToRamiWhatsApp(params: {
           jid: `${normalizedOwner}@c.us`,
           text: cardText,
         });
+        const pushResult = await ensureOneSignalPush(capturedBridgePush);
         if (directSend.ok) {
-          return {ok: true, channelUsed: 'local', savedToBridge: false, cardText};
+          return {ok: true, channelUsed: 'local', savedToBridge: false, cardText, pushResult};
         }
         return {
           ok: false,
@@ -193,10 +347,12 @@ export async function dispatchTaskToRamiWhatsApp(params: {
           savedToBridge: false,
           error: createRes.error || directSend.error || 'השרת המקומי אינו זמין לשליחה',
           cardText,
+          pushResult,
         };
       }
     }
   } else if (channelMode === 'local') {
+    const pushResult = await ensureOneSignalPush();
     return {
       ok: false,
       channelUsed: 'local',
@@ -207,6 +363,7 @@ export async function dispatchTaskToRamiWhatsApp(params: {
           ? 'השרת המקומי אינו מחובר כרגע'
           : 'השרת המקומי אינו זמין',
       cardText,
+      pushResult,
     };
   }
 
@@ -215,16 +372,20 @@ export async function dispatchTaskToRamiWhatsApp(params: {
     const syncOnly = await postToBridge('/api/tasks', {
       ...task,
       skipNotify: true,
+      skipPush: true,
     });
     savedToBridge = syncOnly.ok;
   }
 
-  // 2) Meta Cloud API dispatch (explicit 'cloud' OR 'auto' fallback)
-  const cloudRes = await sendWhatsAppMessage({
-    to: `+${normalizedOwner}`,
-    type: 'text',
-    text: cardText,
-  });
+  // 2) Meta Cloud API dispatch + OneSignal Push concurrently
+  const [cloudRes, pushResult] = await Promise.all([
+    sendWhatsAppMessage({
+      to: `+${normalizedOwner}`,
+      type: 'text',
+      text: cardText,
+    }),
+    ensureOneSignalPush(capturedBridgePush),
+  ]);
 
   if (cloudRes.ok) {
     return {
@@ -233,6 +394,7 @@ export async function dispatchTaskToRamiWhatsApp(params: {
       savedToBridge,
       messageId: cloudRes.wamid,
       cardText,
+      pushResult,
     };
   }
 
@@ -242,6 +404,7 @@ export async function dispatchTaskToRamiWhatsApp(params: {
     savedToBridge,
     error: cloudRes.error || 'שליחת הודעת הווטסאפ לראמי נכשלה',
     cardText,
+    pushResult,
   };
 }
 
@@ -262,9 +425,7 @@ export async function dispatchOwnerTextToRamiWhatsApp(params: {
   if (trimmedBridge && params.bridgeReachable) {
     try {
       const endpoint = params.preferDailyReportEndpoint ? '/api/daily-report/send' : '/api/send';
-      const payload = params.preferDailyReportEndpoint
-        ? {jid: `${normalizedOwner}@c.us`, text: params.text}
-        : {jid: `${normalizedOwner}@c.us`, text: params.text};
+      const payload = {jid: `${normalizedOwner}@c.us`, text: params.text};
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 7000);
       const res = await fetch(`${trimmedBridge}${endpoint}`, {

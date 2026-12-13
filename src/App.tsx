@@ -57,6 +57,11 @@ import {
   upsertWhatsappContactState,
 } from './services/firestoreWorkspace';
 import {
+  RAMI_ONESIGNAL_EXTERNAL_ID,
+  syncOneSignalIfGranted,
+  triggerOneSignalPushViaServer,
+} from './services/oneSignalClient';
+import {
   TaskChannelMode,
   TaskWhatsAppDispatchResult,
   dispatchTaskToRamiWhatsApp,
@@ -190,7 +195,9 @@ export default function App() {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
       setAuthReady(true);
-      if (!currentUser) {
+      if (currentUser) {
+        void syncOneSignalIfGranted(RAMI_ONESIGNAL_EXTERNAL_ID, currentUser.uid);
+      } else {
         setConversations([]);
         setWhatsappContacts([]);
         setCalendarEvents([]);
@@ -1158,6 +1165,9 @@ export default function App() {
   const handleHandoffActiveChatToRami = async () => {
     if (!activeChat || !uid) return;
     try {
+      const summaryText =
+        activeChat.lastMessagePreview ||
+        `פנייה הועברה לטיפול ראמי (${activeChat.contactName})`;
       await createNoaInquiryInFirestore({
         uid,
         contactPhoneKey: activeChat.phoneKey,
@@ -1165,14 +1175,24 @@ export default function App() {
         contactName: activeChat.contactName,
         scope: activeChat.scope,
         category: 'handoff',
-        summary:
-          activeChat.lastMessagePreview ||
-          `פנייה הועברה לטיפול ראמי (${activeChat.contactName})`,
+        summary: summaryText,
         status: 'handed_off',
         assignee: 'ראמי',
       });
       if (activeChat.conversationId) {
         await updateConversationStatusInFirestore(activeChat.conversationId, 'pending');
+      }
+      if (!activeChat.isHarel && !activeChat.isGroupBlocked) {
+        void triggerOneSignalPushViaServer({
+          title: `🚨 העברה לראמי: ${activeChat.contactName}`,
+          message: summaryText,
+          category: 'handoff',
+          dedupKey: `handoff:${activeChat.phoneKey}:${Math.floor(Date.now() / 10000)}`,
+          url: '/',
+          bridgeUrl: resolvedBridgeUrl,
+          bridgeReachable: bridgeSnapshot.reachable,
+          data: {phoneKey: activeChat.phoneKey, scope: activeChat.scope},
+        });
       }
     } catch {
       setSyncWarning('העברה לראמי נתקלה בשגיאה זמנית.');
@@ -1318,10 +1338,24 @@ export default function App() {
   };
 
   const handleToggleTaskDone = async (taskId: string) => {
+    const existingTask = noaConfig.tasks.find((t) => t.id === taskId);
+    const wasDone = existingTask?.status === 'done';
     const nextTasks: NoaTaskItem[] = noaConfig.tasks.map((t) =>
       t.id === taskId ? {...t, status: t.status === 'done' ? 'active' : 'done'} : t,
     );
     await handleSaveNoaConfigSafe({...noaConfig, tasks: nextTasks});
+    if (wasDone && existingTask) {
+      const reactivated: NoaTaskItem = {...existingTask, status: 'active'};
+      void dispatchTaskToRamiWhatsApp({
+        task: reactivated,
+        ownerPhone: noaConfig.ownerPhone || '972508861080',
+        bridgeUrl: resolvedBridgeUrl,
+        bridgeReachable: bridgeSnapshot.reachable,
+        bridgeNoaReady: bridgeSnapshot.isNoaReady,
+        channelMode: taskChannelMode,
+        action: 'activate',
+      });
+    }
   };
 
   const computeEndTime = (start: string): string => {

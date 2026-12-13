@@ -31,9 +31,9 @@ export function generateFullNoaServerMjs(
   );
 
   return `// ==============================================================================
-// נועה AI — שרת מאוחד דינאמי (noa_server_v2_3.mjs / noa_server_2.mjs) | ח. סבן חומרי בניין (1994) בע"מ
-// נוצר ויוצא אוטומטית מתוך סטודיו נועה (גרסת קונפיגורציה: v${config.version})
-// הרצה: node noa_server_v2_3.mjs (Node 18+)
+// נועה AI — שרת מאוחד דינאמי (noa_server_v2_3_2.mjs / noa_server_2.mjs) | ח. סבן חומרי בניין (1994) בע"מ
+// נוצר ויוצא אוטומטית מתוך סטודיו נועה (גרסת קונפיגורציה: v${config.version}) + OneSignal Push
+// הרצה: node noa_server_v2_3_2.mjs (Node 18+)
 // ==============================================================================
 import { createRequire as __createRequireEnv } from 'module';
 import { fileURLToPath as __fileURLToPathEnv } from 'url';
@@ -2258,6 +2258,15 @@ function startNoaTasksEngine() {
         t.lastRemindedDate = n.date;
         saveNoaTasks();
         notifyRami(\`⏰ \${t.kind === 'private' ? '🔒' : '💼'} \${t.title} ב-\${t.dueTime}\`).catch(() => {});
+        sendOneSignalPushToRami({
+          title: \`⏰ תזכורת משימה (\${t.kind === 'private' ? 'פרטי' : 'עבודה'})\`,
+          message: \`\${t.title} · שעה \${t.dueTime}\${t.place ? ' · ' + t.place : ''}\`,
+          dedupKey: \`task_reminder:\${t.id}:\${n.date}\`,
+          category: 'task_reminder',
+          url: '/?screen=knowledge',
+          ignoreMute: true,
+          data: { taskId: t.id, kind: t.kind, dueTime: t.dueTime || '' }
+        }).catch(() => {});
       }
     }
 
@@ -2661,6 +2670,106 @@ async function sendMenuWithImage(jid, profile, originalMsg = null) {
   return sendAsNoa(jid, menuText, originalMsg);
 }
 
+const ONESIGNAL_APP_ID = String(process.env.ONESIGNAL_APP_ID || '84b888ea-c334-4529-abb4-5616fbaa6f5c').trim();
+const ONESIGNAL_REST_API_KEY = String(process.env.ONESIGNAL_REST_API_KEY || '').trim();
+const ONESIGNAL_TARGET_EXTERNAL_IDS = csvEnv('ONESIGNAL_TARGET_EXTERNAL_IDS', 'rami_owner,972508861080,140901368230048');
+const PUSH_DEDUP_TTL_MS = 30000;
+const recentPushAlerts = new Map();
+
+function pruneRecentPushAlerts(now = Date.now()) {
+  if (recentPushAlerts.size < 200) return;
+  for (const [k, ts] of recentPushAlerts.entries()) {
+    if (now - ts > PUSH_DEDUP_TTL_MS) {
+      recentPushAlerts.delete(k);
+    }
+  }
+}
+
+async function sendOneSignalPushToRami({
+  title,
+  message,
+  dedupKey = '',
+  category = 'general',
+  url = '',
+  data = {},
+  ignoreMute = false
+} = {}) {
+  const cleanTitle = String(title || '').trim().slice(0, 140);
+  const cleanMessage = String(message || '').trim().slice(0, 480);
+  if (!cleanTitle || !cleanMessage) {
+    return { ok: false, skipped: true, reason: 'missing_title_or_message' };
+  }
+  if (!ONESIGNAL_REST_API_KEY || !ONESIGNAL_APP_ID) {
+    return { ok: false, skipped: true, reason: 'missing_onesignal_rest_api_key' };
+  }
+  if (!ignoreMute && agentState.allMuted) {
+    return { ok: false, skipped: true, reason: 'muted_all' };
+  }
+
+  const now = Date.now();
+  pruneRecentPushAlerts(now);
+  const effectiveDedup = String(dedupKey || \`\${category}:\${cleanTitle}:\${cleanMessage.slice(0, 50)}\`).trim();
+  const prevTs = recentPushAlerts.get(effectiveDedup);
+  if (prevTs && now - prevTs < PUSH_DEDUP_TTL_MS) {
+    return { ok: true, deduplicated: true, reason: 'duplicate_suppressed' };
+  }
+  recentPushAlerts.set(effectiveDedup, now);
+
+  const postNotification = async (targeting) => {
+    const payload = {
+      app_id: ONESIGNAL_APP_ID,
+      target_channel: 'push',
+      headings: { he: cleanTitle, en: cleanTitle },
+      contents: { he: cleanMessage, en: cleanMessage },
+      data: { category, dedupKey: effectiveDedup, ...data },
+      ...(url ? { url } : {}),
+      ...targeting
+    };
+    const res = await fetch('https://api.onesignal.com/notifications', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        Authorization: \`Key \${ONESIGNAL_REST_API_KEY}\`
+      },
+      signal: AbortSignal.timeout(7000),
+      body: JSON.stringify(payload)
+    });
+    const json = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, json };
+  };
+
+  try {
+    let out = ONESIGNAL_TARGET_EXTERNAL_IDS.length
+      ? await postNotification({ include_aliases: { external_id: ONESIGNAL_TARGET_EXTERNAL_IDS } })
+      : await postNotification({ included_segments: ['Total Subscriptions'] });
+
+    const errTxt = JSON.stringify(out.json?.errors || '');
+    const noAliasTargets =
+      ONESIGNAL_TARGET_EXTERNAL_IDS.length > 0 &&
+      (!out.json?.id || Number(out.json?.recipients || 0) === 0 || /not subscribed/i.test(errTxt));
+
+    if (noAliasTargets && process.env.ONESIGNAL_STRICT_EXTERNAL_ID !== 'true') {
+      out = await postNotification({ included_segments: ['Total Subscriptions'] });
+    }
+
+    if (!out.ok) {
+      console.warn('⚠️ [OneSignal Push] שגיאת שרת:', out.status, out.json?.errors || '');
+      return { ok: false, status: out.status, error: JSON.stringify(out.json?.errors || 'onesignal_error') };
+    }
+
+    console.log(\`🔔 [OneSignal Push נשלח] "\${cleanTitle}" | recipients=\${out.json?.recipients ?? 0} | id=\${out.json?.id || 'n/a'}\`);
+    return {
+      ok: true,
+      deduplicated: false,
+      notificationId: out.json?.id || null,
+      recipients: Number(out.json?.recipients || 0)
+    };
+  } catch (err) {
+    console.warn('⚠️ [OneSignal Push] כשל רשת:', err?.message || err);
+    return { ok: false, error: err?.message || 'onesignal_network_error' };
+  }
+}
+
 async function notifyRami(text) {
   const target = getOwnerJid() || '972508861080@c.us';
   if (clientNoa && isNoaReady) {
@@ -2681,14 +2790,17 @@ function formatTaskWhatsAppCard(task, opts = {}) {
   const kindLabel = isPrivate ? 'פרטי 🔒' : 'עבודה 💼';
   const isTest = Boolean(opts.isTest);
   const isCheck = Boolean(opts.isCheck);
-  const emoji = isTest ? '🧪' : isCheck ? '🔎' : isPrivate ? '🔒' : '💼';
+  const isActivate = opts.action === 'activate';
+  const emoji = isTest ? '🧪' : isCheck ? '🔎' : isActivate ? '⚡' : isPrivate ? '🔒' : '💼';
   const headline = isTest
     ? 'בדיקת משימה וווטסאפ לראמי'
     : isCheck
       ? 'בדיקת משימה פעילה'
-      : isPrivate
-        ? 'משימה פרטית חדשה נוספה'
-        : 'משימת עבודה חדשה נוספה';
+      : isActivate
+        ? 'משימה הופעלה מחדש'
+        : isPrivate
+          ? 'משימה פרטית חדשה נוספה'
+          : 'משימת עבודה חדשה נוספה';
 
   const dayNames = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת'];
   const scheduleLabel = task?.dow != null && dayNames[Number(task.dow)]
@@ -2755,36 +2867,55 @@ async function sendTaskNotificationToRami(task, opts = {}) {
   const channel = String(opts.channel || process.env.NOA_TASK_CHANNEL || 'auto').toLowerCase();
   const cardText = formatTaskWhatsAppCard(task, opts);
 
-  if (channel === 'cloud') {
-    const cloudRes = await sendViaMetaCloudToOwner(cardText);
-    return { ...cloudRes, text: cardText };
-  }
+  const dayNames = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת'];
+  const scheduleLabel = task?.dow != null && dayNames[Number(task.dow)]
+    ? \`כל יום \${dayNames[Number(task.dow)]}\${task?.dueTime ? ' · ' + task.dueTime : ''}\`
+    : [task?.dueDate || '', task?.dueTime || ''].filter(Boolean).join(' · ') || '';
+  const pushTitle = opts.isTest
+    ? '🧪 בדיקת משימה והתראת Push'
+    : opts.isCheck
+      ? '🔎 בדיקת משימה פעילה'
+      : opts.action === 'activate'
+        ? '⚡ משימה הופעלה בלוח המשימות'
+        : task?.kind === 'private'
+          ? '🔒 משימה פרטית חדשה'
+          : '💼 משימת עבודה חדשה';
+  const pushBody = [task?.title || 'משימה חדשה', scheduleLabel, task?.place || ''].filter(Boolean).join(' · ');
+  const pushPromise = opts.skipPush
+    ? Promise.resolve({ ok: true, skipped: true })
+    : sendOneSignalPushToRami({
+        title: pushTitle,
+        message: pushBody,
+        dedupKey: \`task:\${task?.id || task?.title || 'new'}:\${opts.isTest ? 'test' : opts.isCheck ? 'check' : (opts.action || 'create')}\`,
+        category: 'task',
+        url: '/?screen=knowledge',
+        ignoreMute: true,
+        data: { taskId: task?.id || '', kind: task?.kind || 'work', action: opts.action || 'create' }
+      });
 
-  if (clientNoa && isNoaReady) {
+  let waResult;
+  if (channel === 'cloud') {
+    waResult = await sendViaMetaCloudToOwner(cardText);
+  } else if (clientNoa && isNoaReady) {
     try {
       await notifyRami(cardText);
-      return { ok: true, channelUsed: 'local', text: cardText };
+      waResult = { ok: true, channelUsed: 'local' };
     } catch (err) {
-      if (channel === 'local') {
-        return { ok: false, channelUsed: 'local', error: err.message, text: cardText };
-      }
-      const fallbackRes = await sendViaMetaCloudToOwner(cardText);
-      return { ...fallbackRes, text: cardText };
+      waResult = channel === 'local'
+        ? { ok: false, channelUsed: 'local', error: err.message }
+        : await sendViaMetaCloudToOwner(cardText);
     }
+  } else if (channel === 'local') {
+    waResult = { ok: false, channelUsed: 'local', error: 'whatsapp_client_not_ready' };
+  } else {
+    const cloudFallback = await sendViaMetaCloudToOwner(cardText);
+    waResult = cloudFallback.ok
+      ? cloudFallback
+      : { ok: false, channelUsed: 'auto', error: 'whatsapp_local_not_ready_and_cloud_unconfigured' };
   }
 
-  if (channel === 'local') {
-    return { ok: false, channelUsed: 'local', error: 'whatsapp_client_not_ready', text: cardText };
-  }
-
-  const cloudFallback = await sendViaMetaCloudToOwner(cardText);
-  if (cloudFallback.ok) return { ...cloudFallback, text: cardText };
-  return {
-    ok: false,
-    channelUsed: 'auto',
-    error: 'whatsapp_local_not_ready_and_cloud_unconfigured',
-    text: cardText
-  };
+  const pushRes = await pushPromise;
+  return { ...waResult, text: cardText, push: pushRes };
 }
 
 async function broadcastToDispatchGroup(text) {
@@ -3985,6 +4116,16 @@ async function runBrainTool(name, input, ctx) {
       case 'handoff_to_human': {
         const tag = input.privateForRami ? '🔒 אישי' : '🤝 פנייה';
         await notifyRami(\`\${tag} לראמי\\n\\n• מי: \${ctx.contactName || 'לא ידוע'} (📞 \${ctx.phone})\\n• סיבה: \${input.reason}\\n• תמצית: \${input.summary}\`);
+        if (!agentState.allMuted && !isHarelBlocked(ctx.phone) && !isHarelBlocked(ctx.chatId)) {
+          sendOneSignalPushToRami({
+            title: \`\${tag} לראמי · \${ctx.contactName || ctx.phone}\`,
+            message: \`\${input.reason || 'הועבר לטיפול ראמי'}: \${input.summary || ''}\`,
+            dedupKey: \`handoff:\${ctx.phone}:\${String(input.reason || '').slice(0, 32)}\`,
+            category: 'handoff',
+            url: '/?screen=contacts',
+            data: { phone: ctx.phone, privateForRami: Boolean(input.privateForRami) }
+          }).catch(() => {});
+        }
         return { ok: true };
       }
       case 'create_task': {
@@ -4638,6 +4779,31 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
   const isSimulatedChameleon = Boolean(chameleonState.get(onlyDigits(phone)));
   const persistMemory = !isSimulatedChameleon;
 
+  if (!isSimulatedChameleon && !(isRamiSender(msg) && isRamiCommand(text))) {
+    const senderLabel = contactDoc?.identity?.displayName || profile?.firstName || phone;
+    const isRamiInquiry = !personalOnly && (
+      currentStage === 'RAMI_PRIVATE' ||
+      /^(?:3|3️⃣)$/.test(text.trim()) ||
+      /פנייה\\s*לראמי|לדבר\\s*עם\\s*ראמי|העברה\\s*לראמי|נציג|דחוף/i.test(text)
+    );
+    const pushTitle = personalOnly
+      ? (contactDoc?.identity?.isMom || isMomContact(phone))
+        ? '❤️ הודעה מאמא לראמי'
+        : \`💬 הודעה אישית אל ראמי · \${senderLabel}\`
+      : isRamiInquiry
+        ? \`🤝 פנייה לראמי מווטסאפ · \${senderLabel}\`
+        : \`📥 פנייה עסקית מווטסאפ · \${senderLabel}\`;
+    const msgUniqueId = msg?.id?._serialized || \`\${contactDoc?.phoneKey || phone}:\${text.replace(/\\s+/g, ' ').slice(0, 48)}\`;
+    sendOneSignalPushToRami({
+      title: pushTitle,
+      message: \`\${phone}: \${text.replace(/\\s+/g, ' ').slice(0, 220)}\`,
+      dedupKey: \`wa_in:\${msgUniqueId}\`,
+      category: personalOnly ? 'whatsapp_personal' : (isRamiInquiry ? 'handoff' : 'whatsapp_business'),
+      url: '/?screen=contacts',
+      data: { phone, chatId: contactDoc?.phoneKey || msg.from, stage: currentStage, personalOnly }
+    }).catch(() => {});
+  }
+
   const commitTurn = (replyText, nextStage, intent = '') => {
     if (nextStage) setCustomerStage(msg.from, nextStage);
     if (!persistMemory) return;
@@ -5147,7 +5313,7 @@ app.get('/health', (_req, res) => {
   const { tools } = getBrainToolsRegistry();
   res.json({
     ok: true,
-    service: 'noa-server-2',
+    service: 'noa-server-v2_3_2',
     configVersion: LIVE_CONFIG.version,
     isNoaReady,
     allMuted: Boolean(agentState.allMuted),
@@ -5155,6 +5321,11 @@ app.get('/health', (_req, res) => {
     brainProvider: activeBrainProvider(),
     brainModel: LIVE_CONFIG.brainModel,
     brainAvailable: brainAvailable(),
+    oneSignal: {
+      configured: Boolean(ONESIGNAL_REST_API_KEY),
+      appId: ONESIGNAL_APP_ID,
+      targetsCount: ONESIGNAL_TARGET_EXTERNAL_IDS.length
+    },
     fieldIntake: {
       debounceWindowMs: DEBOUNCE_WINDOW_MS,
       activeDebounceQueues: debounceQueues.size,
@@ -5280,6 +5451,8 @@ app.post('/api/tasks', async (req, res) => {
     if (!title) return res.status(400).json({ ok: false, error: 'missing_title' });
 
     const taskId = String(body.id || '').trim() || nodeCrypto.randomBytes(3).toString('hex');
+    const existingIdx = noaTasks.findIndex((x) => x.id === taskId);
+    const prevStatus = existingIdx >= 0 ? noaTasks[existingIdx].status : null;
     const task = {
       id: taskId,
       kind: body.kind === 'private' ? 'private' : 'work',
@@ -5292,7 +5465,6 @@ app.post('/api/tasks', async (req, res) => {
       status: body.status === 'done' ? 'done' : 'active'
     };
 
-    const existingIdx = noaTasks.findIndex((x) => x.id === taskId);
     if (existingIdx >= 0) {
       noaTasks[existingIdx] = { ...noaTasks[existingIdx], ...task };
     } else {
@@ -5300,13 +5472,35 @@ app.post('/api/tasks', async (req, res) => {
     }
     saveNoaTasks();
 
+    const isActivation = existingIdx < 0 || (prevStatus === 'done' && task.status === 'active');
     const skipNotify = Boolean(body.skipNotify);
+    const skipPush = body.skipPush != null ? Boolean(body.skipPush) : skipNotify;
     const channel = String(body.channel || process.env.NOA_TASK_CHANNEL || 'auto').toLowerCase();
-    const whatsapp = skipNotify
-      ? { ok: true, skipped: true, channelUsed: 'skipped' }
-      : await sendTaskNotificationToRami(task, { channel, isTest: Boolean(body.isTest) });
 
-    return res.json({ ok: true, task, tasksCount: noaTasks.length, whatsapp });
+    let whatsapp;
+    if (skipNotify) {
+      const push = skipPush
+        ? { ok: true, skipped: true }
+        : await sendOneSignalPushToRami({
+            title: isActivation && existingIdx >= 0 ? '⚡ משימה הופעלה בלוח המשימות' : (task.kind === 'private' ? '🔒 משימה פרטית חדשה' : '💼 משימת עבודה חדשה'),
+            message: [task.title, task.dueTime || '', task.place || ''].filter(Boolean).join(' · '),
+            dedupKey: \`task:\${task.id}:\${existingIdx >= 0 ? 'activate' : 'create'}\`,
+            category: 'task',
+            url: '/?screen=knowledge',
+            ignoreMute: true,
+            data: { taskId: task.id, kind: task.kind }
+          });
+      whatsapp = { ok: true, skipped: true, channelUsed: 'skipped', push };
+    } else {
+      whatsapp = await sendTaskNotificationToRami(task, {
+        channel,
+        isTest: Boolean(body.isTest),
+        action: existingIdx >= 0 && prevStatus === 'done' && task.status === 'active' ? 'activate' : 'create',
+        skipPush
+      });
+    }
+
+    return res.json({ ok: true, task, tasksCount: noaTasks.length, whatsapp, push: whatsapp?.push || null });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
   }
@@ -5332,7 +5526,7 @@ app.post('/api/tasks/test-run', async (req, res) => {
     noaTasks.unshift(task);
     saveNoaTasks();
     const whatsapp = await sendTaskNotificationToRami(task, { channel, isTest: true });
-    return res.json({ ok: true, task, whatsapp });
+    return res.json({ ok: true, task, whatsapp, push: whatsapp?.push || null });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
   }
@@ -5345,9 +5539,46 @@ app.post('/api/tasks/:id/test', async (req, res) => {
     if (!task) return res.status(404).json({ ok: false, error: 'task_not_found' });
     const channel = String(req.body?.channel || process.env.NOA_TASK_CHANNEL || 'auto').toLowerCase();
     const whatsapp = await sendTaskNotificationToRami(task, { channel, isCheck: true });
-    return res.json({ ok: true, task, whatsapp });
+    return res.json({ ok: true, task, whatsapp, push: whatsapp?.push || null });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/tasks/:id/activate', async (req, res) => {
+  try {
+    const taskId = String(req.params.id || '').trim();
+    const task = noaTasks.find((x) => x.id === taskId);
+    if (!task) return res.status(404).json({ ok: false, error: 'task_not_found' });
+    task.status = 'active';
+    saveNoaTasks();
+    const channel = String(req.body?.channel || process.env.NOA_TASK_CHANNEL || 'auto').toLowerCase();
+    const whatsapp = await sendTaskNotificationToRami(task, { channel, action: 'activate' });
+    return res.json({ ok: true, task, whatsapp, push: whatsapp?.push || null });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/push/test', async (req, res) => {
+  try {
+    const title = String(req.body?.title || 'בדיקת התראת Push — נועה AI').trim();
+    const message = String(req.body?.message || 'החיבור משרת נועה המקומי אל OneSignal פעיל.').trim();
+    const category = String(req.body?.category || 'test').trim();
+    const dedupKey = String(req.body?.dedupKey || \`bridge_test:\${Date.now()}\`).trim();
+    const url = String(req.body?.url || '/?screen=knowledge').trim();
+    const push = await sendOneSignalPushToRami({
+      title,
+      message,
+      category,
+      dedupKey,
+      url,
+      ignoreMute: Boolean(req.body?.ignoreMute ?? true),
+      data: req.body?.data && typeof req.body.data === 'object' ? req.body.data : {}
+    });
+    return res.status(push.ok ? 200 : push.skipped ? 503 : 502).json(push);
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'push_test_failed' });
   }
 });
 
@@ -5715,9 +5946,14 @@ function initWhatsAppClients() {
 }
 
 app.listen(PORT, '0.0.0.0', async () => {
-  console.log(\`🚀 שרת נועה AI מאוחד פעיל על פורט \${PORT} (v\${LIVE_CONFIG.version})\`);
+  console.log(\`🚀 שרת נועה AI מאוחד (noa_server_v2_3_2.mjs) פעיל על פורט \${PORT} (v\${LIVE_CONFIG.version})\`);
   console.log(\`🌐 כתובת מקומית: http://localhost:\${PORT}/api/send (תומך Private Network Access)\`);
   console.log(\`🔗 לחיבור מממשק HTTPS מרוחק/נייד, הרץ מנהרה: npx cloudflared tunnel --url http://localhost:\${PORT}\`);
+  console.log(
+    ONESIGNAL_REST_API_KEY
+      ? \`🔔 OneSignal Push פעיל (App ID: \${ONESIGNAL_APP_ID} · יעדים: \${ONESIGNAL_TARGET_EXTERNAL_IDS.join(', ')})\`
+      : 'ℹ️ OneSignal Push ממתין להגדרת ONESIGNAL_REST_API_KEY בקובץ .env'
+  );
   await initLinkedSemanticMemoryStore().catch(() => {});
   console.log(\`🧠 מאגר זיכרון שיחות סמנטי נטען: \${semanticMemoryStore.records.length} רשומות (\${SEMANTIC_STORE_PATH})\`);
   console.log(\`📦 כתובת קטלוג ח. סבן פעילה: \${SABAN_CATALOG_URL}\`);

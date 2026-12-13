@@ -32,6 +32,100 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Rubik:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
+    <script src="https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js" defer></script>
+    <script>
+      window.OneSignalDeferred = window.OneSignalDeferred || [];
+      window.__noaOneSignal = {
+        appId: "84b888ea-c334-4529-abb4-5616fbaa6f5c",
+        ready: false,
+        loginExternalId: async function (externalId, tags) {
+          var targetId = String(externalId || "rami_owner").trim() || "rami_owner";
+          return new Promise(function (resolve) {
+            window.OneSignalDeferred.push(async function (OneSignal) {
+              try {
+                if (typeof OneSignal.login === "function") {
+                  await OneSignal.login(targetId);
+                }
+                if (tags && OneSignal.User && typeof OneSignal.User.addTags === "function") {
+                  await OneSignal.User.addTags(tags);
+                }
+                resolve({ ok: true, externalId: targetId });
+              } catch (err) {
+                resolve({ ok: false, error: err && err.message ? err.message : String(err) });
+              }
+            });
+          });
+        },
+        requestPushOptIn: async function (externalId, tags) {
+          var targetId = String(externalId || "rami_owner").trim() || "rami_owner";
+          return new Promise(function (resolve) {
+            window.OneSignalDeferred.push(async function (OneSignal) {
+              try {
+                if (OneSignal.Notifications && typeof OneSignal.Notifications.requestPermission === "function") {
+                  await OneSignal.Notifications.requestPermission();
+                }
+                if (OneSignal.User && OneSignal.User.PushSubscription && typeof OneSignal.User.PushSubscription.optIn === "function") {
+                  await OneSignal.User.PushSubscription.optIn();
+                }
+                if (typeof OneSignal.login === "function") {
+                  await OneSignal.login(targetId);
+                }
+                if (tags && OneSignal.User && typeof OneSignal.User.addTags === "function") {
+                  await OneSignal.User.addTags(tags);
+                }
+                resolve({
+                  ok: true,
+                  permission: typeof Notification !== "undefined" ? Notification.permission : "default",
+                  optedIn: Boolean(OneSignal.User && OneSignal.User.PushSubscription && OneSignal.User.PushSubscription.optedIn),
+                  subscriptionId: (OneSignal.User && OneSignal.User.PushSubscription && OneSignal.User.PushSubscription.id) || "",
+                  externalId: targetId
+                });
+              } catch (err) {
+                resolve({ ok: false, error: err && err.message ? err.message : String(err) });
+              }
+            });
+          });
+        },
+        getPushState: async function () {
+          return new Promise(function (resolve) {
+            var fallbackPerm = typeof Notification !== "undefined" ? Notification.permission : "unsupported";
+            if (!Array.isArray(window.OneSignalDeferred)) {
+              resolve({ ready: false, permission: fallbackPerm, optedIn: false, subscriptionId: "", externalId: "" });
+              return;
+            }
+            var timer = setTimeout(function () {
+              resolve({ ready: Boolean(window.__onesignalInitialized), permission: fallbackPerm, optedIn: false, subscriptionId: "", externalId: "" });
+            }, 1800);
+            window.OneSignalDeferred.push(async function (OneSignal) {
+              clearTimeout(timer);
+              try {
+                var sub = OneSignal.User && OneSignal.User.PushSubscription ? OneSignal.User.PushSubscription : null;
+                resolve({
+                  ready: true,
+                  permission: typeof Notification !== "undefined" ? Notification.permission : (OneSignal.Notifications && OneSignal.Notifications.permission ? "granted" : "default"),
+                  optedIn: Boolean(sub && sub.optedIn),
+                  subscriptionId: (sub && sub.id) || "",
+                  externalId: (OneSignal.User && OneSignal.User.externalId) || ""
+                });
+              } catch (_) {
+                resolve({ ready: false, permission: fallbackPerm, optedIn: false, subscriptionId: "", externalId: "" });
+              }
+            });
+          });
+        }
+      };
+      OneSignalDeferred.push(async function (OneSignal) {
+        if (window.__onesignalInitialized) return;
+        window.__onesignalInitialized = true;
+        await OneSignal.init({
+          appId: "84b888ea-c334-4529-abb4-5616fbaa6f5c",
+          allowLocalhostAsSecureOrigin: true,
+          serviceWorkerParam: { scope: "/push/onesignal/" },
+          serviceWorkerPath: "/OneSignalSDKWorker.js"
+        });
+        window.__noaOneSignal.ready = true;
+      });
+    </script>
   </head>
   <body class="bg-[#F4F6F8] text-[#0F172A] antialiased selection:bg-emerald-100 selection:text-emerald-900">
     <div id="root"></div>

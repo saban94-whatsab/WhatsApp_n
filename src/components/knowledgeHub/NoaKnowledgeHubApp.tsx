@@ -848,12 +848,14 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
 
         {activeScreen === 'knowledge' && (
           <KnowledgeCenterScreen
+            uid={uid}
             contacts={mergedContacts}
             allKnowledgeItemsCount={localKnowledge.length + cloudKnowledge.length}
             simulatorRuns={mergedSimRuns}
             inquiries={inquiries}
             noaConfig={noaConfig}
             syncStatus={syncStatus}
+            bridgeUrl={bridgeUrl}
             bridgeReachable={bridgeReachable}
             onActivateOwnerChannel={
               onSaveNoaConfig
