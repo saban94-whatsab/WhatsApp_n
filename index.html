@@ -117,11 +117,23 @@
       OneSignalDeferred.push(async function (OneSignal) {
         if (window.__onesignalInitialized) return;
         window.__onesignalInitialized = true;
+        try {
+          if (navigator && navigator.serviceWorker && typeof navigator.serviceWorker.getRegistrations === "function") {
+            var regs = await navigator.serviceWorker.getRegistrations();
+            for (var i = 0; i < regs.length; i++) {
+              var reg = regs[i];
+              var scriptUrl = (reg.active && reg.active.scriptURL) || (reg.installing && reg.installing.scriptURL) || (reg.waiting && reg.waiting.scriptURL) || "";
+              if (scriptUrl.indexOf("OneSignalSDKWorker.js") !== -1 && scriptUrl.indexOf("/push/onesignal/OneSignalSDKWorker.js") === -1) {
+                await reg.unregister().catch(function () {});
+              }
+            }
+          }
+        } catch (_) {}
         await OneSignal.init({
           appId: "84b888ea-c334-4529-abb4-5616fbaa6f5c",
           allowLocalhostAsSecureOrigin: true,
-          serviceWorkerParam: { scope: "/push/onesignal/" },
-          serviceWorkerPath: "/OneSignalSDKWorker.js"
+          serviceWorkerPath: "push/onesignal/OneSignalSDKWorker.js",
+          serviceWorkerParam: { scope: "/push/onesignal/" }
         });
         window.__noaOneSignal.ready = true;
       });

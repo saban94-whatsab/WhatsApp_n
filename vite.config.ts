@@ -70,7 +70,7 @@ export default defineConfig(() => {
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          globIgnores: ['OneSignalSDKWorker.js', 'OneSignalSDK*.js'],
+          globIgnores: ['OneSignalSDKWorker.js', 'OneSignalSDK*.js', 'push/**'],
           navigateFallbackDenylist: [/^\/api\//, /^\/OneSignalSDK/, /^\/push\//],
           runtimeCaching: [
             {

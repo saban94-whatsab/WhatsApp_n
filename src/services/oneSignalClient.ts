@@ -197,6 +197,8 @@ export async function triggerOneSignalPushViaServer(params: {
   bridgeReachable?: boolean;
   ignoreMute?: boolean;
 }): Promise<OneSignalPushTriggerResult> {
+  let vercelError = '';
+
   try {
     const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
     const res = await fetch('/api/push/onesignal', {
@@ -229,17 +231,20 @@ export async function triggerOneSignalPushViaServer(params: {
           recipients: typeof data.recipients === 'number' ? data.recipients : undefined,
         };
       }
+      vercelError = String(data.error || `HTTP ${res.status}`);
       if (!params.bridgeReachable || !params.bridgeUrl) {
         return {
           ok: false,
           skipped: Boolean(data.skipped),
           channel: 'vercel_api',
-          error: String(data.error || `HTTP ${res.status}`),
+          error: vercelError,
         };
       }
+    } else if (!res.ok) {
+      vercelError = `Vercel API החזיר שגיאה (${res.status})`;
     }
-  } catch {
-    // Fallback to local bridge below when available
+  } catch (err) {
+    vercelError = err instanceof Error ? err.message : 'שגיאת חיבור ל-/api/push/onesignal';
   }
 
   const trimmedBridge = resolveLocalBridgeUrl(params.bridgeUrl);
@@ -273,17 +278,22 @@ export async function triggerOneSignalPushViaServer(params: {
           recipients: typeof data.recipients === 'number' ? data.recipients : undefined,
         };
       }
+      const bridgeErr =
+        res.status === 404
+          ? 'השרת המקומי עדיין בגרסה ישנה (חסר /api/push/test) — יש להוריד ולהריץ את noa_server_v2_3_2.mjs'
+          : String(data.error || `HTTP ${res.status}`);
       return {
         ok: false,
         skipped: Boolean(data.skipped),
         channel: 'local_bridge',
-        error: String(data.error || `HTTP ${res.status}`),
+        error: vercelError ? `${vercelError} · ${bridgeErr}` : bridgeErr,
       };
     } catch (err) {
+      const netErr = err instanceof Error ? err.message : 'שגיאת חיבור לשרת המקומי לשליחת Push';
       return {
         ok: false,
         channel: 'local_bridge',
-        error: err instanceof Error ? err.message : 'שגיאת חיבור לשרת המקומי לשליחת Push',
+        error: vercelError ? `${vercelError} · ${netErr}` : netErr,
       };
     }
   }
@@ -292,7 +302,9 @@ export async function triggerOneSignalPushViaServer(params: {
     ok: false,
     skipped: true,
     channel: 'none',
-    error: 'שליחת Push זמינה כשמוגדר ONESIGNAL_REST_API_KEY בשרת Vercel או בשרת המקומי.',
+    error:
+      vercelError ||
+      'שליחת Push זמינה כשמוגדר ONESIGNAL_REST_API_KEY בשרת Vercel או בשרת המקומי.',
   };
 }
 
