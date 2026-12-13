@@ -18,6 +18,8 @@ import {
   normalizePhoneKey,
 } from '../../services/firestoreWorkspace';
 import {runNoaSimulation} from '../../services/noaSimulatorEngine';
+import {dispatchOwnerTextToRamiWhatsApp} from '../../services/taskSyncService';
+import {DEFAULT_NOA_SERVER_CONFIG} from '../../data/noaServerDefaults';
 import {
   cacheCloudContactsLocally,
   flushSyncOutbox,
@@ -58,7 +60,9 @@ interface NoaKnowledgeHubAppProps {
   cloudContacts: WhatsappContactMemory[];
   inquiries: NoaInquiryDoc[];
   noaConfig: NoaServerConfig;
+  bridgeUrl?: string;
   bridgeReachable: boolean;
+  onSaveNoaConfig?: (next: NoaServerConfig) => Promise<{ok: boolean; error?: string} | void>;
   onOpenLegacyWorkspace: () => void;
 }
 
@@ -88,7 +92,9 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
   cloudContacts,
   inquiries,
   noaConfig,
+  bridgeUrl,
   bridgeReachable,
+  onSaveNoaConfig,
   onOpenLegacyWorkspace,
 }) => {
   const uid = user.uid;
@@ -550,15 +556,19 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
     async (input: {
       phoneKey: string;
       tempName?: string;
+      tempPhone?: string;
       question: string;
     }): Promise<NoaSimulatorRunDoc | null> => {
       setIsSimulating(true);
       setSimStatusMsg('מריץ סימולציה ושומר תוצאה...');
       try {
-        const contact =
-          input.phoneKey === '__temp__'
-            ? null
-            : mergedContacts.find((c) => c.phoneKey === input.phoneKey) || null;
+        const isSyntheticTarget =
+          input.phoneKey === '__temp__' ||
+          input.phoneKey === '__owner_phone__' ||
+          input.phoneKey === '__owner_lid__';
+        const contact = isSyntheticTarget
+          ? null
+          : mergedContacts.find((c) => c.phoneKey === input.phoneKey) || null;
         const contactRules = contact
           ? localKnowledge
               .concat(cloudKnowledge)
@@ -569,6 +579,7 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
           uid,
           contact,
           tempName: input.tempName,
+          tempPhone: input.tempPhone,
           question: input.question,
           knowledgeItems: contactRules,
           noaConfig,
@@ -844,6 +855,80 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
             noaConfig={noaConfig}
             syncStatus={syncStatus}
             bridgeReachable={bridgeReachable}
+            onActivateOwnerChannel={
+              onSaveNoaConfig
+                ? async () => {
+                    try {
+                      const defaultDailyTool = DEFAULT_NOA_SERVER_CONFIG.toolsConfig.find(
+                        (t) => t.name === 'send_daily_report',
+                      );
+                      const baseTools = noaConfig.toolsConfig.map((t) => ({
+                        ...t,
+                        ownerEnabled: true,
+                      }));
+                      const mergedTools =
+                        defaultDailyTool &&
+                        !baseTools.some((t) => t.name === 'send_daily_report')
+                          ? [...baseTools, defaultDailyTool]
+                          : baseTools;
+                      const nextConfig: NoaServerConfig = {
+                        ...noaConfig,
+                        ownerPhone: '972508861080',
+                        routingConfig: {
+                          ...noaConfig.routingConfig,
+                          ramiPhones: Array.from(
+                            new Set([
+                              '972508861080',
+                              '0508861080',
+                              '140901368230048',
+                              ...noaConfig.routingConfig.ramiPhones.filter(
+                                (p) => p !== '972508801080' && p !== '0508801080',
+                              ),
+                            ]),
+                          ),
+                          chameleonSimPhones: Array.from(
+                            new Set([
+                              '972508861080',
+                              '0508861080',
+                              '140901368230048',
+                              ...noaConfig.routingConfig.chameleonSimPhones,
+                            ]),
+                          ),
+                        },
+                        toolsConfig: mergedTools,
+                      };
+                      const res = await onSaveNoaConfig(nextConfig);
+                      return res && typeof res === 'object' ? Boolean(res.ok) : true;
+                    } catch {
+                      return false;
+                    }
+                  }
+                : undefined
+            }
+            onSendDailyReportNow={async (reportText: string) => {
+              const res = await dispatchOwnerTextToRamiWhatsApp({
+                text: reportText,
+                ownerPhone: noaConfig.ownerPhone || '972508861080',
+                bridgeUrl,
+                bridgeReachable,
+                preferDailyReportEndpoint: true,
+              });
+              if (res.ok) {
+                return {
+                  ok: true,
+                  message:
+                    res.channelUsed === 'local'
+                      ? 'הדוח היומי נשלח ישירות לוואטסאפ של ראמי (+972508861080) דרך השרת המקומי.'
+                      : res.channelUsed === 'cloud'
+                        ? 'הדוח היומי נשלח לוואטסאפ של ראמי דרך WhatsApp Cloud API.'
+                        : 'הדוח היומי הופק בתצוגת תצוגה מקדימה (Cloud API במצב preview / השרת המקומי כבוי).',
+                };
+              }
+              return {
+                ok: false,
+                message: `הדוח הופק לצפייה למטה (שליחה לווטסאפ ממתינה לחיבור שרת: ${res.error || 'לא זמין'}).`,
+              };
+            }}
             onOpenLegacyStudio={onOpenLegacyWorkspace}
           />
         )}

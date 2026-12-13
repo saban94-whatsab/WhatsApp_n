@@ -1,4 +1,4 @@
-import {CheckCircle2, Database, RefreshCw, Wrench} from 'lucide-react';
+import {BellRing, CheckCircle2, Database, RefreshCw, Send, ShieldCheck, Wrench} from 'lucide-react';
 import React, {useState} from 'react';
 import {
   ContactKnowledgeItemDoc,
@@ -7,7 +7,10 @@ import {
 } from '../../types/knowledgeHub';
 import {NoaServerConfig} from '../../types/noaServer';
 import {NoaInquiryDoc, WhatsappContactMemory} from '../../types/noaWorkspace';
-import {getLiveSabanCatalog} from '../../services/noaSimulatorEngine';
+import {
+  buildClientDailyReportText,
+  getLiveSabanCatalog,
+} from '../../services/noaSimulatorEngine';
 
 interface KnowledgeCenterScreenProps {
   contacts: WhatsappContactMemory[];
@@ -17,6 +20,8 @@ interface KnowledgeCenterScreenProps {
   noaConfig: NoaServerConfig;
   syncStatus: SyncStatusSnapshot;
   bridgeReachable: boolean;
+  onActivateOwnerChannel?: () => Promise<boolean>;
+  onSendDailyReportNow?: (reportText: string) => Promise<{ok: boolean; message: string}>;
   onOpenLegacyStudio?: () => void;
 }
 
@@ -28,10 +33,16 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
   noaConfig,
   syncStatus,
   bridgeReachable,
+  onActivateOwnerChannel,
+  onSendDailyReportNow,
   onOpenLegacyStudio,
 }) => {
   const [catalogTesting, setCatalogTesting] = useState(false);
   const [catalogStatus, setCatalogStatus] = useState<string>('מוכן · רענון כל 5 דקות');
+  const [activatingOwner, setActivatingOwner] = useState(false);
+  const [sendingReport, setSendingReport] = useState(false);
+  const [ownerChannelMsg, setOwnerChannelMsg] = useState<string | null>(null);
+  const [reportPreview, setReportPreview] = useState<string | null>(null);
 
   const todayPrefix = new Date().toISOString().slice(0, 10);
   const conversationsToday = contacts.filter((c) =>
@@ -65,6 +76,16 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
         )
       : 94;
 
+  const ownerToolsEnabledCount = noaConfig.toolsConfig.filter((t) => t.ownerEnabled).length;
+  const bothRamiNumbersLinked =
+    noaConfig.routingConfig.ramiPhones.includes('972508861080') &&
+    noaConfig.routingConfig.ramiPhones.includes('140901368230048') &&
+    noaConfig.routingConfig.chameleonSimPhones.includes('140901368230048');
+  const ownerChannelFullyReady =
+    bothRamiNumbersLinked &&
+    ownerToolsEnabledCount === noaConfig.toolsConfig.length &&
+    noaConfig.toolsConfig.some((t) => t.name === 'send_daily_report' && t.ownerEnabled);
+
   const handleTestCatalog = async () => {
     setCatalogTesting(true);
     const res = await getLiveSabanCatalog(true);
@@ -74,6 +95,35 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
         ? `מחובר · ${res.items.length} מוצרים מהפיד החי`
         : `גיבוי מקומי פעיל (${res.items.length} מוצרים)`,
     );
+  };
+
+  const handleEnableOwnerChannel = async () => {
+    if (!onActivateOwnerChannel) return;
+    setActivatingOwner(true);
+    setOwnerChannelMsg(null);
+    const ok = await onActivateOwnerChannel();
+    setActivatingOwner(false);
+    setOwnerChannelMsg(
+      ok
+        ? 'ערוץ הבעלים (+972508861080 ו-140901368230048@lid) הופעל ונשמר בענן עם כל הכלים, הסימולציה והדוח היומי.'
+        : 'שמירת הגדרות הבעלים נכשלה — נסה שוב כשיש חיבור לרשת.',
+    );
+  };
+
+  const handleDispatchDailyReport = async () => {
+    const text = buildClientDailyReportText({
+      contacts,
+      knowledgeCount: totalSavedKnowledge,
+      simulatorRunsCount: simulatorRuns.length,
+      inquiries,
+      noaConfig,
+    });
+    setReportPreview(text);
+    if (!onSendDailyReportNow) return;
+    setSendingReport(true);
+    const res = await onSendDailyReportNow(text);
+    setSendingReport(false);
+    setOwnerChannelMsg(res.message);
   };
 
   return (
@@ -124,6 +174,86 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
         </div>
       </div>
 
+      {/* Continuous Rami Owner Channel Card */}
+      <div className="flex flex-col gap-2.5 rounded-2xl border border-[#CBD5E1] bg-white p-4">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <BellRing className="h-4 w-4 text-[#075E54]" aria-hidden="true" />
+            <div>
+              <h2 className="text-sm font-bold text-[#0F172A]">
+                ערוץ הבעלים הרציף (ראמי ↔ נועה)
+              </h2>
+              <p className="text-xs text-[#475569]" dir="ltr">
+                +972508861080 · 140901368230048@lid
+              </p>
+            </div>
+          </div>
+          <span
+            className={`shrink-0 text-xs font-bold ${
+              ownerChannelFullyReady ? 'text-[#15803D]' : 'text-[#B45309]'
+            }`}
+          >
+            {ownerToolsEnabledCount}/{noaConfig.toolsConfig.length} כלים
+          </span>
+        </div>
+
+        <p className="text-xs leading-relaxed text-[#475569]">
+          שני המזהים מחוברים כבעלים עם גישה ישירה לכל הכלים, פקודות סימולציה בווטסאפ
+          (&quot;זיקית קבלן&quot; / &quot;איפוס זיקית&quot;), התראות מיידיות ודוח יומי אוטומטי ב-19:00
+          או בפקודה &quot;דוח יומי&quot;.
+        </p>
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {onActivateOwnerChannel && (
+            <button
+              type="button"
+              disabled={activatingOwner}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                void handleEnableOwnerChannel();
+              }}
+              className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-[#075E54] bg-white px-3 py-2 text-xs font-bold text-[#075E54] hover:bg-emerald-50 disabled:opacity-50"
+            >
+              <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>
+                {activatingOwner
+                  ? 'מעדכן הגדרות...'
+                  : ownerChannelFullyReady
+                    ? 'רענן והחל הגדרות בעלים'
+                    : 'הפעל כלים, סימולציה ודוח'}
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={sendingReport}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              void handleDispatchDailyReport();
+            }}
+            className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl bg-[#075E54] px-3 py-2 text-xs font-bold text-white hover:bg-[#064e46] disabled:opacity-50"
+          >
+            <Send className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{sendingReport ? 'שולח דוח...' : 'שלח דוח יומי לראמי עכשיו'}</span>
+          </button>
+        </div>
+
+        {ownerChannelMsg && (
+          <div className="rounded-xl border border-[#CBD5E1] bg-[#F4F6F8] px-3 py-2 text-xs font-medium text-[#0F172A]">
+            {ownerChannelMsg}
+          </div>
+        )}
+
+        {reportPreview && (
+          <pre className="whitespace-pre-wrap rounded-xl border border-emerald-200 bg-[#E7F8EE] p-3 font-sans text-xs leading-relaxed text-[#0F172A]">
+            {reportPreview}
+          </pre>
+        )}
+      </div>
+
       {/* Tools Status */}
       <div className="flex flex-col gap-2 rounded-2xl border border-[#CBD5E1] bg-white p-4">
         <div className="flex items-center gap-2">
@@ -141,10 +271,16 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
               </div>
               <span
                 className={`shrink-0 text-xs font-semibold ${
-                  tool.customerEnabled || tool.ownerEnabled ? 'text-[#15803D]' : 'text-[#475569]'
+                  tool.ownerEnabled || tool.customerEnabled ? 'text-[#15803D]' : 'text-[#475569]'
                 }`}
               >
-                {tool.customerEnabled ? 'זמין ללקוח' : tool.ownerEnabled ? 'ראמי בלבד' : 'כבוי'}
+                {tool.ownerEnabled && tool.customerEnabled
+                  ? 'ראמי + לקוח'
+                  : tool.ownerEnabled
+                    ? 'ראמי (בעלים)'
+                    : tool.customerEnabled
+                      ? 'לקוח בלבד'
+                      : 'כבוי'}
               </span>
             </div>
           ))}

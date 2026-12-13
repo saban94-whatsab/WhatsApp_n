@@ -776,7 +776,9 @@ export default function App() {
         cloudContacts={Array.from(contactMemoryByPhoneKey.values())}
         inquiries={mergedInquiries}
         noaConfig={noaConfig}
+        bridgeUrl={resolvedBridgeUrl}
         bridgeReachable={bridgeSnapshot.reachable}
+        onSaveNoaConfig={(next) => handleSaveNoaConfigSafe(next)}
         onOpenLegacyWorkspace={() => setWorkspaceMode('legacy_studio')}
       />
     );
@@ -1365,7 +1367,7 @@ export default function App() {
     // Immediate optimistic UI update so the task appears right away
     setNoaConfig((prev) => ({...prev, tasks: nextTasks}));
 
-    const ownerPhoneKey = normalizePhoneKey(noaConfig.ownerPhone || '972508860896') || '972508860896';
+    const ownerPhoneKey = normalizePhoneKey(noaConfig.ownerPhone || '972508861080') || '972508861080';
 
     // Run all 3 synchronized actions concurrently:
     // 1) Save to Firestore config + Rami's online calendar
@@ -1390,7 +1392,7 @@ export default function App() {
         : Promise.resolve(false),
       dispatchTaskToRamiWhatsApp({
         task: nextTask,
-        ownerPhone: noaConfig.ownerPhone || '972508860896',
+        ownerPhone: noaConfig.ownerPhone || '972508861080',
         bridgeUrl: resolvedBridgeUrl,
         bridgeReachable: bridgeSnapshot.reachable,
         bridgeNoaReady: bridgeSnapshot.isNoaReady,
@@ -1407,7 +1409,7 @@ export default function App() {
   ): Promise<TaskWhatsAppDispatchResult> => {
     return dispatchTaskToRamiWhatsApp({
       task,
-      ownerPhone: noaConfig.ownerPhone || '972508860896',
+      ownerPhone: noaConfig.ownerPhone || '972508861080',
       bridgeUrl: resolvedBridgeUrl,
       bridgeReachable: bridgeSnapshot.reachable,
       bridgeNoaReady: bridgeSnapshot.isNoaReady,

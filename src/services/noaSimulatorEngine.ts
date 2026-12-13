@@ -6,8 +6,71 @@ import {
   isGroupIdentifier,
   isHarelContactKey,
   isPersonalContactKey,
+  normalizePhoneKey,
 } from './firestoreWorkspace';
+import {NoaInquiryDoc} from '../types/noaWorkspace';
+import {NoaRoutingConfig} from '../types/noaServer';
 import {classifyConversationCategory, normalizeHebrewAndText} from './semanticConversationMemory';
+
+export const RAMI_LOCKED_OWNER_KEYS = ['972508861080', '0508861080', '140901368230048'];
+
+export function isRamiOwnerKey(rawKey: string, routingConfig?: NoaRoutingConfig): boolean {
+  const digits = normalizePhoneKey(rawKey);
+  if (!digits) return false;
+  const targets = Array.from(
+    new Set([...RAMI_LOCKED_OWNER_KEYS, ...(routingConfig?.ramiPhones || [])]),
+  )
+    .map((p) => normalizePhoneKey(p))
+    .filter(Boolean);
+  return targets.some(
+    (t) =>
+      digits === t ||
+      (t.length >= 9 && t.length <= 13 && digits.length >= 9 && digits.length <= 13 && digits.endsWith(t.slice(-9))),
+  );
+}
+
+export function buildClientDailyReportText(params: {
+  contacts: WhatsappContactMemory[];
+  knowledgeCount: number;
+  simulatorRunsCount: number;
+  inquiries: NoaInquiryDoc[];
+  noaConfig: NoaServerConfig;
+}): string {
+  const now = new Date();
+  const dateLabel = now.toLocaleDateString('he-IL', {timeZone: 'Asia/Jerusalem'});
+  const timeLabel = now.toLocaleTimeString('he-IL', {
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Asia/Jerusalem',
+  });
+  const isoDay = now.toISOString().slice(0, 10);
+  const activeToday = params.contacts.filter((c) =>
+    (c.conversation_state.lastSeenAt || '').startsWith(isoDay),
+  );
+  const businessToday = activeToday.filter(
+    (c) => c.identity.role !== 'family' && c.identity.role !== 'friend',
+  ).length;
+  const personalToday = activeToday.length - businessToday;
+  const openHandoffs = params.inquiries.filter(
+    (i) => i.status === 'handed_off' || i.status === 'open',
+  );
+  const activeTasks = params.noaConfig.tasks.filter((t) => t.status === 'active');
+  const ownerToolsCount = params.noaConfig.toolsConfig.filter((t) => t.ownerEnabled).length;
+
+  return [
+    `📊 *דוח יומי מרוכז לראמי — נועה AI*`,
+    '━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
+    `• 📅 *תאריך ושעה:* ${dateLabel} · ${timeLabel}`,
+    `• 💬 *שיחות פעילות היום:* ${activeToday.length} (עסקי: ${businessToday} | אישי: ${personalToday}) מתוך ${params.contacts.length} כרטיסים`,
+    `• 🧠 *ידע שנצבר:* ${params.knowledgeCount} פריטי ידע · ${params.simulatorRunsCount} בדיקות סימולטור`,
+    `• 🤝 *פניות פתוחות לראמי:* ${openHandoffs.length}`,
+    `• 📋 *משימות פעילות:* ${activeTasks.length}`,
+    `• 🛠️ *ערוץ בעלים פעיל:* +972508861080 · 140901368230048@lid (${ownerToolsCount}/${params.noaConfig.toolsConfig.length} כלים)`,
+    `• 🤖 *מודל:* ${params.noaConfig.brainProvider} / ${params.noaConfig.brainModel}`,
+    '',
+    '👉 שלח "זיקית קבלן", "מצב" או כל משימה ישירות בווטסאפ להפעלה מיידית.',
+  ].join('\n');
+}
 
 export const SABAN_CATALOG_URL =
   'https://script.google.com/macros/s/AKfycbwlPtsyadNCPUqgNlTWGMTObqiGWsrJZJpNv9kTLnX_ptL-FcwAuBxo89DS1A5yoRjq/exec';
@@ -215,15 +278,23 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
   }
 
   // 2. Scope & Context Isolation
+  const isOwnerChannel =
+    params.contact?.identity.role === 'owner' ||
+    isRamiOwnerKey(phoneKey, params.noaConfig.routingConfig) ||
+    isRamiOwnerKey(params.tempPhone || '', params.noaConfig.routingConfig);
+
   const personalFlags = params.contact
     ? isPersonalContactKey(params.contact, params.contact.phoneKey, params.noaConfig.routingConfig)
     : {isPersonal: false, isMom: false, isFriend: false};
-  const heuristicScope = classifyConversationCategory(rawQuestion, contactName);
-  const scope: 'business' | 'personal' = personalFlags.isPersonal
-    ? 'personal'
-    : params.contact
-      ? 'business'
-      : heuristicScope;
+  const heuristicScope = isOwnerChannel
+    ? 'business'
+    : classifyConversationCategory(rawQuestion, contactName);
+  const scope: 'business' | 'personal' =
+    !isOwnerChannel && personalFlags.isPersonal
+      ? 'personal'
+      : params.contact && !isOwnerChannel
+        ? 'business'
+        : heuristicScope;
 
   const relevantKnowledge = params.knowledgeItems
     .filter((k) => k.scope === scope)
@@ -301,11 +372,41 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
   const siteHint = params.contact?.business_context.sites?.[0] || '';
   const unloadingHint = params.contact?.business_context.defaultUnloading || '';
 
-  if (matchedProduct) {
+  const chameleonCmd = rawQuestion.match(/^(?:זיקית|תפקיד)\s+(\S+)$/i);
+  if (isOwnerChannel && chameleonCmd) {
+    const keyword = chameleonCmd[1];
+    const matchedRole = params.noaConfig.routingConfig.chameleonRoles.find(
+      (r) => r.keyword === keyword,
+    );
+    toolUsed = 'chameleon_simulator';
+    expectedStage = 'CHAMELEON_SIM';
+    confidence = 99;
+    answer = matchedRole
+      ? `🦎 *סימולציית זיקית הופעלה לבעלים (${phoneKey}):*\n• תפקיד נבחר: *${matchedRole.keyword}* (${matchedRole.tier})\n• מעכשיו נועה תענה לך בדיוק כמו ל-${matchedRole.keyword}, בלי לשמור את תרחיש הבדיקה בכרטיסי לקוחות.\n👉 לחזרה למצב בעלים שלח: *איפוס זיקית*`
+      : `🦎 תפקידים זמינים לסימולציה: ${params.noaConfig.routingConfig.chameleonRoles.map((r) => r.keyword).join(' | ')}`;
+  } else if (
+    isOwnerChannel &&
+    /^(?:דוח|דוח יומי|סיכום יומי|דוח מצב|נועה דוח)$/.test(qNorm)
+  ) {
+    toolUsed = 'send_daily_report';
+    expectedStage = 'OWNER_DAILY_REPORT';
+    confidence = 99;
+    const ownerToolsCount = params.noaConfig.toolsConfig.filter((t) => t.ownerEnabled).length;
+    answer = [
+      `📊 *דוח ערוץ בעלים (+972508861080 · 140901368230048@lid)*`,
+      '━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
+      `• כלים פתוחים לראמי: ${ownerToolsCount}/${params.noaConfig.toolsConfig.length}`,
+      `• מצב סימולציית זיקית: זמין ל-2 המזהים (רגיל + @lid)`,
+      `• התראות ודוח יומי אוטומטי: פעיל יומית ב-19:00 שעון ישראל`,
+      `• פריטי ידע שנטענו בסימולטור: ${relevantKnowledge.length}`,
+      '',
+      '👉 אפשר להמשיך בשאלת מוצר (עם מחירי נטו), "זיקית קבלן" או יצירת משימה.',
+    ].join('\n');
+  } else if (matchedProduct) {
     toolUsed = 'lookup_logistics_product';
     expectedStage = 'PRODUCT_CARD';
     confidence = 96;
-    const isRamiOwner = params.contact?.identity.role === 'owner';
+    const isRamiOwner = isOwnerChannel || params.contact?.identity.role === 'owner';
     const specLines = [
       `*🧱 ${matchedProduct.name}*`,
       matchedProduct.sku ? `• מק״ט: ${matchedProduct.sku}` : '',
@@ -314,6 +415,8 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
       matchedProduct.standard ? `• תקן: ${matchedProduct.standard}` : '',
       matchedProduct.consumption ? `• צריכה משוערת: ${matchedProduct.consumption}` : '',
       matchedProduct.packaging ? `• אריזה: ${matchedProduct.packaging}` : '',
+      isRamiOwner && matchedProduct.priceList ? `• מחירון: ${matchedProduct.priceList}` : '',
+      isRamiOwner && matchedProduct.discount ? `• הנחה: ${matchedProduct.discount}` : '',
       isRamiOwner && matchedProduct.netPrice ? `• נטו לראמי (לפני מע״מ): ${matchedProduct.netPrice}` : '',
       matchedProduct.techSpec && !matchedProduct.usage ? `• מפרט: ${matchedProduct.techSpec}` : '',
     ].filter(Boolean);

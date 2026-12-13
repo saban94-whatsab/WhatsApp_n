@@ -1482,7 +1482,22 @@ async function loadLiveNoaConfig(
   try {
     const snap = await db.collection('noaServerConfigs').doc('noa_server_main').get();
     if (snap.exists) {
-      return (snap.data() || {}) as LiveNoaConfig;
+      const raw = (snap.data() || {}) as Record<string, unknown>;
+      const parseJson = <T>(val: unknown): T | undefined => {
+        if (typeof val !== 'string' || !val.trim()) return undefined;
+        try {
+          return JSON.parse(val) as T;
+        } catch {
+          return undefined;
+        }
+      };
+      return {
+        ...(raw as LiveNoaConfig),
+        menuConfig: (raw.menuConfig as LiveNoaConfig['menuConfig']) || parseJson(raw.menuConfigJson),
+        routingConfig:
+          (raw.routingConfig as LiveNoaConfig['routingConfig']) || parseJson(raw.routingConfigJson),
+        mediaPool: (raw.mediaPool as LiveNoaConfig['mediaPool']) || parseJson(raw.mediaPoolJson),
+      };
     }
   } catch (err) {
     console.warn('Could not load noaServerConfigs/noa_server_main:', err instanceof Error ? err.message : err);
@@ -2510,6 +2525,22 @@ function enqueueCloudDebounceAction(action: PendingCloudAction): Promise<{
   });
 }
 
+function isRamiCloudSender(e164Phone: string, liveConfig: LiveNoaConfig): boolean {
+  const ramiPhones = Array.from(
+    new Set([
+      '972508861080',
+      '0508861080',
+      '140901368230048',
+      ...(liveConfig.routingConfig?.ramiPhones || []),
+    ]),
+  );
+  const phoneDigits = e164Phone.replace(/\D/g, '');
+  return ramiPhones.some((p) => {
+    const d = String(p || '').replace(/\D/g, '');
+    return d && (d === phoneDigits || (d.length >= 9 && phoneDigits.endsWith(d.slice(-9))));
+  });
+}
+
 function isImmediateControlText(text: string, e164Phone: string, liveConfig: LiveNoaConfig): boolean {
   const clean = text.trim();
   if (!clean) return false;
@@ -2517,13 +2548,7 @@ function isImmediateControlText(text: string, e164Phone: string, liveConfig: Liv
     return true;
   }
   const norm = clean.toLowerCase().replace(/[,;?!.״"']+/g, ' ').replace(/\s+/g, ' ').trim();
-  const ramiPhones = liveConfig.routingConfig?.ramiPhones || [];
-  const phoneDigits = e164Phone.replace(/\D/g, '');
-  const isRami = ramiPhones.some((p) => {
-    const d = String(p || '').replace(/\D/g, '');
-    return d && (d === phoneDigits || (d.length >= 9 && phoneDigits.endsWith(d.slice(-9))));
-  });
-  if (!isRami) return false;
+  if (!isRamiCloudSender(e164Phone, liveConfig)) return false;
   return (
     norm.includes('השתקה') ||
     norm.includes('ביטול השתקה') ||
@@ -2532,6 +2557,10 @@ function isImmediateControlText(text: string, e164Phone: string, liveConfig: Liv
     norm === 'unmute' ||
     norm === 'מצב' ||
     norm === 'סטטוס' ||
+    norm === 'דוח' ||
+    norm === 'דוח יומי' ||
+    norm === 'סיכום יומי' ||
+    norm === 'נועה דוח' ||
     norm.startsWith('נועה')
   );
 }
@@ -3138,17 +3167,32 @@ async function processMetaWebhookPayload(
           );
         } else {
           const mergedInbound = itemRes.mergedText || act.inboundText;
-          const aiReply = await generateNoaGeminiReply(
-            db,
-            act.convId,
-            liveConfig,
-            act.customerName,
-            act.e164Phone,
-            act.currentStage,
-            mergedInbound,
-            act.sharedLocation,
-            act.contactDoc,
-          );
+          const cleanOwnerNorm = mergedInbound.toLowerCase().replace(/[,;?!.״"']+/g, ' ').replace(/\s+/g, ' ').trim();
+          const isOwner = isRamiCloudSender(act.e164Phone, liveConfig);
+
+          if (isOwner && (cleanOwnerNorm === 'דוח יומי' || cleanOwnerNorm === 'דוח' || cleanOwnerNorm === 'סיכום יומי' || cleanOwnerNorm === 'נועה דוח' || cleanOwnerNorm === 'סטטוס' || cleanOwnerNorm === 'מצב')) {
+            const reportReply = [
+              '📊 *דוח ערוץ בעלים — נועה AI (Cloud API)*',
+              '━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
+              `• *מספר מאומת:* ${act.e164Phone}`,
+              `• *מצב זמינות:* ${liveConfig.allMuted ? 'מושתק ⛔' : 'פעיל 🟢'}`,
+              `• *מודל AI:* ${liveConfig.brainModel || 'gemini-2.5-flash'}`,
+              '• *תמיכת כלים ומחירים:* השרת המקומי (+972508861080 / 140901368230048@lid) מריץ את מנוע הכלים המלא + "זיקית קבלן".',
+              '👉 שלח כל שאלה או פתח את מרכז הידע הנייד לדוח מלא.',
+            ].join('\n');
+            sendResult = await sendCloudText(act.to, reportReply, extraBlocked, act.currentStage);
+          } else {
+            const aiReply = await generateNoaGeminiReply(
+              db,
+              act.convId,
+              liveConfig,
+              act.customerName,
+              act.e164Phone,
+              act.currentStage,
+              mergedInbound,
+              act.sharedLocation,
+              act.contactDoc,
+            );
           if (aiReply) {
             const {cleanText, extractedUrls} = extractAndStripCloudImageUrls(aiReply);
             let productCandidates = [...extractedUrls];
@@ -3205,6 +3249,7 @@ async function processMetaWebhookPayload(
               liveConfig,
               extraBlocked,
             );
+          }
           }
         }
 

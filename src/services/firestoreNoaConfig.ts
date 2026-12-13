@@ -230,6 +230,36 @@ export function subscribeNoaServerConfig(
           ? DEFAULT_NOA_SERVER_CONFIG.menuConfig.footer
           : parsedMenu.footer || DEFAULT_NOA_SERVER_CONFIG.menuConfig.footer;
 
+      const rawRamiPhones = Array.isArray(parsedRouting.ramiPhones)
+        ? parsedRouting.ramiPhones.map((p) => {
+            const digits = String(p || '').replace(/[^\d]/g, '');
+            if (digits === '972508801080') return '972508861080';
+            if (digits === '0508801080') return '0508861080';
+            return String(p || '').trim();
+          })
+        : DEFAULT_NOA_SERVER_CONFIG.routingConfig.ramiPhones;
+      const hydratedRamiPhones = Array.from(
+        new Set(['972508861080', '0508861080', '140901368230048', ...rawRamiPhones]),
+      ).filter(Boolean);
+
+      const rawChameleonPhones = Array.isArray(parsedRouting.chameleonSimPhones)
+        ? parsedRouting.chameleonSimPhones
+        : DEFAULT_NOA_SERVER_CONFIG.routingConfig.chameleonSimPhones;
+      const hydratedChameleonPhones = Array.from(
+        new Set(['972508861080', '0508861080', '140901368230048', ...rawChameleonPhones]),
+      ).filter(Boolean);
+
+      const baseTools = Array.isArray(parsedTools)
+        ? parsedTools
+        : DEFAULT_NOA_SERVER_CONFIG.toolsConfig;
+      const defaultDailyTool = DEFAULT_NOA_SERVER_CONFIG.toolsConfig.find(
+        (t) => t.name === 'send_daily_report',
+      );
+      const hydratedTools =
+        defaultDailyTool && !baseTools.some((t) => t.name === 'send_daily_report')
+          ? [...baseTools, defaultDailyTool]
+          : baseTools;
+
       onData({
         existsInDb: true,
         docId,
@@ -262,6 +292,8 @@ export function subscribeNoaServerConfig(
           routingConfig: {
             ...DEFAULT_NOA_SERVER_CONFIG.routingConfig,
             ...parsedRouting,
+            ramiPhones: hydratedRamiPhones,
+            chameleonSimPhones: hydratedChameleonPhones,
             harelPhones: Array.from(
               new Set([
                 ...LOCKED_HAREL_BLOCKED_PHONES,
@@ -270,7 +302,7 @@ export function subscribeNoaServerConfig(
             ),
           },
           mediaPool: hydratedMedia,
-          toolsConfig: Array.isArray(parsedTools) ? parsedTools : DEFAULT_NOA_SERVER_CONFIG.toolsConfig,
+          toolsConfig: hydratedTools,
           tasks: Array.isArray(parsedTasks) ? parsedTasks : DEFAULT_NOA_SERVER_CONFIG.tasks,
           updatedBy: String(d.updatedBy || ''),
           updatedAtMs: toMillis(d.updatedAt),

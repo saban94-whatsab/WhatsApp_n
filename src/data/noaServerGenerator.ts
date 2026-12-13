@@ -142,9 +142,19 @@ function getHarelPhones() {
   ).map(onlyDigits).filter(Boolean);
 }
 
+const LOCKED_RAMI_OWNER_PHONES = ['972508861080', '0508861080', '140901368230048'];
+
 function getRamiPhones() {
   const envList = process.env.RAMI_PHONES ? csvEnv('RAMI_PHONES') : [];
-  return Array.from(new Set([...(LIVE_CONFIG.routingConfig?.ramiPhones || []), ...envList])).map(onlyDigits).filter(Boolean);
+  const raw = Array.from(new Set([...LOCKED_RAMI_OWNER_PHONES, ...(LIVE_CONFIG.routingConfig?.ramiPhones || []), ...envList]))
+    .map((p) => {
+      const d = onlyDigits(p);
+      if (d === '972508801080') return '972508861080';
+      if (d === '0508801080') return '0508861080';
+      return d;
+    })
+    .filter(Boolean);
+  return Array.from(new Set(raw));
 }
 
 function getMomPhones() {
@@ -154,7 +164,12 @@ function getMomPhones() {
 
 function getChameleonSimPhones() {
   const envList = process.env.CHAMELEON_SIM_PHONES ? csvEnv('CHAMELEON_SIM_PHONES') : [];
-  return Array.from(new Set([...(LIVE_CONFIG.routingConfig?.chameleonSimPhones || []), LIVE_CONFIG.ownerPhone || '972508861080', ...envList]));
+  return Array.from(new Set([
+    ...LOCKED_RAMI_OWNER_PHONES,
+    ...(LIVE_CONFIG.routingConfig?.chameleonSimPhones || []),
+    LIVE_CONFIG.ownerPhone || '972508861080',
+    ...envList
+  ])).map(onlyDigits).filter(Boolean);
 }
 
 function getChameleonRolesMap() {
@@ -1981,6 +1996,10 @@ const BRAIN_TOOL_PROPS = {
   complete_task: {
     props: { id: { type: 'string', description: 'מזהה המשימה' } },
     required: ['id']
+  },
+  send_daily_report: {
+    props: { sendNow: { type: 'boolean', description: 'האם לשלוח מיד לוואטסאפ של ראמי' } },
+    required: []
   }
 };
 
@@ -1998,6 +2017,20 @@ function getBrainToolsRegistry() {
     };
     if (item.customerEnabled) customerToolset.push(item.name);
     if (item.ownerEnabled) ownerToolset.push(item.name);
+  }
+
+  // הבטחה שכל כלי הבעלים וזיהוי הדוח היומי זמינים בערוץ ראמי
+  for (const name of Object.keys(BRAIN_TOOL_PROPS)) {
+    if (!tools[name]) {
+      tools[name] = {
+        description: name === 'send_daily_report' ? 'דוח יומי מרוכז לראמי' : name,
+        props: BRAIN_TOOL_PROPS[name].props,
+        required: BRAIN_TOOL_PROPS[name].required
+      };
+    }
+    if (!ownerToolset.includes(name)) {
+      ownerToolset.push(name);
+    }
   }
 
   return { tools, toolsets: { customer: customerToolset, owner: ownerToolset } };
@@ -2095,6 +2128,10 @@ function getOwnerJid() {
   return getOwnerPhone() + '@c.us';
 }
 
+function getOwnerLidJid() {
+  return onlyDigits(process.env.OWNER_LID || '140901368230048') + '@lid';
+}
+
 function getDispatchGroupId() {
   return process.env.DISPATCH_GROUP_ID || LIVE_CONFIG.dispatchGroupId || '120363428842730390@g.us';
 }
@@ -2122,7 +2159,96 @@ const fmtILDate = (n) => n.date.split('-').reverse().join('.');
 const hm2min = (s) => +String(s).slice(0, 2) * 60 + +String(s).slice(3, 5);
 const taskDueToday = (t, n) => (t.dow != null ? t.dow === n.dow : t.dueDate === n.date);
 
+function buildDailyReportForRami() {
+  const n = nowIL();
+  let totalContacts = 0;
+  let activeTodayCount = 0;
+  let businessActiveToday = 0;
+  let personalActiveToday = 0;
+  let lastOrderSummary = '';
+
+  try {
+    if (fs.existsSync(MEMORY_CONTACTS_DIR)) {
+      const files = fs.readdirSync(MEMORY_CONTACTS_DIR).filter((f) => f.endsWith('.json'));
+      totalContacts = files.length;
+      for (const f of files) {
+        try {
+          const doc = JSON.parse(fs.readFileSync(path.join(MEMORY_CONTACTS_DIR, f), 'utf8'));
+          const lastSeen = String(doc?.conversation_state?.lastSeenAt || '');
+          if (lastSeen.startsWith(n.date)) {
+            activeTodayCount += 1;
+            if (doc?.identity?.role === 'family' || doc?.identity?.role === 'friend') {
+              personalActiveToday += 1;
+            } else {
+              businessActiveToday += 1;
+            }
+          }
+          if (!lastOrderSummary && doc?.business_context?.openOrdersSummary) {
+            lastOrderSummary = String(doc.business_context.openOrdersSummary).slice(0, 90);
+          }
+        } catch (_) {}
+      }
+    }
+  } catch (_) {}
+
+  const semanticTotal = Array.isArray(semanticMemoryStore?.records) ? semanticMemoryStore.records.length : 0;
+  const semanticToday = Array.isArray(semanticMemoryStore?.records)
+    ? semanticMemoryStore.records.filter((r) => String(r?.createdAt || '').startsWith(n.date)).length
+    : 0;
+  const activeTasks = noaTasks.filter((t) => t.status === 'active');
+  const dueTodayTasks = activeTasks.filter((t) => taskDueToday(t, n));
+  const mutedCount = agentState.chatMutes && typeof agentState.chatMutes === 'object'
+    ? Object.keys(agentState.chatMutes).length
+    : 0;
+  const { toolsets } = getBrainToolsRegistry();
+  const activeChameleon = chameleonState.get(getOwnerPhone()) || chameleonState.get(onlyDigits(getOwnerLidJid())) || '';
+
+  const bullets = [
+    \`📅 *תאריך:* \${fmtILDate(n)} · שעה \${n.hm}\`,
+    \`💬 *שיחות פעילות היום:* \${activeTodayCount} (עסקי: \${businessActiveToday} | אישי: \${personalActiveToday}) מתוך \${totalContacts} כרטיסים\`,
+    \`🧠 *זיכרון שיחות:* \${semanticToday} רשומות מהיום (סה״כ \${semanticTotal} במאגר הסמנטי)\`,
+    \`📋 *משימות פעילות:* \${activeTasks.length} (מתוכן \${dueTodayTasks.length} להיום)\`,
+    lastOrderSummary ? \`🚚 *הזמנה/פנייה אחרונה:* \${lastOrderSummary}\` : null,
+    \`🛠️ *כלים לבעלים:* \${toolsets.owner.length} כלים פעילים (\${getOwnerPhone()} / \${onlyDigits(getOwnerLidJid())})\`,
+    \`🔇 *סטטוס קול/שקט:* \${agentState.allMuted ? 'מושתק גלובלית ⛔' : 'פעיל 🟢'} · מושתקים נקודתית: \${mutedCount}\`,
+    activeChameleon ? \`🦎 *סימולציית זיקית פעילה:* \${activeChameleon}\` : '🦎 *מצב זיקית:* כבוי (מצב בעלים ישיר)',
+    \`🤖 *מוח AI:* \${activeBrainProvider()} / \${LIVE_CONFIG.brainModel} · גרסה v\${LIVE_CONFIG.version}\`
+  ].filter(Boolean);
+
+  return formatNoaWhatsAppReply({
+    emoji: '📊',
+    headline: 'דוח יומי מרוכז לראמי — נועה AI',
+    bullets,
+    footer: 'קשר רציף פעיל ל-+972508861080 ו-+140901368230048 · אפשר להשיב "זיקית קבלן", "משימות" או כל שאלה חופשית.'
+  });
+}
+
+async function sendDailyReportToRami({ trigger = 'manual', targetJid = '', customText = '' } = {}) {
+  const reportText = String(customText || '').trim() || buildDailyReportForRami();
+  const dest = targetJid || getOwnerJid();
+  if (clientNoa && isNoaReady) {
+    try {
+      await sendAsNoa(dest, reportText);
+      return { ok: true, channelUsed: 'local', jid: dest, trigger, reportText };
+    } catch (err) {
+      if (dest !== getOwnerLidJid()) {
+        try {
+          await sendAsNoa(getOwnerLidJid(), reportText);
+          return { ok: true, channelUsed: 'local_lid', jid: getOwnerLidJid(), trigger, reportText };
+        } catch (_) {}
+      }
+      const cloudRes = await sendViaMetaCloudToOwner(reportText);
+      return { ...cloudRes, trigger, reportText, fallbackFrom: err?.message || 'local_failed' };
+    }
+  }
+  const cloudRes = await sendViaMetaCloudToOwner(reportText);
+  return { ...cloudRes, trigger, reportText };
+}
+
 function startNoaTasksEngine() {
+  const dailyTime = String(process.env.NOA_DAILY_REPORT_TIME || LIVE_CONFIG.dailyReportTime || '19:00').trim();
+  const dailyMin = /^\\d{2}:\\d{2}$/.test(dailyTime) ? hm2min(dailyTime) : 19 * 60;
+
   setInterval(() => {
     const n = nowIL();
     for (const t of noaTasks) {
@@ -2131,11 +2257,19 @@ function startNoaTasksEngine() {
       if (n.min >= at - (t.leadMin ?? 15) && n.min <= at + 120) {
         t.lastRemindedDate = n.date;
         saveNoaTasks();
-        sendAsNoa(getOwnerJid(), \`⏰ \${t.kind === 'private' ? '🔒' : '💼'} \${t.title} ב-\${t.dueTime}\`).catch(() => {});
+        notifyRami(\`⏰ \${t.kind === 'private' ? '🔒' : '💼'} \${t.title} ב-\${t.dueTime}\`).catch(() => {});
       }
     }
+
+    if (n.min >= dailyMin && n.min <= dailyMin + 90 && agentState.lastDailyReportDate !== n.date) {
+      agentState.lastDailyReportDate = n.date;
+      saveAgentState();
+      sendDailyReportToRami({ trigger: 'scheduled_daily' }).catch((err) => {
+        console.warn('⚠️ שליחת דוח יומי אוטומטי נכשלה:', err?.message || err);
+      });
+    }
   }, 60 * 1000);
-  console.log(\`🗂️ מנוע משימות פעיל | משימות: \${noaTasks.length} | מצב טיוטה: \${Boolean(LIVE_CONFIG.draftMode)}\`);
+  console.log(\`🗂️ מנוע משימות ודוח יומי פעיל (\${dailyTime}) | משימות: \${noaTasks.length} | מצב טיוטה: \${Boolean(LIVE_CONFIG.draftMode)}\`);
 }
 
 // customerSessionState מאוחד מוגדר בחלק הקטלוג וניהול הסשן למעלה (כולל תמיכת @lid / @c.us ו-lastProduct)
@@ -2528,8 +2662,18 @@ async function sendMenuWithImage(jid, profile, originalMsg = null) {
 }
 
 async function notifyRami(text) {
-  const target = getOwnerJid() || '972508860896@c.us';
-  return sendAsNoa(target, text);
+  const target = getOwnerJid() || '972508861080@c.us';
+  if (clientNoa && isNoaReady) {
+    try {
+      const sent = await sendAsNoa(target, text);
+      if (sent) return sent;
+    } catch (_) {}
+    try {
+      const sentLid = await sendAsNoa(getOwnerLidJid(), text);
+      if (sentLid) return sentLid;
+    } catch (_) {}
+  }
+  return sendViaMetaCloudToOwner(text);
 }
 
 function formatTaskWhatsAppCard(task, opts = {}) {
@@ -2573,7 +2717,7 @@ function formatTaskWhatsAppCard(task, opts = {}) {
 async function sendViaMetaCloudToOwner(text) {
   const token = String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
   const phoneNumberId = String(process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
-  const ownerPhone = normPhoneForApi(getOwnerPhone() || '972508860896');
+  const ownerPhone = normPhoneForApi(getOwnerPhone() || '972508861080');
   if (!token || !phoneNumberId || !ownerPhone) {
     return { ok: false, channelUsed: 'cloud', error: 'missing_cloud_api_credentials' };
   }
@@ -3884,6 +4028,13 @@ async function runBrainTool(name, input, ctx) {
         return await callSabanBackend('getIturanPto', { phone: ctx.phone, plate: input.plate });
       case 'get_sites':
         return await callSabanBackend('getSites', { phone: ctx.phone, customerNo: input.customerNo });
+      case 'send_daily_report': {
+        const reportText = buildDailyReportForRami();
+        const sent = input.sendNow === false
+          ? { ok: true, previewOnly: true }
+          : await sendDailyReportToRami({ trigger: 'ai_tool', targetJid: ctx.chatId || getOwnerJid(), customText: reportText });
+        return { ok: true, reportText, sent };
+      }
       default:
         return { ok: false, error: 'unknown_tool' };
     }
@@ -4786,17 +4937,12 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
 function isRamiSender(msg) {
   if (!msg) return false;
   if (msg.fromMe) return true;
-  const fromClean = onlyDigits(msg.from);
-  const authorClean = onlyDigits(msg.author);
-  return getRamiPhones().some((target) => {
-    if (!target) return false;
-    if (fromClean === target || authorClean === target) return true;
-    if (target.length >= 9) {
-      const suf = target.slice(-9);
-      return fromClean.endsWith(suf) || authorClean.endsWith(suf);
-    }
-    return false;
-  });
+  return isRamiPrivateDirectSender(msg);
+}
+
+function isRamiPrivateDirectSender(msg) {
+  if (!msg || msg.fromMe) return false;
+  return phoneInList(msg.from, getRamiPhones()) || phoneInList(msg.author, getRamiPhones());
 }
 
 function isRamiCommand(bodyText) {
@@ -4822,7 +4968,12 @@ function isRamiCommand(bodyText) {
     norm.includes('סרקי מייל') ||
     norm.startsWith('נועה') ||
     norm === 'מצב' ||
-    norm === 'סטטוס'
+    norm === 'סטטוס' ||
+    norm === 'דוח' ||
+    norm === 'דוח יומי' ||
+    norm === 'סיכום יומי' ||
+    norm === 'דוח מצב' ||
+    norm === 'בדיקת בעלים'
   );
 }
 
@@ -4831,6 +4982,26 @@ async function handleRamiControlCommand(msg) {
   const textNorm = textTrimmed.toLowerCase().replace(/[,;?!.״"']+/g, ' ').replace(/\\s+/g, ' ').trim();
   const targetJid = msg.from || getOwnerJid();
   const replyTarget = (txt) => sendAsNoa(targetJid, txt);
+
+  if (isChameleonSimulator(msg.from)) {
+    const simReply = handleChameleonControl(msg.from, textTrimmed);
+    if (simReply) {
+      await replyTarget(simReply);
+      return true;
+    }
+  }
+
+  if (
+    textNorm === 'דוח' ||
+    textNorm === 'דוח יומי' ||
+    textNorm === 'נועה דוח' ||
+    textNorm === 'סיכום יומי' ||
+    textNorm === 'דוח מצב'
+  ) {
+    const reportText = buildDailyReportForRami();
+    await replyTarget(reportText);
+    return true;
+  }
 
   const prodMatch = textTrimmed.match(/^(?:מוצר|כרטיס\\s*מוצר|מילון\\s*לוגסטי|פרטי\\s*מוצר)\\s+(.+)$/i);
   if (prodMatch && prodMatch[1]) {
@@ -4897,20 +5068,26 @@ async function handleRamiControlCommand(msg) {
     return true;
   }
 
-  if (textNorm === 'מצב' || textNorm === 'סטטוס' || textNorm === 'נועה מצב') {
-    const { tools } = getBrainToolsRegistry();
-    await replyTarget(\`🫡 *סטטוס נועה AI (v\${LIVE_CONFIG.version}):*\\n• מצב פיקוד: \${agentState.commandMode} (\${LIVE_CONFIG.agentHours})\\n• מודל פעיל: \${activeBrainProvider()} / \${LIVE_CONFIG.brainModel}\\n• מפתחות Gemini זמינים: \${RAW_GEMINI_KEYS.length}\\n• כלים רשומים: \${Object.keys(tools).length}\`);
+  if (textNorm === 'מצב' || textNorm === 'סטטוס' || textNorm === 'נועה מצב' || textNorm === 'בדיקת בעלים') {
+    const { tools, toolsets } = getBrainToolsRegistry();
+    await replyTarget(\`🫡 *סטטוס נועה AI (v\${LIVE_CONFIG.version}):*\\n• ערוץ בעלים פעיל: \${getOwnerPhone()} / \${onlyDigits(getOwnerLidJid())}\\n• מצב פיקוד: \${agentState.commandMode} (\${LIVE_CONFIG.agentHours})\\n• מודל פעיל: \${activeBrainProvider()} / \${LIVE_CONFIG.brainModel}\\n• כלים פתוחים לבעלים (\${toolsets.owner.length}): \${toolsets.owner.join(', ')}\\n• סימולציה: שלח "זיקית קבלן" / "דוח יומי"\`);
     return true;
   }
 
   if (brainAvailable()) {
     const mediaDispatch = { pending: null };
     const reply = await runBrainLoop({
-      system: 'את נועה, העוזרת האישית והמבצעית של ראמי מסארווה. עני בקצרה ודיוק. כשנשלפת תמונת מוצר מ-lookup_logistics_product, השרת מצרף אותה אוטומטית כקובץ מדיה — אל תדביקי כתובת URL של תמונה בטקסט.',
+      system: [
+        'את נועה, העוזרת האישית והמבצעית של ראמי מסארווה (+972508861080 / +140901368230048).',
+        brainRuntimeBlock(),
+        '- זהו ערוץ הבעלים הישיר והרציף של ראמי: עני בקצרה, בישירות ובדיוק.',
+        '- יש לך גישה מלאה לכל הכלים (find_customer, get_orders, lookup_logistics_product, inject_order_to_sheet, handoff_to_human, get_ituran_pto, get_sites, create_task, list_tasks, complete_task, send_daily_report).',
+        '- כשראמי מבקש דוח/סיכום יומי, הפעילי send_daily_report. כשנשלפת תמונת מוצר מ-lookup_logistics_product, השרת מצרף אותה אוטומטית כקובץ מדיה — אל תדביקי כתובת URL של תמונה בטקסט.'
+      ].join('\\n'),
       circle: 'owner',
       historyKey: 'owner',
       userText: textTrimmed,
-      ctx: { phone: getOwnerPhone(), contactName: 'ראמי', mediaDispatch }
+      ctx: { phone: getOwnerPhone(), chatId: targetJid, contactName: 'ראמי', mediaDispatch }
     });
     if (reply) {
       const { cleanText, extractedUrls } = extractAndStripImageUrls(reply);
@@ -4933,7 +5110,7 @@ async function handleRamiControlCommand(msg) {
     }
   }
 
-  await replyTarget('🫡 קיבלתי, ראמי. איך תרצה שאמשיך?');
+  await replyTarget('🫡 קיבלתי, ראמי. כל הכלים פעילים — אפשר לבקש "דוח יומי", "מצב", "זיקית קבלן" או כל פקודה חופשית.');
   return true;
 }
 
@@ -5254,6 +5431,27 @@ app.get('/api/ituran', async (_req, res) => {
   res.json({ ok: Boolean(data?.ok), trucks: TRUCK_SPECS, data });
 });
 
+app.get('/api/daily-report', (_req, res) => {
+  const reportText = buildDailyReportForRami();
+  res.json({
+    ok: true,
+    ownerPhone: getOwnerPhone(),
+    ownerLid: onlyDigits(getOwnerLidJid()),
+    reportText
+  });
+});
+
+app.post('/api/daily-report/send', async (req, res) => {
+  try {
+    const customText = typeof req.body?.text === 'string' ? req.body.text : '';
+    const targetJid = typeof req.body?.jid === 'string' ? req.body.jid : '';
+    const result = await sendDailyReportToRami({ trigger: 'http_api', targetJid, customText });
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'daily_report_failed' });
+  }
+});
+
 app.post('/api/send', async (req, res) => {
   try {
     const { jid, phone, to, text, imageUrl, caption, productLabel, productCard } = req.body || {};
@@ -5484,13 +5682,24 @@ function initWhatsAppClients() {
         return;
       }
 
-      if (isRamiSender(msg) && isRamiCommand(bodyStr)) {
+      if (isChameleonCommandText(msg.from, bodyStr)) {
+        await handleCustomerAgentMessage(msg);
+        return;
+      }
+
+      if (isRamiPrivateDirectSender(msg)) {
+        const senderDigits = onlyDigits(msg.from);
+        const inChameleonSim = Boolean(chameleonState.get(senderDigits));
+        if (inChameleonSim && !isRamiCommand(bodyStr)) {
+          await handleCustomerAgentMessage(msg);
+          return;
+        }
         await handleRamiControlCommand(msg);
         return;
       }
 
-      if (isChameleonCommandText(msg.from, bodyStr)) {
-        await handleCustomerAgentMessage(msg);
+      if (isRamiSender(msg) && isRamiCommand(bodyStr)) {
+        await handleRamiControlCommand(msg);
         return;
       }
 

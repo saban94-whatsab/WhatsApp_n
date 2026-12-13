@@ -467,16 +467,16 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
   },
   routingConfig: {
     ramiPhones: [
+      '972508861080',
+      '0508861080',
+      '140901368230048',
       '972508860896',
       '0508860896',
-      '972508801080',
-      '0508801080',
-      '140901368230048',
       '46772210659365',
     ],
     harelPhones: [...LOCKED_HAREL_BLOCKED_PHONES],
     momPhones: ['972523402355', '0523402355'],
-    chameleonSimPhones: ['972508861080'],
+    chameleonSimPhones: ['972508861080', '0508861080', '140901368230048'],
     friendsList: [],
     chameleonRoles: [
       {keyword: 'קבלן', tier: 'VIP_CONTRACTOR'},
@@ -573,13 +573,13 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
       name: 'find_customer',
       description: 'מזהה את הלקוח לפי המספר המאומת של השולח מול טאב לקוחות ב-GAS.',
       customerEnabled: true,
-      ownerEnabled: false,
+      ownerEnabled: true,
     },
     {
       name: 'get_orders',
       description: 'מחזיר הזמנות פעילות והיסטוריית אספקות של הלקוח המזוהה בלבד.',
       customerEnabled: true,
-      ownerEnabled: false,
+      ownerEnabled: true,
     },
     {
       name: 'lookup_logistics_product',
@@ -593,14 +593,14 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
       description:
         'רושם הזמנה בגיליון המערכת המאוחדת פעם אחת בלבד, רק אחרי אישור מפורש של הלקוח לסיכום.',
       customerEnabled: true,
-      ownerEnabled: false,
+      ownerEnabled: true,
     },
     {
       name: 'handoff_to_human',
       description:
         'מעביר את הפנייה לראמי בנושאי מחיר, הנחות, תשלומים, תעודות משלוח או בקשת נציג.',
       customerEnabled: true,
-      ownerEnabled: false,
+      ownerEnabled: true,
     },
     {
       name: 'get_ituran_pto',
@@ -630,6 +630,12 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
     {
       name: 'complete_task',
       description: 'מסמן משימה כבוצעה או סגורה להיום.',
+      customerEnabled: false,
+      ownerEnabled: true,
+    },
+    {
+      name: 'send_daily_report',
+      description: 'מייצר ושולח דוח יומי מרוכז לראמי (פניות, משימות, איטוראן וסטטוס כלים).',
       customerEnabled: false,
       ownerEnabled: true,
     },

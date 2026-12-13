@@ -29,6 +29,7 @@ interface SimulatorScreenProps {
   onRunSimulation: (input: {
     phoneKey: string;
     tempName?: string;
+    tempPhone?: string;
     question: string;
   }) => Promise<NoaSimulatorRunDoc | null>;
   onSaveRunAsKnowledge: (run: NoaSimulatorRunDoc) => Promise<boolean>;
@@ -38,6 +39,8 @@ interface SimulatorScreenProps {
 
 const PRESET_QUESTIONS = [
   'מה המפרט של פלסטומר AD700?',
+  'דוח יומי',
+  'זיקית קבלן',
   'תתאמי לי משאית מנוף למחר בבוקר',
   'תעשי לי הנחה מיוחדת על 5 משטחים',
 ];
@@ -66,6 +69,8 @@ export const SimulatorScreen: React.FC<SimulatorScreenProps> = ({
   const [isSavingKnowledge, setIsSavingKnowledge] = useState(false);
 
   const isTemp = !selectedPhoneKey || selectedPhoneKey === '__temp__';
+  const isOwnerPreset =
+    selectedPhoneKey === '__owner_phone__' || selectedPhoneKey === '__owner_lid__';
   const isBusySaving = syncStep === 'saving_local' || syncStep === 'uploading_cloud' || isSimulating;
   const isCurrentRunConfirmed = Boolean(
     activeRun &&
@@ -82,7 +87,20 @@ export const SimulatorScreen: React.FC<SimulatorScreenProps> = ({
     onSaveStateChange(true);
     const result = await onRunSimulation({
       phoneKey: isTemp ? '__temp__' : selectedPhoneKey,
-      tempName: isTemp ? tempName.trim() || 'לקוח חדש לבדיקה' : undefined,
+      tempName:
+        selectedPhoneKey === '__owner_phone__'
+          ? 'ראמי בעלים (+972508861080)'
+          : selectedPhoneKey === '__owner_lid__'
+            ? 'ראמי בעלים (@lid 140901368230048)'
+            : isTemp
+              ? tempName.trim() || 'לקוח חדש לבדיקה'
+              : undefined,
+      tempPhone:
+        selectedPhoneKey === '__owner_phone__'
+          ? '972508861080'
+          : selectedPhoneKey === '__owner_lid__'
+            ? '140901368230048'
+            : undefined,
       question: trimmed,
     });
     if (result) {
@@ -123,6 +141,8 @@ export const SimulatorScreen: React.FC<SimulatorScreenProps> = ({
           onChange={(e) => onSelectContactKey(e.target.value)}
           className="min-h-12 w-full rounded-xl border border-[#CBD5E1] bg-white px-3 text-base text-[#0F172A] focus:border-[#075E54] focus:outline-none"
         >
+          <option value="__owner_phone__">ראמי בעלים (+972508861080 · כלים ודוח)</option>
+          <option value="__owner_lid__">ראמי בעלים @lid (+140901368230048)</option>
           <option value="__temp__">לקוח זמני בסימולטור</option>
           {contacts.map((c) => (
             <option key={c.phoneKey} value={c.phoneKey}>
@@ -133,13 +153,15 @@ export const SimulatorScreen: React.FC<SimulatorScreenProps> = ({
                   ? 'חבר'
                   : c.identity.role === 'blocked'
                     ? 'חסום'
-                    : 'עסקי'}
+                    : c.identity.role === 'owner'
+                      ? 'בעלים'
+                      : 'עסקי'}
               )
             </option>
           ))}
         </select>
 
-        {isTemp && (
+        {isTemp && !isOwnerPreset && (
           <input
             type="text"
             value={tempName}

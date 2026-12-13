@@ -68,7 +68,7 @@ export async function dispatchTaskToRamiWhatsApp(params: {
     params;
   const cardText = formatTaskWhatsAppCardClient(task, {isTest, isCheck});
   const trimmedBridge = resolveLocalBridgeUrl(bridgeUrl);
-  const normalizedOwner = normalizePhoneKey(ownerPhone || '972508860896') || '972508860896';
+  const normalizedOwner = normalizePhoneKey(ownerPhone || '972508861080') || '972508861080';
 
   const postToBridge = async (
     endpoint: string,
@@ -242,5 +242,61 @@ export async function dispatchTaskToRamiWhatsApp(params: {
     savedToBridge,
     error: cloudRes.error || 'שליחת הודעת הווטסאפ לראמי נכשלה',
     cardText,
+  };
+}
+
+export async function dispatchOwnerTextToRamiWhatsApp(params: {
+  text: string;
+  ownerPhone?: string;
+  bridgeUrl?: string;
+  bridgeReachable?: boolean;
+  preferDailyReportEndpoint?: boolean;
+}): Promise<{
+  ok: boolean;
+  channelUsed: 'local' | 'cloud' | 'preview' | 'none';
+  error?: string;
+}> {
+  const normalizedOwner = normalizePhoneKey(params.ownerPhone || '972508861080') || '972508861080';
+  const trimmedBridge = resolveLocalBridgeUrl(params.bridgeUrl);
+
+  if (trimmedBridge && params.bridgeReachable) {
+    try {
+      const endpoint = params.preferDailyReportEndpoint ? '/api/daily-report/send' : '/api/send';
+      const payload = params.preferDailyReportEndpoint
+        ? {jid: `${normalizedOwner}@c.us`, text: params.text}
+        : {jid: `${normalizedOwner}@c.us`, text: params.text};
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      const res = await fetch(`${trimmedBridge}${endpoint}`, {
+        method: 'POST',
+        headers: buildBridgeHeaders(trimmedBridge, true),
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+        cache: 'no-store',
+      });
+      clearTimeout(timer);
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (res.ok && data.ok !== false) {
+        return {ok: true, channelUsed: 'local'};
+      }
+    } catch {
+      // Fall through to Cloud API
+    }
+  }
+
+  const cloudRes = await sendWhatsAppMessage({
+    to: `+${normalizedOwner}`,
+    type: 'text',
+    text: params.text,
+  });
+
+  if (cloudRes.ok) {
+    return {ok: true, channelUsed: cloudRes.mode === 'live' ? 'cloud' : 'preview'};
+  }
+
+  return {
+    ok: false,
+    channelUsed: 'none',
+    error: cloudRes.error || 'לא ניתן היה לשלוח דרך השרת המקומי או Cloud API',
   };
 }
