@@ -1307,15 +1307,33 @@ async function getCloudSabanCatalog(forceRefresh = false): Promise<Array<Record<
   return items;
 }
 
+function normalizeCloudCatalogText(raw = ''): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[\u0591-\u05C7]/g, '')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي')
+    .replace(/([a-z]+)[\s_-]+(\d+)/gi, '$1$2')
+    .replace(/(\d+)[\s_-]+([a-z]+)/gi, '$1$2')
+    .replace(/[״"'()[\]{}!?.,:;،؛]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 async function lookupCloudCatalogProductImage(
   queryText: string,
 ): Promise<{urls: string[]; productLabel: string; defaultCaption?: string; matchedProduct?: Record<string, unknown>}> {
   try {
-    const cleanQ = String(queryText || '')
-      .replace(/^(?:מוצר|כרטיס\s*מוצר|מפרט(?:\s*טכני)?|מילון\s*לוגסטי|פרטי\s*מוצר|שלח(?:י)?\s*תמונה\s*(?:של)?|תמונה\s*(?:של)?)\s*/i, '')
-      .trim()
-      .toLowerCase()
-      .slice(0, 120);
+    const cleanQ = normalizeCloudCatalogText(
+      String(queryText || '').replace(
+        /^(?:מוצר|כרטיס\s*מוצר|מפרט(?:\s*טכני)?|מילון\s*לוגסטי|פרטי\s*מוצר|שלח(?:י)?\s*תמונה\s*(?:של)?|תמונה\s*(?:של)?)\s+/i,
+        '',
+      ),
+    ).slice(0, 120);
     if (!cleanQ || cleanQ.length < 2) return {urls: [], productLabel: ''};
 
     let products = await getCloudSabanCatalog(false);
@@ -1342,22 +1360,26 @@ async function lookupCloudCatalogProductImage(
 
     for (const p of products) {
       let score = 0;
-      const sku = String(p.sku || p['מק"ט'] || p['מקט'] || '').toLowerCase().trim();
-      const name = String(p.name || p['שם מוצר'] || p['שם'] || '').toLowerCase().trim();
-      const kw = Array.isArray(p.keywords)
-        ? p.keywords.join(' ').toLowerCase()
-        : String(p.keywords || '').toLowerCase();
-      const category = String(p.category || '').toLowerCase();
-      const techSpec = String(p.techSpec || '').toLowerCase();
+      const sku = normalizeCloudCatalogText(String(p.sku || p['מק"ט'] || p['מקט'] || ''));
+      const name = normalizeCloudCatalogText(String(p.name || p['שם מוצר'] || p['שם'] || ''));
+      const kwRaw = [
+        Array.isArray(p.keywords) ? p.keywords.join(' ') : String(p.keywords || ''),
+        Array.isArray(p.slangKeywords) ? p.slangKeywords.join(' ') : String(p.slangKeywords || p.slang || p.aliases || ''),
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const kw = normalizeCloudCatalogText(kwRaw);
+      const category = normalizeCloudCatalogText(String(p.category || ''));
+      const techSpec = normalizeCloudCatalogText(String(p.techSpec || ''));
 
-      if (sku && (cleanQ === sku || cleanQ.includes(sku))) score += 100;
-      if (name && (name.includes(cleanQ) || cleanQ.includes(name))) score += 75;
-      if (kw && kw.includes(cleanQ)) score += 60;
+      if (sku && (cleanQ === sku || cleanQ.includes(sku))) score += 110;
+      if (name && (name.includes(cleanQ) || cleanQ.includes(name))) score += 80;
+      if (kw && kw.includes(cleanQ)) score += 70;
 
-      for (const tok of cleanQ.split(/[\s,./()״"'-]+/).filter((t) => t.length >= 2)) {
-        if (sku && sku === tok) score += 80;
-        if (name.includes(tok)) score += 15;
-        if (kw.includes(tok)) score += 15;
+      for (const tok of cleanQ.split(' ').filter((t) => t.length >= 2)) {
+        if (sku && sku === tok) score += 90;
+        if (name.includes(tok)) score += 18;
+        if (kw.includes(tok)) score += 22;
         if (category.includes(tok)) score += 8;
         if (techSpec.includes(tok)) score += 6;
       }
@@ -1373,11 +1395,11 @@ async function lookupCloudCatalogProductImage(
     const name = String(best.name || best['שם מוצר'] || best.sku || cleanQ).trim();
     const sku = String(best.sku || best['מק"ט'] || best['מקט'] || '').trim();
     const category = String(best.category || '').trim();
-    const unit = String(best.unit || best.pkg || best['אריזה'] || best['יחידה'] || '').trim();
+    const unit = String(best.unit || best.pkg || best['אריזה'] || best['יחידה'] || 'יחידה').trim();
     const weightKg = best.weightKg ?? best.weight ?? best['משקל'] ?? '';
-    const techSpec = String(best.techSpec || '').trim();
+    const techSpec = String(best.techSpec || best.usage || best.rules || '').trim();
     const deposit = String(best.deposit || '').trim();
-    const warehouse = String(best.warehouse || '').trim();
+    const warehouse = String(best.warehouse || 'סניף ראשי — החרש 10, הוד השרון').trim();
     const driver = String(best.driver || '').trim();
 
     const rawCandidates = [
@@ -1396,6 +1418,22 @@ async function lookupCloudCatalogProductImage(
       .map((v) => toDirectCloudMediaUrl(String(v || '').trim()))
       .filter((u) => u && isSafeCloudMediaUrl(u) && !/youtube\.com|youtu\.be/i.test(u));
 
+    const hasDeposit = Boolean(deposit && !/^(?:אין|ללא|0|-|—)$/i.test(deposit));
+    const mentionsPallet = /משטח|פלטה|בלה|שרוול|מיכל|חבית/i.test(`${unit} ${techSpec} ${name}`);
+    const depositBlock =
+      hasDeposit || mentionsPallet
+        ? [
+            '🪵 *הבהרת פיקדון ואספקה (הובלה מול איסוף עצמי):*',
+            `• *מהות הפיקדון:* ${hasDeposit ? deposit : 'פיקדון משטח/בלה תקני (חיוב זמני ומזוכה בהחזרה תקינה)'}.`,
+            '• *בהזמנה והובלה לאתר:* הפיקדון נרשם על חשבון היעד ונלקח בחשבון אופן הפריקה (מנוף / ידנית).',
+            '• *באיסוף עצמי מהסניף (החרש 10 / התלמיד 6, הוד השרון):* תיאום העמסה, איסוף והחזרת פקדונות מתבצעים מול הסניף.',
+          ]
+        : [
+            '📦 *הבהרת אספקה ואיסוף:*',
+            '• *הזמנה והובלה לאתר:* תיאום משאית ופריקה (מנוף / ידנית) לפי תנאי הגישה.',
+            '• *איסוף עצמי מהסניף (החרש 10 / התלמיד 6):* תיאום העמסה ישירות מול הסניף.',
+          ];
+
     const captionLines = [
       `🧱 *כרטיס מוצר: ${name}*`,
       '━━━━━━━━━━━━━━━━━━━━━━━━',
@@ -1403,10 +1441,11 @@ async function lookupCloudCatalogProductImage(
       category ? `• *קטגוריה:* ${category}` : null,
       unit ? `• *יחידת מידה:* ${unit}` : null,
       weightKg ? `• *משקל יח׳:* ${weightKg} ק״ג` : null,
-      techSpec ? `• *מפרט:* ${techSpec}` : null,
-      deposit ? `• *פיקדון:* ${deposit}` : null,
-      warehouse ? `• *מחסן:* ${warehouse}` : null,
+      techSpec ? `• *מפרט טכני:* ${techSpec}` : null,
+      warehouse ? `• *מחסן מוצא:* ${warehouse}` : null,
       driver ? `• *שיוך נהג ומשאית:* ${driver}` : null,
+      '',
+      ...depositBlock,
       '',
       '👉 *האם להוסיף את המוצר להזמנה או לשריין הובלה?*',
       '1. ➕ הוסף להזמנה',

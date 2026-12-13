@@ -1244,49 +1244,108 @@ function buildProductCaption(prod) {
 }
 
 // ==============================================================================
-// קטלוג ח. סבן החדש (Apps Script Endpoint) + ניהול session.lastProduct להובלה
+// קטלוג ח. סבן החדש (Apps Script Endpoint) + סלנג AI + customerSessionState
 // ==============================================================================
 const SABAN_CATALOG_URL =
   process.env.SABAN_CATALOG_URL ||
   'https://script.google.com/macros/s/AKfycbwlPtsyadNCPUqgNlTWGMTObqiGWsrJZJpNv9kTLnX_ptL-FcwAuBxo89DS1A5yoRjq/exec';
 
-let catalogCache = { items: [], ts: 0 };
-const chatSessions = new Map();
+const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
+let catalogCache = { items: [], ts: 0, source: 'empty' };
 
-function getChatSession(chatId) {
-  const key = String(chatId || '').trim();
-  if (!key) return { lastProduct: null, updatedAt: Date.now() };
-  let sess = chatSessions.get(key);
-  if (!sess) {
-    sess = { lastProduct: null, updatedAt: Date.now() };
-    chatSessions.set(key, sess);
+const customerSessionState = new Map();
+const SESSION_TTL_MS = 30 * 60 * 1000;
+
+function resolveCanonicalSessionKeys(chatId, contactDoc = null) {
+  const keys = [];
+  const pushKey = (k) => {
+    const clean = String(k || '').trim();
+    if (clean && !keys.includes(clean)) keys.push(clean);
+  };
+  pushKey(chatId);
+  const normChat = normalizeTargetJidInput(chatId);
+  pushKey(normChat);
+  if (contactDoc?.phoneKey) {
+    pushKey(contactDoc.phoneKey);
+    const pDigits = onlyDigits(contactDoc.phoneKey);
+    if (pDigits && !String(contactDoc.phoneKey).startsWith('lid_')) {
+      pushKey(normPhoneForApi(pDigits) + '@c.us');
+    }
+  }
+  for (const rawId of Array.isArray(contactDoc?.rawIdentifiers) ? contactDoc.rawIdentifiers : []) {
+    pushKey(rawId);
+  }
+  return keys;
+}
+
+function getCustomerSessionState(chatId, contactDoc = null) {
+  const keys = resolveCanonicalSessionKeys(chatId, contactDoc);
+  const primaryKey = keys[0] || String(chatId || '').trim();
+  const now = Date.now();
+  let found = null;
+
+  for (const k of keys) {
+    const rec = customerSessionState.get(k);
+    if (!rec) continue;
+    if (now - Number(rec.updatedAt || 0) > SESSION_TTL_MS) {
+      customerSessionState.delete(k);
+      continue;
+    }
+    found = rec;
+    break;
+  }
+
+  if (!found) {
+    found = {
+      stage: null,
+      lastProduct: (!isPersonalOnlyContact(contactDoc) && contactDoc?.business_context?.lastProduct) || null,
+      updatedAt: now
+    };
+  } else if (!found.lastProduct && !isPersonalOnlyContact(contactDoc) && contactDoc?.business_context?.lastProduct) {
+    found.lastProduct = contactDoc.business_context.lastProduct;
+  }
+
+  if (primaryKey) {
+    for (const k of keys) {
+      customerSessionState.set(k, found);
+    }
+  }
+  return found;
+}
+
+function getChatSession(chatId, contactDoc = null) {
+  return getCustomerSessionState(chatId, contactDoc);
+}
+
+function getCustomerStage(chatId, contactDoc = null) {
+  return getCustomerSessionState(chatId, contactDoc).stage || null;
+}
+
+function setCustomerStage(chatId, stage, contactDoc = null) {
+  const sess = getCustomerSessionState(chatId, contactDoc);
+  sess.stage = stage;
+  sess.updatedAt = Date.now();
+  const keys = resolveCanonicalSessionKeys(chatId, contactDoc);
+  for (const k of keys) {
+    customerSessionState.set(k, sess);
   }
   return sess;
 }
 
 function setSessionLastProduct(chatId, product, contactDoc = null) {
   if (!product || typeof product !== 'object') return null;
+  const enriched = enrichCatalogProductCardData(product);
   const normalized = {
-    sku: String(product.sku || '').trim(),
-    name: String(product.name || '').trim(),
-    category: String(product.category || '').trim(),
-    unit: String(product.unit || '').trim(),
-    weightKg: product.weightKg ?? product.weight ?? '',
-    techSpec: String(product.techSpec || '').trim(),
-    deposit: String(product.deposit || '').trim(),
-    warehouse: String(product.warehouse || '').trim(),
-    driver: String(product.driver || '').trim(),
-    price: Number(product.price || 0) || 0,
-    keywords: String(product.keywords || '').trim(),
-    imageUrl: String(product.imageUrl || '').trim(),
-    videoUrl: String(product.videoUrl || '').trim(),
-    presUrl: String(product.presUrl || '').trim(),
+    ...enriched,
     savedAt: new Date().toISOString()
   };
-  if (chatId) {
-    const sess = getChatSession(chatId);
+  if (chatId || contactDoc?.phoneKey) {
+    const sess = getCustomerSessionState(chatId || contactDoc?.phoneKey, contactDoc);
     sess.lastProduct = normalized;
     sess.updatedAt = Date.now();
+    for (const k of resolveCanonicalSessionKeys(chatId || contactDoc?.phoneKey, contactDoc)) {
+      customerSessionState.set(k, sess);
+    }
   }
   if (contactDoc && contactDoc.business_context && !isPersonalOnlyContact(contactDoc)) {
     contactDoc.business_context.lastProduct = normalized;
@@ -1294,95 +1353,361 @@ function setSessionLastProduct(chatId, product, contactDoc = null) {
   return normalized;
 }
 
+function normalizeCatalogText(raw = '') {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[\\u0591-\\u05C7]/g, '')
+    .replace(/[\\u064B-\\u065F\\u0670]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي')
+    .replace(/([a-z]+)[\\s_-]+(\\d+)/gi, '$1$2')
+    .replace(/(\\d+)[\\s_-]+([a-z]+)/gi, '$1$2')
+    .replace(/[״"'()\\[\\]{}!?.,:;،؛]+/g, ' ')
+    .replace(/\\s+/g, ' ')
+    .trim();
+}
+
+function cleanCatalogCommandPrefix(raw = '') {
+  return String(raw || '')
+    .trim()
+    .replace(
+      /^(?:מוצר|כרטיס\\s*מוצר|מפרט(?:\\s*טכני)?|פרטי\\s*מוצר|מילון\\s*לוגסטי|תמונה\\s*של|תשלחי?\\s*תמונה\\s*של|שלח(?:י)?\\s*לי\\s*(?:כרטיס\\s*מוצר|מפרט|פרטים)?\\s*(?:של)?)\\s+/i,
+      ''
+    )
+    .trim();
+}
+
+function parseCatalogNumber(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  const cleaned = String(val ?? '').replace(/[^\\d.-]/g, '').trim();
+  if (!cleaned) return 0;
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function collectKeywordsList(val) {
+  if (Array.isArray(val)) return val.map((v) => String(v || '').trim()).filter(Boolean);
+  return String(val || '')
+    .split(/[,;|\\n/]+/)
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+function enrichCatalogProductCardData(rawProd = {}) {
+  const p = rawProd && typeof rawProd === 'object' ? rawProd : {};
+  const sku = String(p.sku || p['מק"ט'] || p['מק״ט'] || p['מקט'] || p.code || '').trim();
+  const name = String(p.name || p['שם מוצר'] || p['שם'] || p.title || sku || 'מוצר מקטלוג ח. סבן').trim();
+  const category = String(p.category || p['קטגוריה'] || p.group || '').trim();
+  const unit = String(p.unit || p.pkg || p.packaging || p['יחידת מידה'] || p['יחידה'] || p['אריזה'] || 'יחידה').trim();
+  const rawWeightKg =
+    p.weightKg ??
+    p.weight_kg ??
+    p.weight ??
+    p['משקל יח׳'] ??
+    p['משקל'] ??
+    (p.weightTon !== '' && p.weightTon != null ? Number(p.weightTon) * 1000 : '');
+  const weightKg = rawWeightKg !== '' && rawWeightKg != null && Number(rawWeightKg) > 0 ? Number(rawWeightKg) : '';
+  const techSpec = String(
+    p.techSpec || p.technicalSpec || p.spec || p.specs || p.usage || p.rules || p.description || p['מפרט טכני'] || p['מפרט'] || ''
+  ).trim();
+  const deposit = String(p.deposit || p.palletDeposit || p.packagingDeposit || p['פיקדון'] || p['פיקדון משטח'] || '').trim();
+  const warehouse = String(
+    p.warehouse || p.branch || p.originWarehouse || p['מחסן'] || p['סניף'] || 'סניף ראשי — החרש 10, הוד השרון'
+  ).trim();
+  const driver = String(p.driver || p.truck || p.driverTruck || p['נהג'] || p['שיוך נהג ומשאית'] || '').trim();
+
+  const listPrice = parseCatalogNumber(
+    p.listPrice ?? p.catalogPrice ?? p.priceList ?? p['מחירון'] ?? p['מחיר מחירון'] ?? p.price ?? p['מחיר']
+  );
+  const discountPercent = parseCatalogNumber(
+    p.discountPercent ?? p.discountPct ?? p.discount ?? p['הנחה'] ?? p['אחוז הנחה']
+  );
+  let netPrice = parseCatalogNumber(
+    p.netPrice ?? p.priceBeforeVat ?? p.netPriceBeforeVat ?? p['מחיר נטו'] ?? p['נטו לפני מע"מ'] ?? p['נטו לפני מע״מ']
+  );
+  if (!netPrice && listPrice > 0) {
+    netPrice = discountPercent > 0 && discountPercent < 100
+      ? Number((listPrice * (1 - discountPercent / 100)).toFixed(2))
+      : listPrice;
+  }
+
+  const keywordsList = collectKeywordsList(p.keywords || p['מילות מפתח']);
+  const slangList = collectKeywordsList(p.slangKeywords || p.slang || p.aliases || p.arabicKeywords || p['סלנג']);
+  const allSlang = Array.from(new Set([...keywordsList, ...slangList]));
+
+  const imageUrl = String(
+    p.imageUrl || p.image_url || p.imgUrl || p.img || p.image || p.photoUrl || p.photo || p.picture || p.mediaUrl || p['תמונה'] || ''
+  ).trim();
+  const videoUrl = String(p.videoUrl || p.youtubeUrl || p['וידאו'] || '').trim();
+  const presUrl = String(p.presUrl || p.datasheetUrl || p['מצגת'] || '').trim();
+
+  return {
+    sku,
+    name,
+    category,
+    unit,
+    weightKg,
+    techSpec,
+    deposit,
+    warehouse,
+    driver,
+    price: netPrice || listPrice || 0,
+    listPrice,
+    discountPercent,
+    netPrice,
+    keywords: keywordsList.join(', '),
+    slangKeywords: slangList.join(', '),
+    allSearchTerms: allSlang,
+    imageUrl,
+    videoUrl,
+    presUrl
+  };
+}
+
+function buildDepositClarificationBlock(rawProd = {}) {
+  const p = enrichCatalogProductCardData(rawProd);
+  const hasExplicitDeposit = Boolean(p.deposit && !/^(?:אין|ללא|0|-|—)$/i.test(p.deposit.trim()));
+  const mentionsPalletOrPack = /משטח|פלטה|בלה|שרוול|מיכל|חבית|קובייה/i.test(\`\${p.unit} \${p.techSpec} \${p.name}\`);
+  if (!hasExplicitDeposit && !mentionsPalletOrPack) {
+    return [
+      '📦 *הבהרת אספקה ואיסוף:*',
+      '• *הזמנה והובלה לאתר:* תיאום משאית ופריקה (מנוף / פריקה ידנית) לפי תנאי הגישה בשטח.',
+      '• *איסוף עצמי מהסניף (החרש 10 / התלמיד 6, הוד השרון):* תיאום העמסה ואישור איסוף ישירות מול הסניף.'
+    ].join('\\n');
+  }
+  const depositSummary = hasExplicitDeposit
+    ? p.deposit
+    : 'פיקדון משטח / בלה תקני (חיוב זמני בעת האספקה וזיכוי מלא בהחזרה תקינה)';
+  return [
+    '🪵 *הבהרת פיקדון ואספקה (הובלה מול איסוף עצמי):*',
+    \`• *מהות הפיקדון:* \${depositSummary} — הפיקדון מחויב בעת היציאה ומזוכה בהחזרת המשטח/האריזה שלמים ותקינים.\`,
+    '• *בהזמנה והובלה לאתר:* הפיקדון נרשם על חשבון היעד/הלקוח ונלקח בחשבון אופן הפריקה בשטח (מנוף / פריקה ידנית).',
+    '• *באיסוף עצמי מהסניף (החרש 10 / התלמיד 6, הוד השרון):* תיאום העמסה, איסוף והחזרת פקדונות מתבצעים ישירות מול הסניף.'
+  ].join('\\n');
+}
+
+function buildFallbackProductsFromMediaPool() {
+  const pool = getMediaPool();
+  const nonProductCodes = new Set(['WELCOME_CARD', 'SUCCESS_ORDER', 'NOA_HERO_COMPOSITE', 'SUCCESS_MEETING', 'BRANCH_HAHARASH', 'BRANCH_HATALMID']);
+  return pool
+    .filter((item) => item && item.url && !nonProductCodes.has(String(item.code || '').toUpperCase()))
+    .map((item) => ({
+      sku: String(item.code || '').replace(/^SKU_/i, '').trim(),
+      name: String(item.title || item.code || 'מוצר ח. סבן').trim(),
+      category: String(item.eventType || 'חומרי בניין').trim(),
+      unit: 'יחידה',
+      keywords: String(item.triggers || '').trim(),
+      slangKeywords: String(item.triggers || '').trim(),
+      imageUrl: toDirectMediaUrl(item.url),
+      warehouse: 'סניף ראשי — החרש 10, הוד השרון'
+    }));
+}
+
 async function getSabanCatalog({ forceRefresh = false } = {}) {
   const now = Date.now();
-  if (!forceRefresh && catalogCache.items.length && now - catalogCache.ts < 5 * 60 * 1000) {
+  if (!forceRefresh && catalogCache.items.length && now - catalogCache.ts < CATALOG_CACHE_TTL_MS) {
     return catalogCache.items;
   }
-  const res = await fetch(SABAN_CATALOG_URL, {
-    method: 'GET',
-    redirect: 'follow',
-    signal: AbortSignal.timeout(8000)
-  });
-  if (!res.ok) throw new Error(\`Catalog HTTP \${res.status}\`);
-  const data = await res.json();
-  const items = Array.isArray(data?.products)
-    ? data.products
-    : Array.isArray(data?.rows)
-      ? data.rows
-      : Array.isArray(data?.data)
-        ? data.data
-        : [];
-  catalogCache = { items, ts: now };
-  return items;
+  try {
+    const res = await fetch(SABAN_CATALOG_URL, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!res.ok) throw new Error(\`Catalog HTTP \${res.status}\`);
+    const data = await res.json();
+    const items = Array.isArray(data?.products)
+      ? data.products
+      : Array.isArray(data?.rows)
+        ? data.rows
+        : Array.isArray(data?.data)
+          ? data.data
+          : [];
+    if (items.length > 0) {
+      catalogCache = { items, ts: now, source: 'SABAN_CATALOG_URL' };
+      return items;
+    }
+    throw new Error('Empty catalog feed');
+  } catch (err) {
+    console.warn('⚠️ [SABAN_CATALOG_URL] מעבר לגיבוי מקומי/מילון:', err?.message || err);
+    if (catalogCache.items.length > 0) {
+      return catalogCache.items;
+    }
+    const gasRows = await fetchLogisticsCatalogRows('').catch(() => []);
+    const poolRows = buildFallbackProductsFromMediaPool();
+    const fallbackItems = [...(Array.isArray(gasRows) ? gasRows : []), ...poolRows];
+    if (fallbackItems.length > 0) {
+      catalogCache = { items: fallbackItems, ts: now, source: 'fallback_gas_and_media_pool' };
+    }
+    return fallbackItems;
+  }
+}
+
+function scoreCatalogProductMatch(rawProd, cleanQuery) {
+  if (!rawProd || typeof rawProd !== 'object' || !cleanQuery) return { score: 0, matchedTerms: [] };
+  const p = enrichCatalogProductCardData(rawProd);
+  const normQ = normalizeCatalogText(cleanQuery);
+  if (!normQ) return { score: 0, matchedTerms: [] };
+
+  let score = 0;
+  const matchedTerms = [];
+  const normSku = normalizeCatalogText(p.sku);
+  const normName = normalizeCatalogText(p.name);
+  const normCategory = normalizeCatalogText(p.category);
+  const normTech = normalizeCatalogText(p.techSpec);
+  const slangTerms = p.allSearchTerms.map((t) => ({ raw: t, norm: normalizeCatalogText(t) })).filter((t) => t.norm.length >= 2);
+  const rawTokens = normQ.split(' ').filter((t) => t.length >= 2);
+
+  if (normSku && normQ === normSku) {
+    score += 160;
+    matchedTerms.push(p.sku);
+  } else if (normSku && normQ.includes(normSku) && normSku.length >= 3) {
+    score += 110;
+    matchedTerms.push(p.sku);
+  }
+
+  if (normName && normQ === normName) {
+    score += 140;
+    matchedTerms.push(p.name);
+  } else if (normName && (normName.includes(normQ) || normQ.includes(normName))) {
+    score += 85;
+    matchedTerms.push(p.name);
+  }
+
+  for (const term of slangTerms) {
+    if (normQ === term.norm) {
+      score += 120;
+      matchedTerms.push(term.raw);
+    } else if (term.norm.length >= 3 && normQ.includes(term.norm)) {
+      score += 75;
+      matchedTerms.push(term.raw);
+    }
+  }
+
+  for (const tok of rawTokens) {
+    if (normSku && normSku === tok) {
+      score += 95;
+      matchedTerms.push(tok);
+    }
+    if (normName && normName.includes(tok)) {
+      score += 20;
+    }
+    for (const term of slangTerms) {
+      if (term.norm === tok) {
+        score += 45;
+        matchedTerms.push(term.raw);
+      } else if (tok.length >= 3 && term.norm.includes(tok)) {
+        score += 18;
+      }
+    }
+    if (normCategory && normCategory.includes(tok)) score += 8;
+    if (normTech && normTech.includes(tok)) score += 6;
+  }
+
+  return { score, matchedTerms: Array.from(new Set(matchedTerms)).slice(0, 8) };
 }
 
 async function matchProductFromCatalog(query = '') {
-  const rawQ = String(query || '').trim();
-  const q = rawQ
-    .toLowerCase()
-    .replace(/^(?:מוצר|כרטיס\s*מוצר|מפרט(?:\s*טכני)?|פרטי\s*מוצר|מילון\s*לוגסטי|תמונה\s*של|תשלחי?\s*תמונה\s*של)\s+/i, '')
-    .trim();
-  if (!q || q.length < 2) return null;
-  let products = [];
-  try {
-    products = await getSabanCatalog();
-  } catch (err) {
-    console.warn('⚠️ [SABAN_CATALOG_URL] שגיאה בשליפת הקטלוג:', err?.message || err);
-    return null;
-  }
+  const cleanedRaw = cleanCatalogCommandPrefix(query);
+  const normQ = normalizeCatalogText(cleanedRaw);
+  if (!normQ || normQ.length < 2) return null;
 
+  let products = await getSabanCatalog();
   let best = null;
   let bestScore = 0;
 
   for (const p of products) {
-    if (!p || typeof p !== 'object') continue;
-    let score = 0;
-    const sku = String(p.sku || '').toLowerCase().trim();
-    const name = String(p.name || '').toLowerCase().trim();
-    const kw = Array.isArray(p.keywords)
-      ? p.keywords.join(' ').toLowerCase()
-      : String(p.keywords || '').toLowerCase();
-    const category = String(p.category || '').toLowerCase();
-    const techSpec = String(p.techSpec || '').toLowerCase();
-
-    if (sku && (q === sku || q.includes(sku))) score += 100;
-    if (name && (name.includes(q) || q.includes(name))) score += 75;
-    if (kw && kw.includes(q)) score += 60;
-
-    for (const tok of q.split(/[\\s,./()״"'-]+/).filter((t) => t.length >= 2)) {
-      if (sku && sku === tok) score += 80;
-      if (name.includes(tok)) score += 15;
-      if (kw.includes(tok)) score += 15;
-      if (category && category.includes(tok)) score += 8;
-      if (techSpec && techSpec.includes(tok)) score += 6;
-    }
-
+    const { score } = scoreCatalogProductMatch(p, cleanedRaw);
     if (score > bestScore) {
       bestScore = score;
       best = p;
     }
   }
 
-  return bestScore >= 20 ? best : null;
+  if (best && bestScore >= 20) {
+    return enrichCatalogProductCardData(best);
+  }
+
+  // Fallback to live logistics sheet search + mediaPool
+  const gasRows = await fetchLogisticsCatalogRows(cleanedRaw).catch(() => []);
+  for (const row of gasRows) {
+    const enrichedRow = enrichLogisticsProductRow(row);
+    const { score } = scoreCatalogProductMatch(enrichedRow, cleanedRaw);
+    if (score > bestScore) {
+      bestScore = score;
+      best = enrichedRow;
+    }
+  }
+
+  const poolFallback = buildFallbackProductsFromMediaPool();
+  for (const poolProd of poolFallback) {
+    const { score } = scoreCatalogProductMatch(poolProd, cleanedRaw);
+    if (score > bestScore) {
+      bestScore = score;
+      best = poolProd;
+    }
+  }
+
+  return best && bestScore >= 20 ? enrichCatalogProductCardData(best) : null;
 }
 
-function buildCardFromCatalogProduct(p, { showPrice = false } = {}) {
-  if (!p) return null;
+async function normalizeCatalogQueryForAI(rawText = '') {
+  const cleaned = cleanCatalogCommandPrefix(rawText);
+  const normText = normalizeCatalogText(cleaned);
+  if (!normText || normText.length < 2) {
+    return { normalizedText: normText, matchedProduct: null, matchedTerms: [] };
+  }
+  const products = await getSabanCatalog().catch(() => []);
+  let best = null;
+  let bestScore = 0;
+  let bestTerms = [];
+  for (const p of products) {
+    const res = scoreCatalogProductMatch(p, cleaned);
+    if (res.score > bestScore) {
+      bestScore = res.score;
+      best = p;
+      bestTerms = res.matchedTerms;
+    }
+  }
+  const matchedProduct = best && bestScore >= 20 ? enrichCatalogProductCardData(best) : await matchProductFromCatalog(cleaned);
+  return {
+    normalizedText: normText,
+    matchedProduct,
+    matchedTerms: bestTerms
+  };
+}
+
+function buildCardFromCatalogProduct(rawProd, { showPrice = false } = {}) {
+  if (!rawProd) return null;
+  const p = enrichCatalogProductCardData(rawProd);
+
+  const pricingLines = [];
+  if (showPrice) {
+    if (p.listPrice > 0) pricingLines.push(\`• *מחירון:* \${p.listPrice} ₪\`);
+    if (p.discountPercent > 0) pricingLines.push(\`• *הנחה:* \${p.discountPercent}%\`);
+    if (p.netPrice > 0) pricingLines.push(\`• *נטו לפני מע״מ:* \${p.netPrice} ₪\`);
+  }
+
+  const depositBlock = buildDepositClarificationBlock(p);
+
   const lines = [
     \`🧱 *כרטיס מוצר: \${p.name}*\`,
     \`━━━━━━━━━━━━━━━━━━━━━━━━\`,
     \`• *מק״ט:* \${p.sku || '—'}\`,
-    \`• *קטגוריה:* \${p.category || '—'}\`,
-    \`• *יחידת מידה:* \${p.unit || '—'}\`,
+    p.category ? \`• *קטגוריה:* \${p.category}\` : null,
+    \`• *יחידת מידה:* \${p.unit || 'יחידה'}\`,
     p.weightKg ? \`• *משקל יח׳:* \${p.weightKg} ק״ג\` : null,
-    p.techSpec ? \`• *מפרט:* \${p.techSpec}\` : null,
-    p.deposit ? \`• *פיקדון:* \${p.deposit}\` : null,
-    \`• *מחסן:* \${p.warehouse || '—'}\`,
+    p.techSpec ? \`• *מפרט טכני:* \${p.techSpec}\` : null,
+    \`• *מחסן מוצא:* \${p.warehouse || 'סניף ראשי — החרש 10, הוד השרון'}\`,
     p.driver ? \`• *שיוך נהג ומשאית:* \${p.driver}\` : null,
-    showPrice && Number(p.price) > 0 ? \`• *מחיר:* \${p.price} ₪\` : null,
-    p.videoUrl ? \`• *וידאו:* \${p.videoUrl}\` : null,
-    p.presUrl ? \`• *מצגת / מפרט:* \${p.presUrl}\` : null,
+    ...pricingLines,
+    p.videoUrl ? \`• *סרטון הדרכה:* \${p.videoUrl}\` : null,
+    p.presUrl ? \`• *דף מפרט:* \${p.presUrl}\` : null,
+    '',
+    depositBlock,
     '',
     \`👉 *האם להוסיף את המוצר להזמנה או לשריין הובלה?*\`,
     \`1. ➕ הוסף להזמנה\`,
@@ -1390,11 +1715,15 @@ function buildCardFromCatalogProduct(p, { showPrice = false } = {}) {
     \`0. 0️⃣ תפריט ראשי\`
   ].filter((l) => l !== null);
 
-  return { text: lines.join('\\n'), imageUrl: p.imageUrl || '' };
+  return {
+    text: stripImageUrlsFromText(lines.join('\\n')),
+    imageUrl: p.imageUrl || ''
+  };
 }
 
 async function sendCatalogProductCardAsNoa(chatId, product, { showPrice = false, originalMsg = null, contactDoc = null } = {}) {
   const savedProduct = setSessionLastProduct(chatId, product, contactDoc);
+  setCustomerStage(chatId, 'PRODUCT_CARD', contactDoc);
   const built = buildCardFromCatalogProduct(savedProduct, { showPrice });
   if (!built) return null;
 
@@ -1406,12 +1735,15 @@ async function sendCatalogProductCardAsNoa(chatId, product, { showPrice = false,
     standard: savedProduct.warehouse ? \`מחסן: \${savedProduct.warehouse}\${savedProduct.driver ? ' · נהג: ' + savedProduct.driver : ''}\` : '',
     consumption: savedProduct.weightKg ? \`משקל יח׳: \${savedProduct.weightKg} ק״ג\` : '',
     packaging: savedProduct.unit || '',
-    imageUrl: built.imageUrl || PRODUCT_AD700_PUBLIC_IMAGE_URL,
+    imageUrl: '',
     followUpQuestion: 'האם להוסיף את המוצר להזמנה או לשריין הובלה?',
     followUpButtons: DEFAULT_PRODUCT_CARD_AD700.followUpButtons
   };
 
   pendingProductCardFollowUps.set(chatId, { card: followUpCard, product: savedProduct, ts: Date.now() });
+  if (contactDoc?.phoneKey && contactDoc.phoneKey !== chatId) {
+    pendingProductCardFollowUps.set(contactDoc.phoneKey, { card: followUpCard, product: savedProduct, ts: Date.now() });
+  }
 
   const mediaCandidates = [];
   if (built.imageUrl) {
@@ -1422,11 +1754,38 @@ async function sendCatalogProductCardAsNoa(chatId, product, { showPrice = false,
       label: savedProduct.name
     });
   }
+  for (const extraCand of resolveProductImageCandidates(savedProduct, savedProduct.name || savedProduct.sku || '')) {
+    mediaCandidates.push(extraCand);
+  }
+  for (const poolUrl of resolveMediaPoolProductMatches([savedProduct.sku, ...savedProduct.name.split(/\\s+/)])) {
+    mediaCandidates.push({ type: 'url', value: poolUrl, source: 'media_pool_fallback', label: savedProduct.name });
+  }
 
   if (clientNoa && mediaCandidates.length > 0) {
-    const loaded = await loadVerifiedImageMedia(mediaCandidates, {
+    let loaded = await loadVerifiedImageMedia(mediaCandidates, {
       filenameHint: savedProduct.sku || 'saban_catalog_product'
     });
+
+    // גיבוי דרך MessageMedia.fromUrl אם הזרמת התמונה הישירה נדרשת מהדומיין
+    if ((!loaded.ok || !loaded.media) && MessageMedia && typeof MessageMedia.fromUrl === 'function') {
+      for (const cand of mediaCandidates) {
+        if (cand.type !== 'url' || !isSafeHttpMediaUrl(cand.value)) continue;
+        try {
+          const directUrl = toDirectMediaUrl(cand.value);
+          const fromUrlMedia = await Promise.race([
+            MessageMedia.fromUrl(directUrl, { unsafeMime: true }),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('fromUrl timeout')), 6500))
+          ]);
+          if (fromUrlMedia && fromUrlMedia.data && String(fromUrlMedia.mimetype || '').startsWith('image/')) {
+            loaded = { ok: true, media: fromUrlMedia, mimetype: fromUrlMedia.mimetype, sourceType: 'fromUrl' };
+            break;
+          }
+        } catch (fromUrlErr) {
+          console.warn('⚠️ [קטלוג] MessageMedia.fromUrl נכשל:', fromUrlErr?.message || fromUrlErr);
+        }
+      }
+    }
+
     if (loaded.ok && loaded.media) {
       registerNoaOutgoingMessage(built.text);
       if (typeof clientNoa.getChatById === 'function') {
@@ -1779,19 +2138,7 @@ function startNoaTasksEngine() {
   console.log(\`🗂️ מנוע משימות פעיל | משימות: \${noaTasks.length} | מצב טיוטה: \${Boolean(LIVE_CONFIG.draftMode)}\`);
 }
 
-const customerSessionState = new Map();
-const SESSION_TTL_MS = 30 * 60 * 1000;
-function getCustomerStage(chatId) {
-  const rec = customerSessionState.get(chatId);
-  if (!rec || Date.now() - rec.updatedAt > SESSION_TTL_MS) {
-    customerSessionState.delete(chatId);
-    return null;
-  }
-  return rec.stage;
-}
-function setCustomerStage(chatId, stage) {
-  customerSessionState.set(chatId, { stage, updatedAt: Date.now() });
-}
+// customerSessionState מאוחד מוגדר בחלק הקטלוג וניהול הסשן למעלה (כולל תמיכת @lid / @c.us ו-lastProduct)
 
 function normPhoneForApi(p) {
   const d = String(p || '').replace(/\\D/g, '');
@@ -3373,24 +3720,47 @@ async function runBrainTool(name, input, ctx) {
         return await callSabanBackend('get_orders', { phone: ctx.phone });
       case 'lookup_logistics_product': {
         const query = String(input.query || '').trim();
-        const catalogProduct = await matchProductFromCatalog(query);
+        const aiNorm = await normalizeCatalogQueryForAI(query);
+        const catalogProduct = aiNorm.matchedProduct || (await matchProductFromCatalog(query));
         if (catalogProduct) {
           const savedProd = setSessionLastProduct(ctx.chatId || ctx.phone, catalogProduct, ctx.contactDoc);
           const card = buildCardFromCatalogProduct(savedProd, { showPrice: false });
-          if (ctx.mediaDispatch && card?.imageUrl) {
+          const imageCandidates = [];
+          if (card?.imageUrl) {
+            imageCandidates.push({ type: 'url', value: resolveServerPublicMediaUrl(card.imageUrl), source: 'saban_catalog_url' });
+          }
+          for (const extraCand of resolveProductImageCandidates(savedProd, query)) {
+            imageCandidates.push(extraCand);
+          }
+          if (ctx.mediaDispatch && imageCandidates.length > 0) {
             ctx.mediaDispatch.pending = {
               productLabel: savedProd.name || savedProd.sku || query || 'מוצר',
-              candidates: [{ type: 'url', value: resolveServerPublicMediaUrl(card.imageUrl), source: 'saban_catalog_url' }],
-              defaultCaption: card.text
+              candidates: imageCandidates,
+              defaultCaption: card?.text || ''
             };
           }
           return {
             ok: true,
-            source: 'SABAN_CATALOG_URL',
+            source: catalogCache.source || 'SABAN_CATALOG_URL',
             count: 1,
-            products: [savedProd],
-            hasVerifiedImageCandidate: Boolean(card?.imageUrl),
-            imageDeliveryNote: card?.imageUrl
+            normalizedQuery: aiNorm.normalizedText,
+            matchedSlangTerms: aiNorm.matchedTerms,
+            products: [
+              {
+                sku: savedProd.sku,
+                name: savedProd.name,
+                category: savedProd.category,
+                unit: savedProd.unit,
+                weightKg: savedProd.weightKg,
+                techSpec: savedProd.techSpec,
+                deposit: savedProd.deposit,
+                warehouse: savedProd.warehouse,
+                driver: savedProd.driver
+              }
+            ],
+            depositClarification: buildDepositClarificationBlock(savedProd),
+            hasVerifiedImageCandidate: imageCandidates.length > 0,
+            imageDeliveryNote: imageCandidates.length > 0
               ? 'השרת יצרף אוטומטית את תמונת המוצר כקובץ מדיה (Image + Caption) — לעולם אל תדביקי כתובת URL של תמונה בתוך הטקסט!'
               : 'אין תמונה מאומתת למוצר זה — עני בטקסט נקי בלבד בלי להדביק קישור לתמונה.',
             canvas: card?.text || ''
@@ -3412,8 +3782,10 @@ async function runBrainTool(name, input, ctx) {
         }
         return {
           ok: true,
+          normalizedQuery: aiNorm.normalizedText,
           count: rows.length,
           products: rows.slice(0, 5).map((r) => sanitizeProductRowForBrain(r)),
+          depositClarification: topRow ? buildDepositClarificationBlock(topRow) : '',
           hasVerifiedImageCandidate: imageCandidates.length > 0,
           imageDeliveryNote: imageCandidates.length > 0
             ? 'השרת יצרף אוטומטית את תמונת המוצר כקובץ מדיה (Image + Caption) — לעולם אל תדביקי כתובת URL של תמונה בתוך הטקסט!'
@@ -3654,10 +4026,12 @@ async function runNoaAutonomousBrain(text, profile, phone, chatId, contactDoc = 
   const p = profile || {};
   const isolated = buildIsolatedBrainContext(contactDoc, p, phone, chatId);
   const isPersonal = isolated.scope === 'personal';
+  const sessionState = !isPersonal ? getCustomerSessionState(chatId, contactDoc) : null;
+  const normalizedHint = !isPersonal ? await normalizeCatalogQueryForAI(text).catch(() => null) : null;
 
   const system = isPersonal
     ? [
-        'את נועה, העוזרת האישית של ראמי מסארווה. כרגע את משוחחת בהקשר אישי/משפחתי פרטי.',
+        'את נועה, העוזרת האישית של ראמי מסארווה. כרגע את משוחחת בהקשר אישי/משפתי פרטי.',
         brainRuntimeBlock(),
         '--- כללי ברזל להפרדה מוחלטת (אישי מול עסקי) ---',
         isolated.isMom
@@ -3674,11 +4048,15 @@ async function runNoaAutonomousBrain(text, profile, phone, chatId, contactDoc = 
         brainRuntimeBlock(),
         '',
         '--- הנחיות קליטת שטח (מדיה + מיקום) ותמונות מוצרים ---',
-        '- אם הטקסט כולל פענוח של תמונת מוצר או כתב יד ממחברת קבלן, חפשי כל פריט בעזרת הכלי lookup_logistics_product מול טאב מילון_לוגסטי לפני מתן תשובה סופית.',
-        '- כאשר לקוח שואל על מוצר או מבקש תמונה של מוצר (כמו פלסטומר AD700 של תרמוקיר), חפשי בכלי lookup_logistics_product. לעולם אל תדביקי כתובת URL של תמונה בתוך טקסט ההודעה! השרת מצרף את תמונת המוצר אוטומטית כקובץ מדיה ישיר לוואטסאפ. כתבי כיתוב קצר וברור (שם המוצר, משקל/אריזה והצעה להמשך הזמנה).',
+        '- אם הטקסט כולל פענוח של תמונת מוצר, הקלטה קולית או כתב יד ממחברת קבלן, חפשי כל פריט בעזרת הכלי lookup_logistics_product מול הקטלוג החי ומילון_לוגסטי לפני מתן תשובה סופית.',
+        '- כאשר לקוח שואל על מוצר או מבקש תמונה/מפרט (כולל סלנג בעברית/ערבית), חפשי בכלי lookup_logistics_product. לעולם אל תדביקי כתובת URL של תמונה בתוך טקסט ההודעה! השרת מצרף את תמונת המוצר אוטומטית כקובץ מדיה ישיר לוואטסאפ.',
+        '- הקפידי לציין ללקוח את המפרט הטכני, יחידת מידה, מחסן מוצא, והבהרת פיקדון (הבדל בין הובלה לאתר לבין איסוף עצמי מהסניף החרש 10 / התלמיד 6). אל תחזפי מחירי מחירון/הנחות של ראמי ללקוח אלא אם אושר במפורש.',
         '- אם יש מיקום שטח משותף (Google Maps / נ.צ.) בהקשר הלקוח או בהודעה, השתמשי בו אוטומטית ככתובת אתר הפריקה בכלי inject_order_to_sheet ואל תבקשי מהלקוח להקליד כתובת שוב.',
-        getChatSession(chatId).lastProduct
-          ? \`- מוצר אחרון שהלקוח התעניין בו (session.lastProduct): \${JSON.stringify(getChatSession(chatId).lastProduct)}\`
+        normalizedHint?.matchedProduct
+          ? \`- נרמול סלנג/מילות מפתח להודעה הנוכחית: זוהה "\${normalizedHint.matchedProduct.name}" (מק"ט: \${normalizedHint.matchedProduct.sku || '—'} | מחסן: \${normalizedHint.matchedProduct.warehouse || '—'})\${normalizedHint.matchedTerms?.length ? ' | ביטויים תואמים: ' + normalizedHint.matchedTerms.join(', ') : ''}\`
+          : '',
+        sessionState?.lastProduct
+          ? \`- מוצר אחרון שהלקוח התעניין בו (session.lastProduct): \${JSON.stringify({ sku: sessionState.lastProduct.sku, name: sessionState.lastProduct.name, unit: sessionState.lastProduct.unit, weightKg: sessionState.lastProduct.weightKg, warehouse: sessionState.lastProduct.warehouse, deposit: sessionState.lastProduct.deposit })}\`
           : '',
         '',
         '--- כרטיס זיכרון לקוח עסקי ---',
@@ -4140,8 +4518,9 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
   };
 
   if (!personalOnly) {
-    if (!getChatSession(msg.from).lastProduct && contactDoc?.business_context?.lastProduct) {
-      getChatSession(msg.from).lastProduct = contactDoc.business_context.lastProduct;
+    const sessState = getCustomerSessionState(msg.from, contactDoc);
+    if (!sessState.lastProduct && contactDoc?.business_context?.lastProduct) {
+      sessState.lastProduct = contactDoc.business_context.lastProduct;
     }
 
     const prodCmd = text.match(/^(?:מוצר|מילון\\s*לוגסטי|פרטי\\s*מוצר|כרטיס\\s*מוצר)\\s+(.+)$/i);
@@ -4157,24 +4536,9 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
         commitTurn(sentCatalog?.caption || '', 'PRODUCT_CARD', 'CATALOG_PRODUCT_CARD');
         return;
       }
-      const rows = await fetchLogisticsCatalogRows(prodQuery);
-      if (rows.length) {
-        const enriched = enrichLogisticsProductRow(rows[0]);
-        setSessionLastProduct(msg.from, enriched, contactDoc);
-        const candidates = resolveProductImageCandidates(rows[0], prodQuery);
-        const caption = buildProductCaption(rows[0]);
-        const sentRes = await sendImageWithCaptionAsNoa(msg.from, {
-          candidates,
-          caption,
-          productLabel: enriched.name || enriched.sku || prodQuery,
-          originalMsg: msg
-        });
-        commitTurn(sentRes.caption || caption, currentStage, 'LOGISTICS_LOOKUP');
-      } else {
-        const notFoundReply = 'לא נמצא מוצר תואם בקטלוג ח. סבן.';
-        await sendAsNoa(msg.from, notFoundReply, msg);
-        commitTurn(notFoundReply, currentStage, 'LOGISTICS_LOOKUP');
-      }
+      const notFoundReply = 'לא נמצא מוצר תואם בקטלוג ח. סבן.';
+      await sendAsNoa(msg.from, notFoundReply, msg);
+      commitTurn(notFoundReply, currentStage, 'LOGISTICS_LOOKUP');
       return;
     }
 
@@ -4194,13 +4558,19 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
 
     const interactiveSelectedId = msg.selectedButtonId || msg.selectedRowId || '';
 
-    // 0. Check active product-card follow-up buttons (➕ הוסף להזמנה / 🚚 תאם הובלה / 0️⃣ תפריט ראשי)
-    const activeProductFollowUp = pendingProductCardFollowUps.get(msg.from);
-    if (activeProductFollowUp && (activeProductFollowUp.card || activeProductFollowUp.product) && Date.now() - activeProductFollowUp.ts < 30 * 60 * 1000) {
-      const sessProduct = getChatSession(msg.from).lastProduct || activeProductFollowUp.product || activeProductFollowUp.card;
+    // 0. Check active product-card follow-up buttons (1 ➕ הוסף להזמנה / 2 🚚 תאם הובלה / 0️⃣ תפריט ראשי)
+    const activeProductFollowUp =
+      pendingProductCardFollowUps.get(msg.from) ||
+      (contactDoc?.phoneKey ? pendingProductCardFollowUps.get(contactDoc.phoneKey) : null) ||
+      (currentStage === 'PRODUCT_CARD' && sessState.lastProduct
+        ? { card: sessState.lastProduct, product: sessState.lastProduct, ts: sessState.updatedAt || Date.now() }
+        : null);
+    if (activeProductFollowUp && (activeProductFollowUp.card || activeProductFollowUp.product) && Date.now() - activeProductFollowUp.ts < SESSION_TTL_MS) {
+      const sessProduct = sessState.lastProduct || activeProductFollowUp.product || activeProductFollowUp.card;
       const matchedFollowUp = matchProductCardFollowUp(text, activeProductFollowUp.card || sessProduct, interactiveSelectedId);
       if (matchedFollowUp) {
         pendingProductCardFollowUps.delete(msg.from);
+        if (contactDoc?.phoneKey) pendingProductCardFollowUps.delete(contactDoc.phoneKey);
         if (matchedFollowUp.action === 'main_menu') {
           pendingSubQuestions.delete(msg.from);
           await sendMenuWithImage(msg.from, profile, msg);
@@ -4216,8 +4586,8 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
         ].filter(Boolean);
         const prodMetaLine = prodMetaParts.length ? \` (\${prodMetaParts.join(' · ')})\` : '';
         const fuReply = matchedFollowUp.action === 'add_to_order'
-          ? \`מעולה ✅ הוספתי את *\${prodTitle}*\${prodMetaLine} לרשימת ההזמנה.\\n\\nכמה יחידות/\${sessProduct?.unit || 'שקים'} תרצה להזמין ולאיזו כתובת אתר?\`
-          : \`🚚 *תיאום הובלה עבור \${prodTitle}*\${prodMetaLine}:\\nכתוב לי כתובת אתר, כמות ומועד מבוקש, או חייג ישירות לסידור: 077-2374865.\\n\\n👉 השב *0️⃣* לחזרה לתפריט הראשי.\`;
+          ? \`מעולה ✅ הוספתי את *\${prodTitle}*\${prodMetaLine} לרשימת ההזמנה.\\n\\nכמה \${sessProduct?.unit || 'יחידות'} תרצה להזמין ולאיזו כתובת אתר (או איסוף עצמי מהסניף)?\`
+          : \`🚚 *תיאום הובלה עבור \${prodTitle}*\${prodMetaLine}:\\nכתוב לי כמות, כתובת אתר ומועד מבוקש (או שתף מיקום GPS), ונטפל בשיבוץ! לסידור טלפוני: 077-2374865.\\n\\n👉 השב *0️⃣* לחזרה לתפריט הראשי.\`;
         await sendAsNoa(msg.from, fuReply, msg);
         commitTurn(fuReply, matchedFollowUp.action === 'add_to_order' ? 'NEW_ORDER' : 'SCHEDULE_DELIVERY', 'PRODUCT_CARD_FOLLOWUP');
         return;
@@ -4235,16 +4605,27 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
       }
     }
 
-    // 1b. Direct product card query against live Apps Script SABAN_CATALOG_URL (Hebrew + Arabic keywords, SKU, name)
-    const liveCatalogProduct = await matchProductFromCatalog(text);
-    if (liveCatalogProduct) {
-      const sentCatalog = await sendCatalogProductCardAsNoa(msg.from, liveCatalogProduct, {
-        showPrice: false,
-        originalMsg: msg,
-        contactDoc
-      });
-      commitTurn(sentCatalog?.caption || '', 'PRODUCT_CARD', 'CATALOG_PRODUCT_CARD');
-      return;
+    // 1b. Direct product card query against live Apps Script SABAN_CATALOG_URL (Hebrew + Arabic slang/keywords, SKU, name)
+    const isOrderDetailsReply =
+      Boolean(sessState.lastProduct) &&
+      (currentStage === 'NEW_ORDER' ||
+        currentStage === 'SCHEDULE_DELIVERY' ||
+        (currentStage === 'PRODUCT_CARD' &&
+          text.trim().split(/\\s+/).length >= 2 &&
+          /\\d/.test(text) &&
+          !/^(?:מוצר|כרטיס\\s*מוצר|מפרט|פרטי\\s*מוצר|מילון\\s*לוגסטי|ad|sku|מק"ט|מק״ט)/i.test(text)));
+
+    if (!isOrderDetailsReply) {
+      const liveCatalogProduct = await matchProductFromCatalog(text);
+      if (liveCatalogProduct) {
+        const sentCatalog = await sendCatalogProductCardAsNoa(msg.from, liveCatalogProduct, {
+          showPrice: false,
+          originalMsg: msg,
+          contactDoc
+        });
+        commitTurn(sentCatalog?.caption || '', 'PRODUCT_CARD', 'CATALOG_PRODUCT_CARD');
+        return;
+      }
     }
 
     // 1c. Fallback hardcoded product card button (e.g., AD700)
@@ -4360,6 +4741,34 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
     return;
   }
 
+  const sessFallback = getCustomerSessionState(msg.from, contactDoc);
+  if (sessFallback.lastProduct && (currentStage === 'NEW_ORDER' || currentStage === 'SCHEDULE_DELIVERY' || (currentStage === 'PRODUCT_CARD' && /\\d/.test(text)))) {
+    const prod = sessFallback.lastProduct;
+    const storedLoc = customerLocationContext.get(msg.from) || contactDoc?.conversation_state?.sharedLocation;
+    const itemsSummary = \`\${prod.name || prod.sku} (מק"ט \${prod.sku || '—'}) — \${text}\`;
+    const addrText = storedLoc?.mapsUrl ? \`\${text} | \${storedLoc.mapsUrl}\` : text;
+    await callSabanBackend('injectOrder', {
+      phone,
+      customerName: contactDoc?.identity?.displayName || profile?.firstName || '',
+      address: addrText,
+      itemsText: itemsSummary,
+      requestedTime: '',
+      notes: 'קליטה אוטומטית מהמשך כרטיס מוצר (session.lastProduct)'
+    }).catch(() => {});
+    const orderConfirm = [
+      \`✅ *קלטתי את פרטי ההזמנה/ההובלה עבור \${prod.name || prod.sku}!*\`,
+      \`• *פרטים שהתקבלו:* \${text}\`,
+      prod.warehouse ? \`• *מחסן מוצא:* \${prod.warehouse}\` : null,
+      prod.driver ? \`• *שיוך נהג/משאית:* \${prod.driver}\` : null,
+      '',
+      'הפנייה הועברה לסידור העבודה לאישור סופי (לתיאום דחוף: 077-2374865).',
+      '👉 השב *0️⃣* לחזרה לתפריט הראשי.'
+    ].filter((l) => l !== null).join('\\n');
+    await sendAsNoa(msg.from, orderConfirm, msg);
+    commitTurn(orderConfirm, currentStage === 'PRODUCT_CARD' ? 'NEW_ORDER' : currentStage, 'ORDER_SESSION_CONTINUATION');
+    return;
+  }
+
   if (intakeMeta?.mediaFailures?.length || (currentStage && currentStage !== 'ROOT')) {
     const hasLoc = Boolean(intakeMeta?.parsedLocations?.length || directLoc);
     const fallbackText = hasLoc
@@ -4395,6 +4804,9 @@ function isRamiCommand(bodyText) {
   const norm = bodyText.trim().toLowerCase().replace(/[,;?!.״"']+/g, ' ').replace(/\\s+/g, ' ').trim();
   return (
     norm.startsWith('מוצר ') ||
+    norm.startsWith('כרטיס מוצר ') ||
+    norm.startsWith('מילון לוגסטי ') ||
+    norm.startsWith('פרטי מוצר ') ||
     norm.startsWith('חבר ') ||
     norm.startsWith('חיפוש סמנטי ') ||
     norm.startsWith('חיפוש קצר ') ||
@@ -4420,7 +4832,7 @@ async function handleRamiControlCommand(msg) {
   const targetJid = msg.from || getOwnerJid();
   const replyTarget = (txt) => sendAsNoa(targetJid, txt);
 
-  const prodMatch = textTrimmed.match(/^(?:מוצר|מילון\\s*לוגסטי|פרטי\\s*מוצר)\\s+(.+)$/i);
+  const prodMatch = textTrimmed.match(/^(?:מוצר|כרטיס\\s*מוצר|מילון\\s*לוגסטי|פרטי\\s*מוצר)\\s+(.+)$/i);
   if (prodMatch && prodMatch[1]) {
     const prodQuery = prodMatch[1].trim();
     const catalogProd = await matchProductFromCatalog(prodQuery);
@@ -4428,18 +4840,7 @@ async function handleRamiControlCommand(msg) {
       await sendCatalogProductCardAsNoa(targetJid, catalogProd, { showPrice: true, originalMsg: msg });
       return true;
     }
-    const rows = await fetchLogisticsCatalogRows(prodQuery);
-    if (rows.length) {
-      const enriched = enrichLogisticsProductRow(rows[0]);
-      await sendImageWithCaptionAsNoa(targetJid, {
-        candidates: resolveProductImageCandidates(rows[0], prodQuery),
-        caption: buildProductCaption(rows[0]),
-        productLabel: enriched.name || enriched.sku || prodQuery,
-        originalMsg: msg
-      });
-    } else {
-      await replyTarget('לא נמצא מוצר תואם בקטלוג ח. סבן.');
-    }
+    await replyTarget('לא נמצא מוצר תואם בקטלוג ח. סבן.');
     return true;
   }
 
