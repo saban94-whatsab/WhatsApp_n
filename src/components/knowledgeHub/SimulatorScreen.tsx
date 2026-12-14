@@ -8,7 +8,7 @@ import {
   RefreshCw,
   Send,
 } from 'lucide-react';
-import React, {useState} from 'react';
+import React, {useMemo, useRef, useState} from 'react';
 import {
   ContactKnowledgeItemDoc,
   NoaSimulatorRunDoc,
@@ -16,6 +16,7 @@ import {
 } from '../../types/knowledgeHub';
 import {WhatsappContactMemory} from '../../types/noaWorkspace';
 import {formatDisplayPhone} from '../../services/firestoreWorkspace';
+import {normalizeHebrewAndText} from '../../services/semanticConversationMemory';
 
 interface SimulatorScreenProps {
   contacts: WhatsappContactMemory[];
@@ -69,6 +70,20 @@ export const SimulatorScreen: React.FC<SimulatorScreenProps> = ({
   const [tempName, setTempName] = useState('לקוח חדש לבדיקה');
   const [activeRun, setActiveRun] = useState<NoaSimulatorRunDoc | null>(() => runs[0] || null);
   const [isSavingKnowledge, setIsSavingKnowledge] = useState(false);
+  const runInFlightRef = useRef(false);
+
+  const dedupedRuns = useMemo(() => {
+    const map = new Map<string, NoaSimulatorRunDoc>();
+    for (const r of runs) {
+      const qKey = normalizeHebrewAndText(r.question) || r.question.trim().toLowerCase();
+      const key = `${r.contactPhoneKey || r.contactName}::${qKey}`;
+      const existing = map.get(key);
+      if (!existing || (!existing.savedAsRule && r.savedAsRule)) {
+        map.set(key, r);
+      }
+    }
+    return Array.from(map.values());
+  }, [runs]);
 
   const isTemp = !selectedPhoneKey || selectedPhoneKey === '__temp__';
   const isOwnerPreset =
@@ -84,31 +99,36 @@ export const SimulatorScreen: React.FC<SimulatorScreenProps> = ({
 
   const handleAsk = async () => {
     const trimmed = question.trim();
-    if (!trimmed || isBusySaving) return;
+    if (!trimmed || isBusySaving || runInFlightRef.current) return;
 
+    runInFlightRef.current = true;
     onSaveStateChange(true);
-    const result = await onRunSimulation({
-      phoneKey: isTemp ? '__temp__' : selectedPhoneKey,
-      tempName:
-        selectedPhoneKey === '__owner_phone__'
-          ? 'ראמי בעלים (+972508861080)'
-          : selectedPhoneKey === '__owner_lid__'
-            ? 'ראמי בעלים (@lid 140901368230048)'
-            : isTemp
-              ? tempName.trim() || 'לקוח חדש לבדיקה'
+    try {
+      const result = await onRunSimulation({
+        phoneKey: isTemp ? '__temp__' : selectedPhoneKey,
+        tempName:
+          selectedPhoneKey === '__owner_phone__'
+            ? 'ראמי בעלים (+972508861080)'
+            : selectedPhoneKey === '__owner_lid__'
+              ? 'ראמי בעלים (@lid 140901368230048)'
+              : isTemp
+                ? tempName.trim() || 'לקוח חדש לבדיקה'
+                : undefined,
+        tempPhone:
+          selectedPhoneKey === '__owner_phone__'
+            ? '972508861080'
+            : selectedPhoneKey === '__owner_lid__'
+              ? '140901368230048'
               : undefined,
-      tempPhone:
-        selectedPhoneKey === '__owner_phone__'
-          ? '972508861080'
-          : selectedPhoneKey === '__owner_lid__'
-            ? '140901368230048'
-            : undefined,
-      question: trimmed,
-    });
-    if (result) {
-      setActiveRun(result);
+        question: trimmed,
+      });
+      if (result) {
+        setActiveRun(result);
+      }
+    } finally {
+      runInFlightRef.current = false;
+      onSaveStateChange(false);
     }
-    onSaveStateChange(false);
   };
 
   const handleNewQuestion = () => {
@@ -338,12 +358,12 @@ export const SimulatorScreen: React.FC<SimulatorScreenProps> = ({
       )}
 
       {/* Recent Persisted Runs */}
-      {runs.length > 0 && (
+      {dedupedRuns.length > 0 && (
         <div className="flex flex-col gap-2">
           <h2 className="text-xs font-bold text-[#475569]">
-            היסטוריית סימולציות שמורות ({runs.length})
+            היסטוריית סימולציות שמורות ({dedupedRuns.length})
           </h2>
-          {runs.slice(0, 8).map((r) => (
+          {dedupedRuns.slice(0, 8).map((r) => (
             <button
               key={r.id}
               type="button"

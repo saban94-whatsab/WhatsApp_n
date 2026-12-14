@@ -18,6 +18,7 @@ import {
   normalizePhoneKey,
 } from '../../services/firestoreWorkspace';
 import {runNoaSimulation} from '../../services/noaSimulatorEngine';
+import {normalizeHebrewAndText} from '../../services/semanticConversationMemory';
 import {dispatchOwnerTextToRamiWhatsApp} from '../../services/taskSyncService';
 import {DEFAULT_NOA_SERVER_CONFIG} from '../../data/noaServerDefaults';
 import {
@@ -287,15 +288,27 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
   }, [cloudKnowledge, localKnowledge, selectedPhoneKey]);
 
   const mergedSimRuns = useMemo(() => {
-    const map = new Map<string, NoaSimulatorRunDoc>();
-    for (const r of cloudSimRuns) map.set(r.id, r);
+    const byId = new Map<string, NoaSimulatorRunDoc>();
+    for (const r of cloudSimRuns) byId.set(r.id, r);
     for (const r of localSimRuns) {
-      const existing = map.get(r.id);
+      const existing = byId.get(r.id);
       if (!existing || r.updatedAtMs >= existing.updatedAtMs) {
-        map.set(r.id, r);
+        byId.set(r.id, r);
       }
     }
-    return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+    const sorted = Array.from(byId.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+    const dedupedByQuestion = new Map<string, NoaSimulatorRunDoc>();
+    for (const run of sorted) {
+      const normQuestion = normalizeHebrewAndText(run.question) || run.question.trim().toLowerCase();
+      const dedupKey = `${run.contactPhoneKey || run.contactName}::${normQuestion}`;
+      const existing = dedupedByQuestion.get(dedupKey);
+      if (!existing) {
+        dedupedByQuestion.set(dedupKey, run);
+      } else if (!existing.savedAsRule && run.savedAsRule) {
+        dedupedByQuestion.set(dedupKey, run);
+      }
+    }
+    return Array.from(dedupedByQuestion.values());
   }, [cloudSimRuns, localSimRuns]);
 
   // 4. Outbox Cloud Executor + Automatic Online / Visibility Flush

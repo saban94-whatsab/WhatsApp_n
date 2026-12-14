@@ -246,6 +246,77 @@ function matchCatalogProduct(query: string, items: CatalogProductEntry[]): Catal
   return bestScore >= 28 ? best : null;
 }
 
+export type ContactGrammaticalGender = 'M' | 'F' | 'neutral';
+
+const FEMALE_FIRST_NAMES = new Set([
+  'נאדיה', 'נדיה', 'נועה', 'נעה', 'שרה', 'רחל', 'לאה', 'רבקה', 'מיכל', 'יעל',
+  'תמר', 'דנה', 'מאיה', 'עדי', 'שירה', 'רוני', 'ליאת', 'לירון', 'לימור', 'ענת',
+  'אורית', 'איריס', 'קרן', 'גלית', 'הדס', 'ורד', 'רינה', 'דיקלה', 'עינב', 'מורן',
+  'הילה', 'אסתר', 'מרים', 'פאטמה', 'פאטימה', 'עאישה', 'סלמא', 'סמאח', 'רנא', 'לילא',
+  'ניצן', 'אילנית', 'סיוון', 'סיון', 'הגר', 'מעיין', 'אפרת', 'שני', 'חגית', 'ריקי',
+  'סיגל', 'נעמי', 'אילנה', 'צביה', 'אמירה', 'מייסון', 'סוזאן', 'מירב', 'אתי', 'יפעת',
+  'nadia', 'noa', 'sarah', 'michal', 'yael', 'dana', 'maya', 'shira', 'fatima', 'sara',
+]);
+
+const MALE_FIRST_NAMES = new Set([
+  'ראמי', 'רמי', 'דודי', 'אבי', 'משה', 'יוסי', 'דוד', 'יעקב', 'יצחק', 'אברהם',
+  'חיים', 'אלי', 'שלומי', 'שי', 'איתן', 'עומר', 'איתי', 'רועי', 'עידן', 'גיא',
+  'תומר', 'נועם', 'יובל', 'ליאור', 'ניר', 'ערן', 'עמי', 'גיל', 'מאור', 'בן',
+  'מוחמד', 'מחמוד', 'אחמד', 'יוסף', 'עלי', 'סאמי', 'אמיר', 'כרים', 'חאלד', 'מאגד',
+  'פאדי', 'גמאל', 'הראל', 'אילן', 'רפי', 'מוטי', 'ירון', 'זיו', 'יואב', 'בועז',
+  'אסף', 'אלון', 'קובי', 'צביקה', 'אדיר', 'rami', 'dudi', 'avi', 'yossi', 'david',
+  'moshe', 'eli', 'omar', 'ahmad', 'mohammad',
+]);
+
+export function inferContactGender(
+  contactName: string,
+  contact: WhatsappContactMemory | null,
+): ContactGrammaticalGender {
+  if (contact?.identity.isMom) return 'F';
+
+  const contextBlob = [
+    contact?.personal_context.relationshipNotes || '',
+    contact?.personal_context.preferences || '',
+    contact?.personal_context.toneRules || '',
+    contactName,
+  ]
+    .join(' ')
+    .trim();
+
+  if (
+    /(?:^|[\s,(])(אמא|אחותי?|אשתי|בת\s*זוג|חברה|דודה|סבתא|שכנה|מזכירה|מנהלת|גברת|לשון\s*נקבה|נקבה|אליה|מעדיפה|אוהבת|מדברת|כותבת|שואלת|אצלה|שלה)(?:$|[\s,).!?])/.test(
+      contextBlob,
+    )
+  ) {
+    return 'F';
+  }
+  if (
+    /(?:^|[\s,(])(אבא|אחי?|בעל|בן\s*זוג|חבר\s*טוב|דוד|סבא|שכן|מנהל|לשון\s*זכר|זכר|אליו|מעדיף|אוהב|מדבר|כותב|שואל|אצלו|שלו)(?:$|[\s,).!?])/.test(
+      contextBlob,
+    )
+  ) {
+    return 'M';
+  }
+
+  const nameTokens = normalizeHebrewAndText(contactName).split(' ').filter(Boolean);
+  for (const token of nameTokens) {
+    if (FEMALE_FIRST_NAMES.has(token)) return 'F';
+    if (MALE_FIRST_NAMES.has(token)) return 'M';
+  }
+  return 'neutral';
+}
+
+function byGender(
+  gender: ContactGrammaticalGender,
+  male: string,
+  female: string,
+  neutral = male,
+): string {
+  if (gender === 'F') return female;
+  if (gender === 'M') return male;
+  return neutral;
+}
+
 export interface RunSimulatorParams {
   uid: string;
   contact: WhatsappContactMemory | null;
@@ -325,8 +396,13 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
     .filter((k) => k.scope === scope)
     .slice(0, 6);
 
+  const inferredGender = inferContactGender(contactName, params.contact);
+  const genderLabel =
+    inferredGender === 'F' ? 'נקבה' : inferredGender === 'M' ? 'זכר' : 'ניטרלי';
+
   const memorySummaryParts: string[] = [];
   if (scope === 'personal') {
+    memorySummaryParts.push(`מגדר פנייה: ${genderLabel}`);
     if (params.contact?.personal_context.relationshipNotes) {
       memorySummaryParts.push(`הקשר אישי: ${params.contact.personal_context.relationshipNotes.slice(0, 80)}`);
     }
@@ -349,18 +425,129 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
   }
   const memoryUsed =
     memorySummaryParts.join(' · ') ||
-    (scope === 'personal' ? 'פרופיל אישי נקי (ללא מידע עסקי)' : 'זיהוי הקשר עסקי בסיסי');
+    (scope === 'personal' ? `פרופיל אישי נקי · מגדר: ${genderLabel}` : 'זיהוי הקשר עסקי בסיסי');
 
-  // 3. Personal / Family Isolation Reply (never exposes business tools/catalog)
+  // 3. Personal / Family Isolation Reply (never exposes business tools/catalog or raw prompt instructions)
   if (scope === 'personal') {
-    const toneHint = params.contact?.personal_context.toneRules || 'חם, קצר ואישי בעברית';
-    const prefHint = params.contact?.personal_context.preferences || '';
-    const extraRule = relevantKnowledge[0]?.content ? `\n(זוכרת גם: ${relevantKnowledge[0].content})` : '';
-    const urgentPersonal = /דחוף|כאב|בית חולים|עזרה|תתקשר/.test(qNorm);
+    const toneHint = params.contact?.personal_context.toneRules || 'חם, קצר ואישי';
+    const silentSignalBlob = [
+      toneHint,
+      params.contact?.personal_context.preferences || '',
+      ...relevantKnowledge.map((k) => `${k.title} ${k.content}`),
+    ].join(' ');
+    const prefersConcise = /קצר|תכלס|בלי חפירות/.test(silentSignalBlob);
 
-    const answer = urgentPersonal
-      ? `היי ${contactName} ❤️ ראיתי את ההודעה שלך, אני מעבירה את זה מיד לראמי שיחזור אליך בהקדם.`
-      : `היי ${contactName} 😊 קיבלתי את ההודעה שלך. ${prefHint ? `רשמתי לעצמי לפי מה שאת מעדיפה (${prefHint}). ` : ''}אני מעדכנת את ראמי שיחזור אליך ברגע שיתפנה.${extraRule}`;
+    const urgentPersonal = /דחוף|כאב|בית חולים|מיון|עזרה דחופה|מצב חירום|תאונה/.test(qNorm);
+    const explicitAskForRami =
+      /תגידי לראמי|תמסרי לראמי|לדבר עם ראמי|איפה ראמי|שראמי יחזור|תתקשר|תתקשרי אלי|תעדכני את ראמי|תמסור לראמי|צריך את ראמי|צריכה את ראמי/.test(
+        qNorm,
+      );
+    const isArabicGreeting =
+      /(?:مرحبا|مرحباً|أهلاً|أهلا|اهلا|أهلين|اهلين|السلام عليكم|صباح الخير|مساء الخير|كيفك|شو أخبارك|يسعد|هلا)/i.test(
+        rawQuestion,
+      );
+    const isBanterOrJoke =
+      /בדיחה|תצחיקי|הומור|צחוק|מחסן|מלגזה|קפה|אספרסו|שישי|בוקר קשה|משעמם|חחח|😂|🤣/.test(
+        rawQuestion,
+      ) || /בדיחה|הומור|מחסן|מלגזה|קפה|חחח/.test(qNorm);
+    const isHebrewGreeting =
+      /^(היי|הי|שלום|אהלן|מה קורה|מה נשמע|בוקר טוב|צהריים טובים|ערב טוב|לילה טוב|שבת שלום|מה העניינים|איך הולך)/.test(
+        qNorm,
+      );
+    const isThanks = /^(תודה|תודה רבה|אלופה|מעולה|סבבה|אחלה|יום טוב)/.test(qNorm);
+
+    const handoffNeeded = urgentPersonal || explicitAskForRami;
+    let answer = '';
+    let expectedStage = 'PERSONAL';
+
+    if (urgentPersonal) {
+      expectedStage = 'HANDOFF_RAMI';
+      answer = personalFlags.isMom
+        ? 'היי אמא יקרה ❤️ ראיתי שזה דחוף — העברתי את ההודעה מיד לראמי והוא יחזור אלייך בהקדם.'
+        : `היי ${contactName} ❤️ ראיתי שזה דחוף, אני מעבירה את זה מיד לראמי שיחזור ${byGender(
+            inferredGender,
+            'אליך',
+            'אלייך',
+            'אליך',
+          )} בהקדם.`;
+    } else if (explicitAskForRami) {
+      expectedStage = 'HANDOFF_RAMI';
+      answer = personalFlags.isMom
+        ? 'ברור אמא ❤️ מוסרת לראמי מיד שיחזור אלייך ברגע שיתפנה.'
+        : `סגור ${contactName} 👍 מוסרת לראמי מיד שיחזור ${byGender(
+            inferredGender,
+            'אליך',
+            'אלייך',
+            'אליך',
+          )} ברגע שיתפנה.`;
+    } else if (isArabicGreeting) {
+      if (personalFlags.isMom) {
+        answer = 'أهلاً يا ست الكل ❤️ שלום אמא היקרה! איזה כיף לשמוע ממך, הכול בסדר אצלנו — מה שלומך היום?';
+      } else {
+        answer = byGender(
+          inferredGender,
+          `مرحبا ${contactName} 👋 איזה כיף לשמוע ממך! מה המצב אחי, הכול טוב?`,
+          `مرحبا ${contactName} 🌸 איזה כיף לשמוע ממך! מה שלומך היום, הכול טוב?`,
+          `مرحبا ${contactName} 😊 איזה כיף לשמוע ממך! מה שלומך היום?`,
+        );
+      }
+    } else if (isBanterOrJoke) {
+      expectedStage = 'PERSONAL_BANTER';
+      if (prefersConcise) {
+        answer = byGender(
+          inferredGender,
+          `חחח ${contactName} 😄 במחסן יש כלל ברזל: לפני הקפה הראשון אפילו המלגזה נוסעת בהילוך איטי ☕🚜 מה המצב שלך היום?`,
+          `חחח ${contactName} 😄 במחסן יש כלל ברזל: לפני הקפה הראשון אפילו המלגזה נוסעת בהילוך איטי ☕🚜 מה המצב שלך היום?`,
+          `חחח ${contactName} 😄 לפני הקפה הראשון אפילו המלגזה נוסעת בהילוך איטי ☕🚜 איך מתקדם היום?`,
+        );
+      } else {
+        answer = byGender(
+          inferredGender,
+          `חחח ${contactName} 😄 תשמע משהו מהשטח: ההבדל בין המלגזה בחצר לבין קפה של בוקר? המלגזה לפחות מחכה שיתדלקו אותה לפני שמתחילים לזוז 🚜☕ איך עובר היום שלך?`,
+          `חחח ${contactName} 😄 תשמעי משהו מהשטח: ההבדל בין המלגזה בחצר לבין קפה של בוקר? המלגזה לפחות מחכה שיתדלקו אותה לפני שמתחילים לזוז 🚜☕ איך עובר היום שלך?`,
+          `חחח ${contactName} 😄 ההבדל בין המלגזה בחצר לבין קפה של בוקר? המלגזה לפחות מחכה שיתדלקו אותה לפני שמתחילים לזוז 🚜☕ איך עובר היום?`,
+        );
+      }
+    } else if (isHebrewGreeting) {
+      const greetingLead = /בוקר טוב/.test(qNorm)
+        ? `בוקר טוב ${contactName} ☀️`
+        : /ערב טוב/.test(qNorm)
+          ? `ערב טוב ${contactName} 🌙`
+          : /שבת שלום/.test(qNorm)
+            ? `שבת שלום ${contactName} 🕯️`
+            : `היי ${contactName} 😊`;
+      answer = personalFlags.isMom
+        ? `${greetingLead} איזה כיף לשמוע ממך אמא ❤️ איך את מרגישה היום?`
+        : byGender(
+            inferredGender,
+            `${greetingLead} איזה כיף לשמוע ממך! מה העניינים אחי, הכול טוב?`,
+            `${greetingLead} איזה כיף לשמוע ממך! מה שלומך היום, הכול טוב?`,
+            `${greetingLead} איזה כיף לשמוע ממך! מה שלומך היום?`,
+          );
+    } else if (isThanks) {
+      answer = byGender(
+        inferredGender,
+        `באהבה גדולה ${contactName} 🙏 תמיד כאן בשבילך!`,
+        `באהבה גדולה ${contactName} 🌸 תמיד כאן בשבילך!`,
+        `באהבה גדולה ${contactName} 😊 תמיד כאן בשבילך!`,
+      );
+    } else if (rawQuestion.includes('?') || /^(מי|מה|איך|למה|מתי|איפה|האם)/.test(qNorm)) {
+      answer = byGender(
+        inferredGender,
+        `היי ${contactName} 😊 שמעתי אותך — תן לי שנייה או תכתוב לי קצת יותר פרטים שאוכל לעזור ישר, בלי סחבת.`,
+        `היי ${contactName} 😊 שמעתי אותך — תני לי שנייה או תכתבי לי קצת יותר פרטים שאוכל לעזור ישר, בלי סחבת.`,
+        `היי ${contactName} 😊 שמעתי — אפשר עוד פרט קטן כדי שאוכל לענות בדיוק?`,
+      );
+    } else {
+      answer = personalFlags.isMom
+        ? `איזה יופי אמא ❤️ שמחה שכתבת! ספרי לי עוד איך עובר עלייך היום.`
+        : byGender(
+            inferredGender,
+            `סגור לגמרי ${contactName} 😄 איזה כיף שכתבת — איך מתקדם היום שלך?`,
+            `סגור לגמרי ${contactName} 😊 איזה כיף שכתבת — איך מתקדם היום שלך?`,
+            `כיף לשמוע ${contactName} 😊 איך עובר היום?`,
+          );
+    }
 
     return {
       id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
@@ -369,13 +556,17 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
       contactName,
       question: rawQuestion,
       answer,
-      toolUsed: urgentPersonal ? 'handoff_to_human' : 'personal_context_memory',
+      toolUsed: handoffNeeded ? 'handoff_to_human' : 'personal_context_memory',
       memoryUsed: `${memoryUsed} · טון: ${toneHint.slice(0, 45)}`,
       scope: 'personal',
-      confidence: urgentPersonal ? 94 : 91,
-      expectedStage: urgentPersonal ? 'HANDOFF_RAMI' : 'PERSONAL',
-      handoffRequired: urgentPersonal,
-      handoffReason: urgentPersonal ? 'פנייה אישית/משפחתית דחופה לראמי' : '',
+      confidence: urgentPersonal ? 96 : handoffNeeded ? 94 : 93,
+      expectedStage,
+      handoffRequired: handoffNeeded,
+      handoffReason: urgentPersonal
+        ? 'פנייה אישית/משפחתית דחופה לראמי'
+        : explicitAskForRami
+          ? 'בקשה מפורשת להעביר הודעה לראמי'
+          : '',
       savedAsRule: false,
       createdAtMs: now,
       updatedAtMs: now,
