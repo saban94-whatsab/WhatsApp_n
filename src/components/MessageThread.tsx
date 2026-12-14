@@ -37,7 +37,8 @@ import {
 
 export interface UnifiedTimelineMessage extends WhatsAppMessage {
   mediaSummary?: string;
-  origin?: 'firestore' | 'memory' | 'optimistic';
+  origin?: 'firestore' | 'memory' | 'optimistic' | 'local_bridge';
+  timestampMs?: number;
 }
 
 interface MessageThreadProps {
@@ -46,6 +47,8 @@ interface MessageThreadProps {
   templates: WhatsAppTemplate[];
   isSending: boolean;
   sendError: string | null;
+  isLoadingHistory?: boolean;
+  bridgeStreamConnected?: boolean;
   bridgeReachable: boolean;
   bridgeIsNoaReady: boolean;
   bridgeUrlResolved: string;
@@ -247,6 +250,8 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
   templates,
   isSending,
   sendError,
+  isLoadingHistory = false,
+  bridgeStreamConnected = false,
   bridgeReachable,
   bridgeIsNoaReady,
   bridgeUrlResolved,
@@ -448,6 +453,12 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
               </span>
               <span aria-hidden="true">·</span>
               <span className="text-slate-400">{chat.sourceLabel}</span>
+              {bridgeStreamConnected && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-medium text-emerald-700">שידור חי בזמן אמת</span>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -581,9 +592,16 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
       )}
 
       {/* Message Timeline */}
-      <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+      <div dir="rtl" className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
         <div className="mx-auto flex max-w-2xl flex-col gap-3">
-          {messages.length === 0 ? (
+          {messages.length === 0 && isLoadingHistory ? (
+            <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
+              <p className="text-sm font-medium text-slate-900">טוען היסטוריית הודעות מהשרת המקומי...</p>
+              <p className="mt-1 text-xs text-slate-500">
+                מאחזר הודעות קודמות ומסנכרן זרם חי עבור שיחה זו.
+              </p>
+            </div>
+          ) : messages.length === 0 ? (
             <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
               <p className="text-sm font-medium text-slate-900">אין עדיין היסטוריית הודעות לשיחה זו</p>
               <p className="mt-1 text-xs text-slate-500">
@@ -679,11 +697,11 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                     )}
 
                     {cleanedText && (
-                      <p className="whitespace-pre-wrap break-words">{cleanedText}</p>
+                      <p dir="auto" className="whitespace-pre-wrap break-words text-start">{cleanedText}</p>
                     )}
 
                     {secondaryText && (
-                      <p className="mt-1 whitespace-pre-wrap break-words text-xs text-slate-700">
+                      <p dir="auto" className="mt-1 whitespace-pre-wrap break-words text-start text-xs text-slate-700">
                         {secondaryText}
                       </p>
                     )}
@@ -712,15 +730,21 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
 
                     <div className="mt-2 flex items-center justify-between gap-3 text-[11px] text-slate-500 tabular-nums">
                       <span className="text-[10px] text-slate-500">
-                        {msg.origin === 'memory'
-                          ? 'זיכרון נועה'
-                          : isOutbound
-                            ? msg.deliveryChannelUsed === 'local'
-                              ? 'נועה · שרת מקומי'
-                              : msg.deliveryChannelUsed === 'cloud'
-                                ? 'נועה · Cloud API'
-                                : 'נועה / צוות'
-                            : chat.contactName}
+                        {msg.origin === 'local_bridge'
+                          ? isOutbound
+                            ? 'נועה · שרת מקומי'
+                            : chat.contactName
+                          : msg.origin === 'memory'
+                            ? isOutbound
+                              ? 'זיכרון נועה'
+                              : chat.contactName
+                            : isOutbound
+                              ? msg.deliveryChannelUsed === 'local'
+                                ? 'נועה · שרת מקומי'
+                                : msg.deliveryChannelUsed === 'cloud'
+                                  ? 'נועה · Cloud API'
+                                  : 'נועה / צוות'
+                              : chat.contactName}
                       </span>
                       <div className="flex items-center gap-1.5">
                         {isOutbound && msg.status === 'queued' && (

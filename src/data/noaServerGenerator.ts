@@ -694,6 +694,20 @@ async function sendProductCardViaChatAsNoa(chatId, btnOrCard, originalMsg = null
           if (chat && !isTargetBlockedBySafety(resolvedJid) && typeof chat.sendMessage === 'function') {
             const sent = await chat.sendMessage(loaded.media, { caption, sendSeen: false });
             console.log(\`🧱📷 [כרטיס מוצר | getChatById->chat.sendMessage] אל \${resolvedJid} | \${card.name} (\${loaded.mimetype})\`);
+            recordLiveChatMessageSafe({
+              rawChatId: chatId,
+              resolvedChatId: resolvedJid,
+              direction: 'outbound',
+              type: 'image',
+              text: caption,
+              caption,
+              imageUrl: card.imageUrl || PRODUCT_AD700_PUBLIC_IMAGE_URL,
+              productCard: card,
+              mediaSummary: \`[כרטיס מוצר: \${card.name || card.sku || 'מוצר'}]\`,
+              waMessageId: sent?.id?._serialized || '',
+              channel: 'local',
+              status: 'sent'
+            });
             return {
               ok: true,
               sentAsImage: true,
@@ -1810,13 +1824,38 @@ async function sendCatalogProductCardAsNoa(chatId, product, { showPrice = false,
           if (chat && !isTargetBlockedBySafety(resolvedJid) && typeof chat.sendMessage === 'function') {
             const sent = await chat.sendMessage(loaded.media, { caption: built.text, sendSeen: false });
             console.log(\`🧱📷 [קטלוג ח. סבן | getChatById->chat.sendMessage] אל \${resolvedJid} | \${savedProduct.name}\`);
+            recordLiveChatMessageSafe({
+              rawChatId: chatId,
+              resolvedChatId: resolvedJid,
+              direction: 'outbound',
+              type: 'image',
+              text: built.text,
+              caption: built.text,
+              imageUrl: built.imageUrl ? resolveServerPublicMediaUrl(built.imageUrl) : '',
+              productCard: followUpCard,
+              mediaSummary: \`[כרטיס מוצר: \${savedProduct.name || savedProduct.sku || 'מוצר'}]\`,
+              waMessageId: sent?.id?._serialized || '',
+              channel: 'local',
+              status: 'sent'
+            });
             return { ok: true, sentAsImage: true, caption: built.text, resolvedJid, via: 'getChatById:chat.sendMessage', product: savedProduct, sent };
           }
         } catch (lidErr) {
           console.warn('⚠️ [קטלוג] getChatById נכשל עבור ' + chatId + ':', lidErr?.message || lidErr);
         }
       }
-      const delivered = await deliverWhatsAppContent(chatId, loaded.media, { caption: built.text, originalMsg });
+      const delivered = await deliverWhatsAppContent(chatId, loaded.media, {
+        caption: built.text,
+        originalMsg,
+        historyMeta: {
+          type: 'image',
+          text: built.text,
+          caption: built.text,
+          imageUrl: built.imageUrl ? resolveServerPublicMediaUrl(built.imageUrl) : '',
+          productCard: followUpCard,
+          mediaSummary: \`[כרטיס מוצר: \${savedProduct.name || savedProduct.sku || 'מוצר'}]\`
+        }
+      });
       if (!delivered.blocked) {
         return { ok: true, sentAsImage: true, caption: built.text, resolvedJid: delivered.resolvedJid, via: delivered.via, product: savedProduct, sent: delivered.sent };
       }
@@ -2483,7 +2522,7 @@ async function resolveWhatsAppSendTarget(rawJid) {
   };
 }
 
-async function deliverWhatsAppContent(rawJid, content, { caption = undefined, originalMsg = null } = {}) {
+async function deliverWhatsAppContent(rawJid, content, { caption = undefined, originalMsg = null, historyMeta = null } = {}) {
   const resolved = await resolveWhatsAppSendTarget(rawJid);
   if (resolved.blocked) {
     console.log('🔇 [חסימת בטיחות]: נמנע משלוח אל ' + rawJid);
@@ -2493,6 +2532,24 @@ async function deliverWhatsAppContent(rawJid, content, { caption = undefined, or
     throw new Error('מזהה נמען לא תקין');
   }
 
+  const recordDeliveredOutbound = (sentObj, finalTargetJid) => {
+    const fallbackText = typeof content === 'string'
+      ? content
+      : String(historyMeta?.text || historyMeta?.caption || caption || '').trim();
+    return recordLiveChatMessageSafe({
+      ...(historyMeta && typeof historyMeta === 'object' ? historyMeta : {}),
+      rawChatId: rawJid,
+      resolvedChatId: finalTargetJid || resolved.targetJid,
+      direction: 'outbound',
+      type: historyMeta?.type || (typeof content === 'string' ? 'text' : 'image'),
+      text: String(historyMeta?.text || fallbackText || '').trim(),
+      caption: historyMeta?.caption !== undefined ? historyMeta.caption : (caption !== undefined ? String(caption) : ''),
+      waMessageId: sentObj?.id?._serialized || '',
+      channel: 'local',
+      status: 'sent'
+    });
+  };
+
   const optsWithSendSeenFalse = caption !== undefined ? { caption, sendSeen: false } : { sendSeen: false };
   const optsPlain = caption !== undefined ? { caption } : undefined;
   let lastError = null;
@@ -2501,7 +2558,8 @@ async function deliverWhatsAppContent(rawJid, content, { caption = undefined, or
   if (resolved.chat && typeof resolved.chat.sendMessage === 'function') {
     try {
       const sent = await resolved.chat.sendMessage(content, optsWithSendSeenFalse);
-      return { blocked: false, sent, resolvedJid: resolved.targetJid, via: \`\${resolved.via}:chat.sendMessage\` };
+      const recordedMessage = recordDeliveredOutbound(sent, resolved.targetJid);
+      return { blocked: false, sent, resolvedJid: resolved.targetJid, via: \`\${resolved.via}:chat.sendMessage\`, recordedMessage };
     } catch (chatErr1) {
       lastError = chatErr1;
       console.warn('⚠️ chat.sendMessage({sendSeen:false}) נכשל עבור ' + resolved.targetJid + ':', chatErr1.message);
@@ -2509,7 +2567,8 @@ async function deliverWhatsAppContent(rawJid, content, { caption = undefined, or
         const sent = optsPlain
           ? await resolved.chat.sendMessage(content, optsPlain)
           : await resolved.chat.sendMessage(content);
-        return { blocked: false, sent, resolvedJid: resolved.targetJid, via: \`\${resolved.via}:chat.sendMessage(plain)\` };
+        const recordedMessage = recordDeliveredOutbound(sent, resolved.targetJid);
+        return { blocked: false, sent, resolvedJid: resolved.targetJid, via: \`\${resolved.via}:chat.sendMessage(plain)\`, recordedMessage };
       } catch (chatErr2) {
         lastError = chatErr2;
         console.warn('⚠️ chat.sendMessage נכשל עבור ' + resolved.targetJid + ':', chatErr2.message);
@@ -2523,7 +2582,8 @@ async function deliverWhatsAppContent(rawJid, content, { caption = undefined, or
       const replied = optsPlain
         ? await originalMsg.reply(content, undefined, optsPlain)
         : await originalMsg.reply(content);
-      return { blocked: false, sent: replied, resolvedJid: resolved.targetJid, via: 'msg.reply' };
+      const recordedMessage = recordDeliveredOutbound(replied, resolved.targetJid);
+      return { blocked: false, sent: replied, resolvedJid: resolved.targetJid, via: 'msg.reply', recordedMessage };
     } catch (replyErr) {
       lastError = replyErr;
       console.warn('⚠️ msg.reply נכשל עבור ' + resolved.targetJid + ':', replyErr.message);
@@ -2548,7 +2608,8 @@ async function deliverWhatsAppContent(rawJid, content, { caption = undefined, or
 
     try {
       const sent = await clientNoa.sendMessage(effectiveTarget, content, optsWithSendSeenFalse);
-      return { blocked: false, sent, resolvedJid: effectiveTarget, via: 'client.sendMessage' };
+      const recordedMessage = recordDeliveredOutbound(sent, effectiveTarget);
+      return { blocked: false, sent, resolvedJid: effectiveTarget, via: 'client.sendMessage', recordedMessage };
     } catch (err1) {
       lastError = err1;
       console.warn('⚠️ sendMessage({sendSeen:false}) נכשל עבור ' + effectiveTarget + ':', err1.message);
@@ -2556,7 +2617,8 @@ async function deliverWhatsAppContent(rawJid, content, { caption = undefined, or
         const retried = optsPlain
           ? await clientNoa.sendMessage(effectiveTarget, content, optsPlain)
           : await clientNoa.sendMessage(effectiveTarget, content);
-        return { blocked: false, sent: retried, resolvedJid: effectiveTarget, via: 'client.sendMessage(plain)' };
+        const recordedMessage = recordDeliveredOutbound(retried, effectiveTarget);
+        return { blocked: false, sent: retried, resolvedJid: effectiveTarget, via: 'client.sendMessage(plain)', recordedMessage };
       } catch (err2) {
         lastError = err2;
         console.warn('⚠️ sendMessage נכשל עבור ' + effectiveTarget + ':', err2.message);
@@ -2584,13 +2646,16 @@ async function sendAsNoa(jid, text, originalMsg = null) {
   registerNoaOutgoingMessage(cleanText);
   if (!clientNoa) throw new Error('אין מופע WhatsApp מחובר');
 
-  const result = await deliverWhatsAppContent(jid, cleanText, { originalMsg });
+  const result = await deliverWhatsAppContent(jid, cleanText, {
+    originalMsg,
+    historyMeta: { type: 'text', text: cleanText }
+  });
   if (result.blocked) return null;
   console.log(\`✅ [נשלח מענה | \${result.via}] אל \${result.resolvedJid}: "\${cleanText.slice(0, 60).replace(/\\n/g, ' ')}"\`);
   return result.sent;
 }
 
-async function sendImageWithCaptionAsNoa(jid, { candidates = [], caption = '', productLabel = '', originalMsg = null } = {}) {
+async function sendImageWithCaptionAsNoa(jid, { candidates = [], caption = '', productLabel = '', originalMsg = null, clientMsgId = '' } = {}) {
   if (String(jid || '').includes('@g.us')) {
     console.log('🔇 [חסימת קבוצה הרמטית]: נמנע משלוח תמונה בקבוצה ' + jid);
     return { ok: false, blocked: true, sentAsImage: false };
@@ -2606,6 +2671,7 @@ async function sendImageWithCaptionAsNoa(jid, { candidates = [], caption = '', p
     ...(Array.isArray(candidates) ? candidates : [candidates]).filter(Boolean),
     ...extractedUrls.map((u) => ({ type: 'url', value: u, source: 'extracted_from_text' }))
   ];
+  const primaryImageUrl = mergedCandidates.find((c) => c?.type === 'url' && c?.value)?.value || '';
 
   if (mergedCandidates.length > 0 && clientNoa) {
     const loaded = await loadVerifiedImageMedia(mergedCandidates, {
@@ -2616,7 +2682,15 @@ async function sendImageWithCaptionAsNoa(jid, { candidates = [], caption = '', p
       try {
         const result = await deliverWhatsAppContent(jid, loaded.media, {
           caption: finalCaption,
-          originalMsg
+          originalMsg,
+          historyMeta: {
+            clientMsgId,
+            type: 'image',
+            text: finalCaption,
+            caption: finalCaption,
+            imageUrl: primaryImageUrl,
+            mediaSummary: productLabel ? \`[תמונה: \${productLabel}]\` : '[תמונה]'
+          }
         });
         if (result.blocked) {
           return { ok: false, blocked: true, sentAsImage: false };
@@ -2631,7 +2705,8 @@ async function sendImageWithCaptionAsNoa(jid, { candidates = [], caption = '', p
           caption: finalCaption,
           resolvedJid: result.resolvedJid,
           via: result.via,
-          sent: result.sent
+          sent: result.sent,
+          recordedMessage: result.recordedMessage || null
         };
       } catch (sendErr) {
         console.warn('⚠️ [תמונה נכשלה בשליחה] עובר למענה טקסט נקי אל ' + jid + ':', sendErr?.message || sendErr);
@@ -2656,7 +2731,13 @@ async function sendMenuWithImage(jid, profile, originalMsg = null) {
       registerNoaOutgoingMessage(menuText);
       const result = await deliverWhatsAppContent(jid, loaded.media, {
         caption: menuText,
-        originalMsg
+        originalMsg,
+        historyMeta: {
+          type: 'image',
+          text: menuText,
+          caption: menuText,
+          mediaSummary: '[תפריט ראשי]'
+        }
       });
       if (!result.blocked) {
         console.log(\`📷 [נשלחה תמונה | \${result.via}] אל \${result.resolvedJid} | תפריט ראשי (\${loaded.mimetype})\`);
@@ -3657,6 +3738,430 @@ async function resolveSenderIdentityAndMemory(msg, rawFallback = '') {
   hydrateBrainAndLocationFromContact(doc, rawFrom);
   saveContactMemory(doc, { syncCloud: false });
   return { phone: doc.phoneKey, contactDoc: doc };
+}
+
+// ==============================================================================
+// מאגר היסטוריית הודעות בזמן אמת + שידור SSE לממשק הצ'אט (תמיכת @lid / @c.us + UTF-8)
+// ==============================================================================
+const CHAT_HISTORY_STORE_FILE = path.join(MEMORY_ROOT_DIR, 'chat_messages_history.json');
+const MAX_MESSAGES_PER_CHAT = 250;
+const MAX_STREAM_BUFFER = 500;
+const chatMessagesByKey = new Map();
+const recordedMessageIds = new Set();
+const recordedWaMessageIds = new Set();
+const sseChatClients = new Set();
+let chatHistorySaveTimer = null;
+
+function formatShortTimeIl(tsMs) {
+  try {
+    return new Intl.DateTimeFormat('he-IL', {
+      timeZone: 'Asia/Jerusalem',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).format(new Date(tsMs || Date.now()));
+  } catch {
+    return new Date(tsMs || Date.now()).toISOString().slice(11, 16);
+  }
+}
+
+function collectChatLookupKeys(rawInput) {
+  const raw = String(rawInput || '').trim();
+  if (!raw) return [];
+  const keys = new Set();
+  const addVariants = (val) => {
+    const s = String(val || '').trim();
+    if (!s) return;
+    for (const v of collectIdentifierVariants(s)) {
+      keys.add(v);
+      const nk = normalizeContactPhoneKey(v);
+      if (nk) keys.add(nk);
+    }
+  };
+  addVariants(raw);
+  const directNorm = normalizeContactPhoneKey(raw);
+  if (directNorm) addVariants(directNorm);
+
+  for (const k of Array.from(keys)) {
+    const mapped = memoryAliases?.byAlias?.[k];
+    if (mapped) {
+      addVariants(mapped);
+      const linked = memoryAliases?.byKey?.[mapped];
+      if (Array.isArray(linked)) {
+        for (const item of linked) addVariants(item);
+      }
+    }
+    const ownLinked = memoryAliases?.byKey?.[k];
+    if (Array.isArray(ownLinked)) {
+      for (const item of ownLinked) addVariants(item);
+    }
+  }
+  return Array.from(keys).filter(Boolean);
+}
+
+function extractLidJidFromInputs(candidates = []) {
+  for (const c of candidates) {
+    const s = String(c || '').trim();
+    if (!s) continue;
+    if (s.toLowerCase().endsWith('@lid')) {
+      const d = onlyDigits(s.replace(/@.*/, ''));
+      if (d) return d + '@lid';
+    }
+    if (s.toLowerCase().startsWith('lid_')) {
+      const d = onlyDigits(s.slice(4));
+      if (d) return d + '@lid';
+    }
+  }
+  return '';
+}
+
+function flushChatHistoryToDisk() {
+  try {
+    ensureMemoryDirs();
+    const chats = {};
+    for (const [bucketKey, list] of chatMessagesByKey.entries()) {
+      if (Array.isArray(list) && list.length > 0) {
+        chats[bucketKey] = list.slice(-MAX_MESSAGES_PER_CHAT);
+      }
+    }
+    writeJsonAtomic(CHAT_HISTORY_STORE_FILE, {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      chats
+    });
+  } catch (err) {
+    console.warn('⚠️ שמירת היסטוריית הודעות נכשלה:', err?.message || err);
+  }
+}
+
+function scheduleSaveChatHistoryToDisk() {
+  if (chatHistorySaveTimer) return;
+  chatHistorySaveTimer = setTimeout(() => {
+    chatHistorySaveTimer = null;
+    flushChatHistoryToDisk();
+  }, 450);
+}
+
+function loadChatMessagesHistoryStore() {
+  ensureMemoryDirs();
+  const saved = readJsonSafe(CHAT_HISTORY_STORE_FILE, null);
+  if (!saved || typeof saved !== 'object' || !saved.chats || typeof saved.chats !== 'object') return;
+  for (const [bucketKey, rawList] of Object.entries(saved.chats)) {
+    if (!bucketKey || isTargetBlockedBySafety(bucketKey) || !Array.isArray(rawList)) continue;
+    const cleanList = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object' || !item.id) continue;
+      if (recordedMessageIds.has(item.id)) continue;
+      recordedMessageIds.add(item.id);
+      if (item.waMessageId) recordedWaMessageIds.add(String(item.waMessageId));
+      cleanList.push(item);
+    }
+    cleanList.sort((a, b) => Number(a.timestampMs || 0) - Number(b.timestampMs || 0));
+    if (cleanList.length > 0) {
+      chatMessagesByKey.set(bucketKey, cleanList.slice(-MAX_MESSAGES_PER_CHAT));
+    }
+  }
+}
+loadChatMessagesHistoryStore();
+
+function broadcastChatMessageSse(record) {
+  if (!record || sseChatClients.size === 0) return;
+  const payloadJson = JSON.stringify(record);
+  const recordMatchSet = new Set([
+    ...collectChatLookupKeys(record.chatId),
+    ...collectChatLookupKeys(record.rawChatId),
+    ...collectChatLookupKeys(record.phoneKey),
+    ...collectChatLookupKeys(record.canonicalKey),
+    ...collectChatLookupKeys(record.lid),
+    ...(Array.isArray(record.aliases) ? record.aliases.flatMap(collectChatLookupKeys) : [])
+  ]);
+
+  for (const client of Array.from(sseChatClients)) {
+    try {
+      if (client.filterKeys && client.filterKeys.size > 0) {
+        let matched = false;
+        for (const k of client.filterKeys) {
+          if (recordMatchSet.has(k)) {
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) continue;
+      }
+      const frame = \`id: \${record.id}\\nevent: message\\ndata: \${payloadJson}\\n\\n\`;
+      client.res.write(frame, 'utf8');
+    } catch (_) {
+      sseChatClients.delete(client);
+    }
+  }
+}
+
+function recordLiveChatMessage(input = {}) {
+  const rawChatId = String(input.rawChatId || input.chatId || input.lid || input.phoneKey || '').trim();
+  const resolvedChatId = String(input.resolvedChatId || input.chatId || rawChatId).trim();
+  const primaryCandidate = resolvedChatId || rawChatId;
+  if (!primaryCandidate || isTargetBlockedBySafety(rawChatId) || isTargetBlockedBySafety(resolvedChatId)) {
+    return null;
+  }
+
+  const waMessageId = String(input.waMessageId || '').trim();
+  if (waMessageId && recordedWaMessageIds.has(waMessageId)) {
+    for (const list of chatMessagesByKey.values()) {
+      const existing = list.find((m) => m.waMessageId === waMessageId);
+      if (existing) return existing;
+    }
+  }
+
+  const lidJid = extractLidJidFromInputs([input.lid, rawChatId, resolvedChatId]);
+  const rawPhoneKey = normalizeContactPhoneKey(primaryCandidate) || normalizeContactPhoneKey(rawChatId);
+  const contactDoc = readContactMemoryDisk(rawChatId) || readContactMemoryDisk(resolvedChatId) || (lidJid ? readContactMemoryDisk(lidJid) : null);
+  const canonicalKey =
+    contactDoc?.phoneKey ||
+    resolveCanonicalKeyFromAliases([rawChatId, resolvedChatId, lidJid, rawPhoneKey]) ||
+    rawPhoneKey ||
+    primaryCandidate.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+  const timestampMs = Number.isFinite(Number(input.timestampMs))
+    ? Number(input.timestampMs)
+    : Date.now();
+  const msgId = String(
+    input.id ||
+    (waMessageId ? \`wa_\${waMessageId.replace(/[^a-zA-Z0-9_@.-]/g, '_')}\` : '') ||
+    \`msg_\${timestampMs}_\${nodeCrypto.randomBytes(3).toString('hex')}\`
+  ).slice(0, 160);
+
+  if (recordedMessageIds.has(msgId)) {
+    const existingList = chatMessagesByKey.get(canonicalKey) || [];
+    const hit = existingList.find((m) => m.id === msgId);
+    if (hit) return hit;
+  }
+
+  const aliases = Array.from(new Set([
+    ...collectIdentifierVariants(rawChatId),
+    ...collectIdentifierVariants(resolvedChatId),
+    ...(lidJid ? collectIdentifierVariants(lidJid) : []),
+    ...collectIdentifierVariants(rawPhoneKey),
+    ...collectIdentifierVariants(canonicalKey),
+    ...(Array.isArray(contactDoc?.rawIdentifiers) ? contactDoc.rawIdentifiers : [])
+  ])).filter(Boolean).slice(0, 30);
+
+  const textVal = String(input.text || input.caption || '').trim().slice(0, 4000);
+  const captionVal = String(input.caption || '').trim().slice(0, 4000);
+  if (!textVal && !captionVal && !input.imageUrl && !input.mediaUrl && !input.productCard && !input.mediaSummary) {
+    return null;
+  }
+
+  const normalizedChatJid = lidJid || normalizeTargetJidInput(resolvedChatId || rawChatId) || primaryCandidate;
+  const senderName = String(
+    input.senderName ||
+    contactDoc?.identity?.displayName ||
+    (input.direction === 'outbound' ? 'נועה AI' : '')
+  ).trim().slice(0, 120);
+
+  const record = {
+    id: msgId,
+    clientMsgId: String(input.clientMsgId || '').trim() || undefined,
+    waMessageId: waMessageId || undefined,
+    chatId: normalizedChatJid,
+    rawChatId: rawChatId || normalizedChatJid,
+    lid: lidJid || undefined,
+    phoneKey: rawPhoneKey || canonicalKey,
+    canonicalKey,
+    aliases,
+    senderName: senderName || undefined,
+    direction: input.direction === 'outbound' ? 'outbound' : 'inbound',
+    type: input.type === 'image' ? 'image' : input.type === 'template' ? 'template' : 'text',
+    text: textVal || captionVal,
+    caption: captionVal || undefined,
+    imageUrl: input.imageUrl ? String(input.imageUrl).trim().slice(0, 1200) : undefined,
+    mediaUrl: input.mediaUrl ? String(input.mediaUrl).trim().slice(0, 1200) : undefined,
+    productCard: input.productCard && typeof input.productCard === 'object' ? input.productCard : undefined,
+    mediaSummary: input.mediaSummary ? String(input.mediaSummary).trim().slice(0, 400) : undefined,
+    status: input.status || (input.direction === 'outbound' ? 'sent' : 'read'),
+    channel: input.channel || 'local',
+    timestamp: formatShortTimeIl(timestampMs),
+    timestampMs,
+    createdAt: new Date(timestampMs).toISOString()
+  };
+
+  recordedMessageIds.add(msgId);
+  if (waMessageId) recordedWaMessageIds.add(waMessageId);
+
+  const existingBucket = chatMessagesByKey.get(canonicalKey) || [];
+  // מנע כפילות זהה תוך חלון של 4 שניות אם סופק clientMsgId או הודעה זהה לחלוטין
+  const duplicateIdx = existingBucket.findIndex((m) =>
+    m.id === record.id ||
+    (record.waMessageId && m.waMessageId === record.waMessageId) ||
+    (record.clientMsgId && m.clientMsgId === record.clientMsgId)
+  );
+  if (duplicateIdx >= 0) {
+    existingBucket[duplicateIdx] = { ...existingBucket[duplicateIdx], ...record };
+  } else {
+    existingBucket.push(record);
+    existingBucket.sort((a, b) => Number(a.timestampMs || 0) - Number(b.timestampMs || 0));
+  }
+  chatMessagesByKey.set(canonicalKey, existingBucket.slice(-MAX_MESSAGES_PER_CHAT));
+  scheduleSaveChatHistoryToDisk();
+
+  // ודא ששיחות @lid / @c.us קיימות גם אם טרם נוצר להן מסמך איש קשר מלא
+  if (!contactDoc && canonicalKey && !isTargetBlockedBySafety(canonicalKey)) {
+    const stub = createEmptyContactMemory(canonicalKey, aliases);
+    if (senderName && record.direction === 'inbound') {
+      stub.identity.displayName = senderName;
+    }
+    stub.conversation_state = {
+      ...stub.conversation_state,
+      lastSeenAt: record.createdAt,
+      messageCount: record.direction === 'inbound' ? 1 : 0
+    };
+    stub.recent_turns = [
+      {
+        role: record.direction === 'outbound' ? 'assistant' : 'user',
+        text: record.text,
+        mediaSummary: record.mediaSummary || '',
+        timestamp: record.createdAt
+      }
+    ];
+    saveContactMemory(stub, { syncCloud: false });
+  }
+
+  broadcastChatMessageSse(record);
+  return record;
+}
+
+function recordLiveChatMessageSafe(input) {
+  try {
+    return recordLiveChatMessage(input);
+  } catch (err) {
+    console.warn('⚠️ [ChatHistory] שמירת הודעה חיה נכשלה:', err?.message || err);
+    return null;
+  }
+}
+
+function resolveChatHistoryByIdentifier(rawInput, { limit = 250, sinceMs = 0 } = {}) {
+  const raw = String(rawInput || '').trim();
+  const lookupKeys = collectChatLookupKeys(raw);
+  const lookupSet = new Set(lookupKeys);
+  const byId = new Map();
+  const seenWaIds = new Set();
+
+  const matchesLookup = (msg) => {
+    if (!msg) return false;
+    const msgIds = [
+      msg.chatId,
+      msg.rawChatId,
+      msg.lid,
+      msg.phoneKey,
+      msg.canonicalKey,
+      ...(Array.isArray(msg.aliases) ? msg.aliases : [])
+    ].filter(Boolean);
+    for (const idItem of msgIds) {
+      if (lookupSet.has(idItem)) return true;
+      const nk = normalizeContactPhoneKey(idItem);
+      if (nk && lookupSet.has(nk)) return true;
+    }
+    return false;
+  };
+
+  for (const [bucketKey, list] of chatMessagesByKey.entries()) {
+    const bucketMatches = lookupSet.has(bucketKey) || lookupSet.has(normalizeContactPhoneKey(bucketKey));
+    for (const msg of list) {
+      if (!bucketMatches && !matchesLookup(msg)) continue;
+      if (sinceMs > 0 && Number(msg.timestampMs || 0) <= sinceMs) continue;
+      if (msg.waMessageId && seenWaIds.has(msg.waMessageId)) continue;
+      if (msg.waMessageId) seenWaIds.add(msg.waMessageId);
+      byId.set(msg.id, msg);
+    }
+  }
+
+  // השלמה מתוך recent_turns בקובץ הזיכרון אם קיימות הודעות ותיקות שעדיין לא הופיעו ב-chat_messages_history.json
+  const diskDoc = readContactMemoryDisk(raw);
+  if (diskDoc && Array.isArray(diskDoc.recent_turns)) {
+    const existingList = Array.from(byId.values());
+    diskDoc.recent_turns.forEach((turn, idx) => {
+      const turnText = String(turn?.text || '').trim();
+      if (!turnText) return;
+      const parsedMs = Date.parse(String(turn?.timestamp || '')) || (Date.now() - (diskDoc.recent_turns.length - idx) * 1000);
+      if (sinceMs > 0 && parsedMs <= sinceMs) return;
+      const dir = turn.role === 'assistant' ? 'outbound' : 'inbound';
+      const overlaps = existingList.some((m) =>
+        m.direction === dir &&
+        String(m.text || '').trim() === turnText &&
+        Math.abs(Number(m.timestampMs || 0) - parsedMs) < 90000
+      );
+      if (overlaps) return;
+      const memId = \`mem_\${diskDoc.phoneKey}_\${parsedMs}_\${idx}\`;
+      const lidJid = extractLidJidFromInputs([raw, ...(diskDoc.rawIdentifiers || [])]);
+      byId.set(memId, {
+        id: memId,
+        chatId: lidJid || normalizeTargetJidInput(diskDoc.phoneKey) || raw,
+        rawChatId: lidJid || raw || diskDoc.phoneKey,
+        lid: lidJid || undefined,
+        phoneKey: diskDoc.phoneKey,
+        canonicalKey: diskDoc.phoneKey,
+        aliases: diskDoc.rawIdentifiers || lookupKeys,
+        senderName: dir === 'outbound' ? 'נועה AI' : (diskDoc.identity?.displayName || ''),
+        direction: dir,
+        type: 'text',
+        text: turnText,
+        mediaSummary: turn.mediaSummary || undefined,
+        status: dir === 'outbound' ? 'delivered' : 'read',
+        channel: 'local',
+        timestamp: formatShortTimeIl(parsedMs),
+        timestampMs: parsedMs,
+        createdAt: new Date(parsedMs).toISOString()
+      });
+    });
+  }
+
+  const sorted = Array.from(byId.values())
+    .sort((a, b) => Number(a.timestampMs || 0) - Number(b.timestampMs || 0))
+    .slice(-Math.max(1, Math.min(1000, Number(limit || 250))));
+
+  const canonicalKey = diskDoc?.phoneKey || resolveCanonicalKeyFromAliases([raw]) || normalizeContactPhoneKey(raw);
+  const lidJid = extractLidJidFromInputs([raw, ...(diskDoc?.rawIdentifiers || []), ...sorted.map((m) => m.lid || m.chatId)]);
+  return {
+    chatId: lidJid || normalizeTargetJidInput(raw || canonicalKey) || raw,
+    phoneKey: normalizeContactPhoneKey(raw) || canonicalKey,
+    canonicalKey,
+    lid: lidJid || undefined,
+    aliases: lookupKeys,
+    messages: sorted
+  };
+}
+
+function buildLiveChatSummariesAndRecent() {
+  const summaries = [];
+  const allRecent = [];
+  for (const [bucketKey, list] of chatMessagesByKey.entries()) {
+    if (!Array.isArray(list) || list.length === 0 || isTargetBlockedBySafety(bucketKey)) continue;
+    const latest = list[list.length - 1];
+    const doc = readContactMemoryDisk(bucketKey);
+    const lidJid = latest.lid || extractLidJidFromInputs([latest.chatId, latest.rawChatId, ...(doc?.rawIdentifiers || [])]);
+    summaries.push({
+      key: bucketKey,
+      phoneKey: latest.phoneKey || bucketKey,
+      canonicalKey: bucketKey,
+      chatId: lidJid || latest.chatId || normalizeTargetJidInput(bucketKey),
+      rawChatId: latest.rawChatId || latest.chatId,
+      lid: lidJid || undefined,
+      displayName: doc?.identity?.displayName || latest.senderName || '',
+      lastMessagePreview: latest.text || latest.caption || latest.mediaSummary || '',
+      lastDirection: latest.direction,
+      lastTimestamp: latest.timestamp,
+      lastTimestampMs: Number(latest.timestampMs || 0),
+      messageCount: list.length
+    });
+    for (const msg of list.slice(-25)) {
+      allRecent.push(msg);
+    }
+  }
+  summaries.sort((a, b) => Number(b.lastTimestampMs || 0) - Number(a.lastTimestampMs || 0));
+  allRecent.sort((a, b) => Number(a.timestampMs || 0) - Number(b.timestampMs || 0));
+  return {
+    chatSummaries: summaries,
+    recentMessages: allRecent.slice(-150)
+  };
 }
 
 const RAW_GEMINI_KEYS = Array.from(new Set((process.env.GEMINI_API_KEY || '').split(',').map((k) => k.trim()).filter(Boolean)));
@@ -5321,9 +5826,10 @@ app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, Accept, ngrok-skip-browser-warning, bypass-tunnel-reminder'
+    'Content-Type, Authorization, Accept, Last-Event-ID, ngrok-skip-browser-warning, bypass-tunnel-reminder'
   );
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  res.charset = 'utf-8';
   if (req.method === 'OPTIONS') {
     return res.status(204).end();
   }
@@ -5456,6 +5962,8 @@ app.get('/api/live-snapshot', (req, res) => {
   const contacts = listAllLocalContacts(limit);
   const chatMutes = (agentState.chatMutes && typeof agentState.chatMutes === 'object') ? agentState.chatMutes : {};
   const inquiries = Array.isArray(agentState.customerInquiries) ? agentState.customerInquiries : [];
+  const { chatSummaries, recentMessages } = buildLiveChatSummariesAndRecent();
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
   return res.json({
     ok: true,
     isNoaReady,
@@ -5464,7 +5972,119 @@ app.get('/api/live-snapshot', (req, res) => {
     chatMutes,
     contacts,
     inquiries,
+    chatSummaries,
+    recentMessages,
     tasks: Array.isArray(noaTasks) ? noaTasks : []
+  });
+});
+
+app.get('/api/messages/history', (req, res) => {
+  const rawChatId = String(req.query?.chatId || req.query?.lid || req.query?.phoneKey || req.query?.phone || '').trim();
+  if (!rawChatId) {
+    return res.status(400).json({ ok: false, error: 'missing_chat_id' });
+  }
+  if (isTargetBlockedBySafety(rawChatId)) {
+    return res.status(403).json({ ok: false, error: 'blocked_by_safety_policy' });
+  }
+  const limit = Math.min(1000, Math.max(1, Number(req.query?.limit || 250)));
+  const sinceMs = Number(req.query?.sinceMs || 0) || 0;
+  const result = resolveChatHistoryByIdentifier(rawChatId, { limit, sinceMs });
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  return res.json({
+    ok: true,
+    chatId: result.chatId,
+    phoneKey: result.phoneKey,
+    canonicalKey: result.canonicalKey,
+    lid: result.lid,
+    aliases: result.aliases,
+    count: result.messages.length,
+    messages: result.messages
+  });
+});
+
+app.get('/api/chats/:chatId/messages', (req, res) => {
+  const rawChatId = String(req.params?.chatId || '').trim();
+  if (!rawChatId) {
+    return res.status(400).json({ ok: false, error: 'missing_chat_id' });
+  }
+  if (isTargetBlockedBySafety(rawChatId)) {
+    return res.status(403).json({ ok: false, error: 'blocked_by_safety_policy' });
+  }
+  const limit = Math.min(1000, Math.max(1, Number(req.query?.limit || 250)));
+  const sinceMs = Number(req.query?.sinceMs || 0) || 0;
+  const result = resolveChatHistoryByIdentifier(rawChatId, { limit, sinceMs });
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  return res.json({
+    ok: true,
+    chatId: result.chatId,
+    phoneKey: result.phoneKey,
+    canonicalKey: result.canonicalKey,
+    lid: result.lid,
+    aliases: result.aliases,
+    count: result.messages.length,
+    messages: result.messages
+  });
+});
+
+app.get('/api/messages/stream', (req, res) => {
+  const rawFilterChatId = String(req.query?.chatId || req.query?.lid || req.query?.phoneKey || '').trim();
+  if (rawFilterChatId && isTargetBlockedBySafety(rawFilterChatId)) {
+    return res.status(403).json({ ok: false, error: 'blocked_by_safety_policy' });
+  }
+  const filterKeys = rawFilterChatId ? new Set(collectChatLookupKeys(rawFilterChatId)) : null;
+
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+
+  const clientEntry = {
+    id: nodeCrypto.randomBytes(4).toString('hex'),
+    res,
+    filterKeys
+  };
+  sseChatClients.add(clientEntry);
+
+  res.write('retry: 3000\\n', 'utf8');
+  res.write(\`event: ready\\ndata: \${JSON.stringify({ ok: true, connectedAt: Date.now(), filterChatId: rawFilterChatId || null })}\\n\\n\`, 'utf8');
+
+  const sinceMs = Number(req.query?.sinceMs || 0) || 0;
+  if (sinceMs > 0) {
+    const replay = [];
+    for (const list of chatMessagesByKey.values()) {
+      for (const msg of list) {
+        if (Number(msg.timestampMs || 0) <= sinceMs) continue;
+        if (filterKeys && filterKeys.size > 0) {
+          const msgKeys = [msg.chatId, msg.rawChatId, msg.lid, msg.phoneKey, msg.canonicalKey, ...(msg.aliases || [])]
+            .filter(Boolean)
+            .flatMap(collectChatLookupKeys);
+          if (!msgKeys.some((k) => filterKeys.has(k))) continue;
+        }
+        replay.push(msg);
+      }
+    }
+    replay.sort((a, b) => Number(a.timestampMs || 0) - Number(b.timestampMs || 0));
+    for (const item of replay.slice(-100)) {
+      res.write(\`id: \${item.id}\\nevent: message\\ndata: \${JSON.stringify(item)}\\n\\n\`, 'utf8');
+    }
+  }
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': ping ' + Date.now() + '\\n\\n', 'utf8');
+    } catch (_) {
+      clearInterval(heartbeat);
+      sseChatClients.delete(clientEntry);
+    }
+  }, 20000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    sseChatClients.delete(clientEntry);
   });
 });
 
@@ -5713,7 +6333,7 @@ app.post('/api/daily-report/send', async (req, res) => {
 
 app.post('/api/send', async (req, res) => {
   try {
-    const { jid, phone, to, text, imageUrl, caption, productLabel, productCard } = req.body || {};
+    const { jid, phone, to, text, imageUrl, caption, productLabel, productCard, clientMsgId } = req.body || {};
     const rawTarget = String(jid || phone || to || '').trim();
     const finalCaption = String(caption || text || '').trim();
     if (!rawTarget || (!finalCaption && !imageUrl && !productCard)) {
@@ -5732,6 +6352,7 @@ app.post('/api/send', async (req, res) => {
     let resolvedJid = normalizeTargetJidInput(rawTarget);
     let deliveryMethod = 'sendAsNoa';
     let sentAsImage = false;
+    let recordedMessage = null;
 
     if (productCard && typeof productCard === 'object') {
       const sentCard = await sendProductCardViaChatAsNoa(rawTarget, productCard);
@@ -5745,7 +6366,8 @@ app.post('/api/send', async (req, res) => {
       const sentRes = await sendImageWithCaptionAsNoa(rawTarget, {
         candidates: [{ type: 'url', value: resolveServerPublicMediaUrl(String(imageUrl)), source: 'api_send' }],
         caption: finalCaption,
-        productLabel: String(productLabel || 'מוצר')
+        productLabel: String(productLabel || 'מוצר'),
+        clientMsgId: String(clientMsgId || '')
       });
       if (sentRes?.blocked) {
         return res.status(403).json({ ok: false, error: 'blocked_by_safety_policy' });
@@ -5753,16 +6375,40 @@ app.post('/api/send', async (req, res) => {
       sentAsImage = Boolean(sentRes?.sentAsImage);
       resolvedJid = sentRes?.resolvedJid || resolvedJid;
       deliveryMethod = sentRes?.via || 'sendImageWithCaptionAsNoa';
+      recordedMessage = sentRes?.recordedMessage || null;
     } else {
       const cleanText = stripImageUrlsFromText(finalCaption) || finalCaption;
       registerNoaOutgoingMessage(cleanText);
-      const delivered = await deliverWhatsAppContent(rawTarget, cleanText);
+      const delivered = await deliverWhatsAppContent(rawTarget, cleanText, {
+        historyMeta: {
+          clientMsgId: String(clientMsgId || ''),
+          type: 'text',
+          text: cleanText
+        }
+      });
       if (delivered.blocked) {
         return res.status(403).json({ ok: false, error: 'blocked_by_safety_policy' });
       }
       resolvedJid = delivered.resolvedJid || resolvedJid;
       deliveryMethod = delivered.via || 'deliverWhatsAppContent';
+      recordedMessage = delivered.recordedMessage || null;
       console.log(\`✅ [נשלח מ-/api/send | \${deliveryMethod}] אל \${resolvedJid}: "\${cleanText.slice(0, 60).replace(/\\n/g, ' ')}"\`);
+    }
+
+    if (!recordedMessage) {
+      recordedMessage = recordLiveChatMessageSafe({
+        clientMsgId: String(clientMsgId || ''),
+        rawChatId: rawTarget,
+        resolvedChatId: resolvedJid,
+        direction: 'outbound',
+        type: sentAsImage || imageUrl ? 'image' : 'text',
+        text: finalCaption,
+        caption: imageUrl ? finalCaption : undefined,
+        imageUrl: imageUrl ? resolveServerPublicMediaUrl(String(imageUrl)) : undefined,
+        productCard: productCard && typeof productCard === 'object' ? productCard : undefined,
+        channel: 'local',
+        status: 'sent'
+      });
     }
 
     try {
@@ -5787,7 +6433,8 @@ app.post('/api/send', async (req, res) => {
       }
     } catch (_) {}
 
-    return res.json({ ok: true, sentAsImage, resolvedJid, deliveryMethod });
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    return res.json({ ok: true, sentAsImage, resolvedJid, deliveryMethod, message: recordedMessage });
   } catch (err) {
     console.error('❌ [/api/send] שגיאה:', err?.message || err);
     return res.status(500).json({ ok: false, error: err?.message || 'send_failed' });
@@ -5941,6 +6588,23 @@ function initWhatsAppClients() {
         return;
       }
 
+      // תיעוד ושידור חי מיידי לממשק של כל הודעה נכנסת (כולל @lid כגון 140901368230048@lid)
+      const locInfo = hasLoc ? parse_shared_location(msg) : null;
+      const liveText = bodyStr || (locInfo ? \`📍 [מיקום שטח משותף]: \${locInfo.summary}\` : \`[הודעת \${msg.type || 'מדיה'} נכנסת]\`);
+      recordLiveChatMessageSafe({
+        rawChatId: fromStr,
+        resolvedChatId: fromStr,
+        direction: msg.fromMe ? 'outbound' : 'inbound',
+        type: msg.type === 'image' ? 'image' : 'text',
+        text: liveText,
+        mediaSummary: hasLoc ? 'מיקום שטח' : (msg.hasMedia ? \`[מדיה: \${msg.type || 'קובץ'}]\` : ''),
+        waMessageId: msg?.id?._serialized || '',
+        senderName: msg?._data?.notifyName || '',
+        channel: 'local',
+        status: msg.fromMe ? 'sent' : 'read',
+        timestampMs: Number(msg.timestamp) ? Number(msg.timestamp) * 1000 : Date.now()
+      });
+
       if (isChameleonCommandText(msg.from, bodyStr)) {
         await handleCustomerAgentMessage(msg);
         return;
@@ -5966,6 +6630,42 @@ function initWhatsAppClients() {
     } catch (err) {
       console.error('❌ שגיאה בטיפול בהודעה:', err.message);
     }
+  });
+
+  // תיעוד סביל בזמן אמת של הודעות יוצאות שנשלחו ישירות מהמכשיר של ראמי (ללא כפילויות וללא לולאות בוט)
+  clientNoa.on('message_create', (msg) => {
+    try {
+      if (!msg || !msg.fromMe) return;
+      const peerStr = String(msg.to || msg.from || '');
+      if (
+        !peerStr ||
+        peerStr.endsWith('@newsletter') ||
+        peerStr.endsWith('@broadcast') ||
+        peerStr.includes('@g.us') ||
+        IGNORED_WA_MSG_TYPES.has(String(msg.type || '')) ||
+        isTargetBlockedBySafety(peerStr)
+      ) {
+        return;
+      }
+      const waId = String(msg?.id?._serialized || '').trim();
+      if (waId && recordedWaMessageIds.has(waId)) return;
+      const bodyStr = String(msg.body || '').trim();
+      if (!bodyStr && !msg.hasMedia) return;
+      if (bodyStr && recentOutgoingTexts.has(bodyStr.slice(0, 60))) return;
+      if (bodyStr && isBotMenuOrSystemMessage(bodyStr)) return;
+
+      recordLiveChatMessageSafe({
+        rawChatId: peerStr,
+        resolvedChatId: peerStr,
+        direction: 'outbound',
+        type: msg.type === 'image' ? 'image' : 'text',
+        text: bodyStr || \`[מדיה יוצאת: \${msg.type || 'קובץ'}]\`,
+        waMessageId: waId,
+        channel: 'local',
+        status: 'sent',
+        timestampMs: Number(msg.timestamp) ? Number(msg.timestamp) * 1000 : Date.now()
+      });
+    } catch (_) {}
   });
 
   clientNoa.initialize().catch((err) => {

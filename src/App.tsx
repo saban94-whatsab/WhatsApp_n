@@ -35,8 +35,10 @@ import {
   updateConversationStatusInFirestore,
 } from './services/firestoreWhatsApp';
 import {
+  collectChatIdentifierKeys,
   createCalendarEventInFirestore,
   createNoaInquiryInFirestore,
+  fetchBridgeChatHistory,
   fetchLocalBridgeSnapshot,
   formatDisplayPhone,
   getStoredBridgeUrl,
@@ -48,10 +50,12 @@ import {
   resolveLocalBridgeUrl,
   sendViaLocalBridge,
   setStoredBridgeUrl,
+  subscribeBridgeMessageStream,
   subscribeCalendarEvents,
   subscribeNoaInquiries,
   subscribeWhatsappContacts,
   toggleChatMuteOnLocalBridge,
+  toWhatsAppChatJid,
   updateCalendarEventStatusInFirestore,
   updateNoaInquiryStatusInFirestore,
   upsertWhatsappContactState,
@@ -69,6 +73,8 @@ import {
 import {fetchCloudApiHealth, fetchMetaTemplates, sendWhatsAppMessage} from './services/whatsappApi';
 import {NoaServerConfig, NoaTaskItem} from './types/noaServer';
 import {
+  BridgeChatMessage,
+  BridgeChatSummary,
   BridgeLiveSnapshot,
   CalendarEventDoc,
   CalendarEventStatus,
@@ -112,6 +118,39 @@ function interpolateTemplate(template: WhatsAppTemplate, params: string[]): stri
   return text;
 }
 
+function toParsedTimestampMs(isoOrLabel: string | undefined, fallbackMs = 0): number {
+  const raw = String(isoOrLabel || '').trim();
+  if (!raw) return fallbackMs;
+  if (/^\d{1,2}:\d{2}$/.test(raw)) {
+    const [h, m] = raw.split(':').map(Number);
+    const d = new Date();
+    d.setHours(h || 0, m || 0, 0, 0);
+    return d.getTime();
+  }
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? fallbackMs : parsed;
+}
+
+function mergeBridgeMessageIntoBucket(
+  prevList: BridgeChatMessage[] | undefined,
+  incoming: BridgeChatMessage,
+): BridgeChatMessage[] {
+  const list = prevList ? [...prevList] : [];
+  const idx = list.findIndex(
+    (m) =>
+      m.id === incoming.id ||
+      Boolean(incoming.waMessageId && m.waMessageId === incoming.waMessageId) ||
+      Boolean(incoming.clientMsgId && m.clientMsgId === incoming.clientMsgId),
+  );
+  if (idx >= 0) {
+    list[idx] = {...list[idx], ...incoming};
+  } else {
+    list.push(incoming);
+  }
+  list.sort((a, b) => a.timestampMs - b.timestampMs);
+  return list.slice(-300);
+}
+
 const EMPTY_BRIDGE_SNAPSHOT: BridgeLiveSnapshot = {
   reachable: false,
   checkedAt: '',
@@ -121,6 +160,8 @@ const EMPTY_BRIDGE_SNAPSHOT: BridgeLiveSnapshot = {
   contacts: [],
   inquiries: [],
   chatMutes: {},
+  chatSummaries: [],
+  recentMessages: [],
 };
 
 export default function App() {
@@ -153,6 +194,14 @@ export default function App() {
   const [taskChannelMode, setTaskChannelMode] = useState<TaskChannelMode>('auto');
   const [optimisticMessagesByChat, setOptimisticMessagesByChat] = useState<
     Record<string, UnifiedTimelineMessage[]>
+  >({});
+  const [bridgeMessagesByChat, setBridgeMessagesByChat] = useState<
+    Record<string, BridgeChatMessage[]>
+  >({});
+  const [bridgeHistoryLoadingKey, setBridgeHistoryLoadingKey] = useState<string | null>(null);
+  const [bridgeStreamConnected, setBridgeStreamConnected] = useState(false);
+  const [streamChatSummaries, setStreamChatSummaries] = useState<
+    Record<string, BridgeChatSummary>
   >({});
 
   const [selectedChatKey, setSelectedChatKey] = useState<string>('');
@@ -362,6 +411,20 @@ export default function App() {
           return;
         }
         setBridgeSnapshot(snap);
+        if (snap.recentMessages && snap.recentMessages.length > 0) {
+          setBridgeMessagesByChat((prev) => {
+            let next: Record<string, BridgeChatMessage[]> | null = null;
+            for (const msg of snap.recentMessages || []) {
+              const bucketKey = normalizePhoneKey(msg.canonicalKey || msg.phoneKey || msg.chatId) || msg.phoneKey;
+              if (!bucketKey || isGroupIdentifier(bucketKey)) continue;
+              const current = (next || prev)[bucketKey];
+              const updated = mergeBridgeMessageIntoBucket(current, msg);
+              if (!next) next = {...prev};
+              next[bucketKey] = updated;
+            }
+            return next || prev;
+          });
+        }
       } catch {
         // fetchLocalBridgeSnapshot handles network errors internally; extra guard prevents unhandled rejection
       } finally {
@@ -475,7 +538,27 @@ export default function App() {
     return map;
   }, [whatsappContacts, bridgeSnapshot.contacts]);
 
-  // Unified Chats combining Firestore conversations + whatsapp_contacts + bridge contacts
+  // Map of bridge chatSummaries + live SSE chatSummaries keyed by normalized phoneKey
+  const bridgeChatSummaryByKey = useMemo(() => {
+    const map = new Map<string, BridgeChatSummary>();
+    for (const s of bridgeSnapshot.chatSummaries || []) {
+      const pk = normalizePhoneKey(s.phoneKey || s.canonicalKey || s.chatId || s.key) || s.key;
+      if (pk && !isGroupIdentifier(pk)) {
+        map.set(pk, s);
+      }
+    }
+    for (const [k, s] of Object.entries(streamChatSummaries)) {
+      const pk = normalizePhoneKey(k || s.phoneKey || s.canonicalKey || s.chatId) || k;
+      if (!pk || isGroupIdentifier(pk)) continue;
+      const existing = map.get(pk);
+      if (!existing || s.lastTimestampMs >= existing.lastTimestampMs) {
+        map.set(pk, s);
+      }
+    }
+    return map;
+  }, [bridgeSnapshot.chatSummaries, streamChatSummaries]);
+
+  // Unified Chats combining Firestore conversations + whatsapp_contacts + bridge contacts + live bridge chat summaries
   const unifiedChats: UnifiedChatSummary[] = useMemo(() => {
     const convByPhoneKey = new Map<string, ConversationSummaryDoc>();
     for (const conv of conversations) {
@@ -489,6 +572,7 @@ export default function App() {
     const allKeys = new Set<string>([
       ...convByPhoneKey.keys(),
       ...contactMemoryByPhoneKey.keys(),
+      ...bridgeChatSummaryByKey.keys(),
     ]);
 
     const today = new Date().toISOString().slice(0, 10);
@@ -498,7 +582,8 @@ export default function App() {
       if (!key || isGroupIdentifier(key)) continue;
       const conv = convByPhoneKey.get(key) || null;
       const mem = contactMemoryByPhoneKey.get(key) || null;
-      const phoneKey = mem?.phoneKey || normalizePhoneKey(conv?.phone || key) || key;
+      const bridgeSum = bridgeChatSummaryByKey.get(key) || null;
+      const phoneKey = mem?.phoneKey || normalizePhoneKey(conv?.phone || bridgeSum?.phoneKey || key) || key;
 
       const isHarel = Boolean(
         mem?.identity.isHarel || isHarelContactKey(phoneKey, noaConfig.routingConfig),
@@ -523,10 +608,22 @@ export default function App() {
       );
 
       const lastTurn = mem?.recent_turns[mem.recent_turns.length - 1] || null;
+      const convUpdated = conv?.updatedAtMs || 0;
+      const memUpdated = mem?.updatedAtMs || 0;
+      const bridgeUpdated = bridgeSum?.lastTimestampMs || 0;
+      const latestUpdatedMs = Math.max(convUpdated, memUpdated, bridgeUpdated);
+
       const previewText =
-        conv?.lastMessagePreview || lastTurn?.text || '';
+        bridgeUpdated >= convUpdated && bridgeUpdated >= memUpdated && bridgeSum?.lastMessagePreview
+          ? bridgeSum.lastMessagePreview
+          : conv?.lastMessagePreview || lastTurn?.text || bridgeSum?.lastMessagePreview || '';
       const lastAt =
-        conv?.lastMessageAt || (lastTurn?.timestamp ? formatShortTime(lastTurn.timestamp) : '');
+        bridgeUpdated >= convUpdated && bridgeUpdated >= memUpdated && bridgeSum?.lastTimestamp
+          ? bridgeSum.lastTimestamp
+          : conv?.lastMessageAt ||
+            (lastTurn?.timestamp ? formatShortTime(lastTurn.timestamp) : '') ||
+            bridgeSum?.lastTimestamp ||
+            '';
 
       const allTurnText = [
         previewText,
@@ -550,14 +647,15 @@ export default function App() {
       const displayName =
         conv?.contactName ||
         mem?.identity.displayName ||
+        bridgeSum?.displayName ||
         (!personalInfo.isPersonal && mem?.business_context.companyName) ||
-        formatDisplayPhone(phoneKey);
+        formatDisplayPhone(bridgeSum?.chatId || phoneKey);
 
       const sourceLabel = conv && mem
         ? 'Firestore + זיכרון'
         : conv
           ? 'WhatsApp Cloud'
-          : mem?.source === 'bridge'
+          : mem?.source === 'bridge' || bridgeSum
             ? 'שרת מקומי'
             : 'זיכרון Firestore';
 
@@ -566,7 +664,7 @@ export default function App() {
         phoneKey,
         conversationId: conv?.id || null,
         contactName: displayName,
-        displayPhone: formatDisplayPhone(conv?.phone || phoneKey),
+        displayPhone: formatDisplayPhone(bridgeSum?.lid || conv?.phone || phoneKey),
         scope,
         role: isHarel
           ? 'blocked'
@@ -588,7 +686,7 @@ export default function App() {
         windowExpiresLabel: conv?.windowExpiresLabel || 'סנכרון זיכרון חי',
         lastMessagePreview: previewText,
         lastMessageAt: lastAt,
-        updatedAtMs: Math.max(conv?.updatedAtMs || 0, mem?.updatedAtMs || 0),
+        updatedAtMs: latestUpdatedMs,
         hasLocation,
         hasVoice,
         hasImage,
@@ -603,6 +701,7 @@ export default function App() {
   }, [
     conversations,
     contactMemoryByPhoneKey,
+    bridgeChatSummaryByKey,
     mergedInquiries,
     bridgeSnapshot.chatMutes,
     calendarEvents,
@@ -661,23 +760,254 @@ export default function App() {
     };
   }, [authReady, uid, isAdminUser, activeChat?.conversationId]);
 
-  // Merge Firestore messages + Contact Memory recent_turns + optimistic local sends for the active chat
+  const unifiedChatsRef = useRef<UnifiedChatSummary[]>(unifiedChats);
+  unifiedChatsRef.current = unifiedChats;
+
+  // Real-time SSE stream from local server for all inbound/outbound WhatsApp messages (including @lid)
+  useEffect(() => {
+    if (!authReady || !uid || !resolvedBridgeUrl) {
+      setBridgeStreamConnected(false);
+      return;
+    }
+
+    return subscribeBridgeMessageStream(resolvedBridgeUrl, {
+      onConnectionChange: (connected) => {
+        setBridgeStreamConnected(connected);
+      },
+      onMessage: (msg) => {
+        const msgIdKeys = collectChatIdentifierKeys([
+          msg.canonicalKey,
+          msg.phoneKey,
+          msg.chatId,
+          msg.rawChatId,
+          msg.lid,
+          ...(msg.aliases || []),
+        ]);
+
+        // Match existing conversation bucket if one already exists across aliases; otherwise normalize
+        const existingChat = unifiedChatsRef.current.find((c) => {
+          const chatKeys = collectChatIdentifierKeys([
+            c.key,
+            c.phoneKey,
+            c.displayPhone,
+            ...(c.contactMemory?.rawIdentifiers || []),
+          ]);
+          return chatKeys.some((k) => msgIdKeys.includes(k));
+        });
+
+        const bucketKey =
+          existingChat?.phoneKey ||
+          normalizePhoneKey(msg.canonicalKey || msg.phoneKey || msg.chatId) ||
+          msg.phoneKey ||
+          msg.chatId;
+        if (!bucketKey || isGroupIdentifier(bucketKey)) return;
+
+        setBridgeMessagesByChat((prev) => ({
+          ...prev,
+          [bucketKey]: mergeBridgeMessageIntoBucket(prev[bucketKey], msg),
+        }));
+
+        if (msg.clientMsgId) {
+          setOptimisticMessagesByChat((prev) => {
+            const list = prev[bucketKey];
+            if (!list || !list.some((o) => o.clientMsgId === msg.clientMsgId || o.id === msg.clientMsgId)) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [bucketKey]: list.filter(
+                (o) => o.clientMsgId !== msg.clientMsgId && o.id !== msg.clientMsgId,
+              ),
+            };
+          });
+        }
+
+        setStreamChatSummaries((prev) => {
+          const prevSum = prev[bucketKey];
+          return {
+            ...prev,
+            [bucketKey]: {
+              key: bucketKey,
+              phoneKey: msg.phoneKey || bucketKey,
+              canonicalKey: msg.canonicalKey || bucketKey,
+              chatId: msg.chatId || toWhatsAppChatJid(bucketKey),
+              rawChatId: msg.rawChatId || prevSum?.rawChatId,
+              lid: msg.lid || prevSum?.lid,
+              displayName:
+                msg.direction === 'inbound' && msg.senderName
+                  ? msg.senderName
+                  : prevSum?.displayName,
+              lastMessagePreview: msg.text || msg.caption || msg.mediaSummary || '',
+              lastDirection: msg.direction,
+              lastTimestamp: msg.timestamp,
+              lastTimestampMs: msg.timestampMs,
+              messageCount: (prevSum?.messageCount || 0) + 1,
+            },
+          };
+        });
+      },
+    });
+  }, [authReady, uid, resolvedBridgeUrl]);
+
+  // Fetch full conversation history from local server whenever activeChat changes or bridge reconnects
+  const activeChatQueryTarget = useMemo(() => {
+    if (!activeChat) return '';
+    const lidIdent = (activeChat.contactMemory?.rawIdentifiers || []).find((id) =>
+      String(id).toLowerCase().endsWith('@lid'),
+    );
+    if (lidIdent) return lidIdent;
+    if (activeChat.displayPhone.toLowerCase().endsWith('@lid')) {
+      return activeChat.displayPhone;
+    }
+    return toWhatsAppChatJid(activeChat.phoneKey) || activeChat.phoneKey;
+  }, [activeChat]);
+
+  useEffect(() => {
+    const phoneKey = activeChat?.phoneKey;
+    if (!authReady || !uid || !phoneKey || !activeChatQueryTarget || !resolvedBridgeUrl) {
+      setBridgeHistoryLoadingKey(null);
+      return;
+    }
+    const controller = new AbortController();
+    setBridgeHistoryLoadingKey(phoneKey);
+
+    void fetchBridgeChatHistory(resolvedBridgeUrl, activeChatQueryTarget, 250, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted || !res.ok) return;
+        setBridgeMessagesByChat((prev) => {
+          let nextList = prev[phoneKey] ? [...prev[phoneKey]] : [];
+          for (const item of res.messages) {
+            nextList = mergeBridgeMessageIntoBucket(nextList, item);
+          }
+          return {
+            ...prev,
+            [phoneKey]: nextList,
+          };
+        });
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setBridgeHistoryLoadingKey((curr) => (curr === phoneKey ? null : curr));
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [authReady, uid, activeChat?.phoneKey, activeChatQueryTarget, resolvedBridgeUrl, bridgeSnapshot.reachable]);
+
+  // Merge local bridge history/live stream + Firestore messages + Contact Memory recent_turns + optimistic sends
   const mergedTimelineMessages: UnifiedTimelineMessage[] = useMemo(() => {
-    const base: UnifiedTimelineMessage[] = activeMessages.map((m) => ({
-      ...m,
-      origin: 'firestore',
-    }));
+    if (!activeChat) return [];
+    const activeAliasKeys = collectChatIdentifierKeys([
+      activeChat.key,
+      activeChat.phoneKey,
+      activeChat.displayPhone,
+      activeChatQueryTarget,
+      ...(activeChat.contactMemory?.rawIdentifiers || []),
+    ]);
+    const activeAliasSet = new Set(activeAliasKeys);
 
-    const turns = activeChat?.contactMemory?.recent_turns || [];
-    const seen = new Set(base.map((m) => `${m.direction}|${m.text.trim().slice(0, 80)}`));
+    type TimelineItemWithMs = UnifiedTimelineMessage & {_sortMs: number};
+    const itemsById = new Map<string, TimelineItemWithMs>();
+    const seenWaIds = new Set<string>();
+    const seenClientMsgIds = new Set<string>();
 
-    const memoryExtras: UnifiedTimelineMessage[] = [];
+    const upsertItem = (candidate: TimelineItemWithMs) => {
+      if (candidate.wamid && seenWaIds.has(candidate.wamid)) return;
+      if (candidate.clientMsgId && seenClientMsgIds.has(candidate.clientMsgId)) return;
+      if (itemsById.has(candidate.id)) return;
+      if (candidate.wamid) seenWaIds.add(candidate.wamid);
+      if (candidate.clientMsgId) seenClientMsgIds.add(candidate.clientMsgId);
+      itemsById.set(candidate.id, candidate);
+    };
+
+    // 1. Live bridge history + SSE stream (covers @lid and @c.us directly from server)
+    const bridgeBucketMap = new Map<string, BridgeChatMessage>();
+    for (const [bucketKey, list] of Object.entries(bridgeMessagesByChat)) {
+      const bucketMatches =
+        activeAliasSet.has(bucketKey) ||
+        activeAliasSet.has(normalizePhoneKey(bucketKey)) ||
+        list.some((m) =>
+          collectChatIdentifierKeys([
+            m.chatId,
+            m.rawChatId,
+            m.lid,
+            m.phoneKey,
+            m.canonicalKey,
+            ...(m.aliases || []),
+          ]).some((k) => activeAliasSet.has(k)),
+        );
+      if (!bucketMatches) continue;
+      for (const m of list) {
+        if (!bridgeBucketMap.has(m.id)) {
+          bridgeBucketMap.set(m.id, m);
+        }
+      }
+    }
+
+    for (const bm of bridgeBucketMap.values()) {
+      upsertItem({
+        id: bm.id,
+        clientMsgId: bm.clientMsgId,
+        wamid: bm.waMessageId,
+        direction: bm.direction,
+        type: bm.type,
+        text: bm.text,
+        caption: bm.caption,
+        imageUrl: bm.imageUrl,
+        mediaUrl: bm.mediaUrl,
+        base64: bm.base64,
+        mimeType: bm.mimeType,
+        productCard: bm.productCard,
+        mediaSummary: bm.mediaSummary,
+        timestamp: bm.timestamp,
+        timestampMs: bm.timestampMs,
+        status: bm.status,
+        deliveryChannelUsed: bm.channel || 'local',
+        origin: 'local_bridge',
+        _sortMs: bm.timestampMs,
+      });
+    }
+
+    // 2. Firestore messages (Cloud API + synced workspace sends)
+    activeMessages.forEach((m, idx) => {
+      const sortMs = m.timestampMs || toParsedTimestampMs(m.timestamp, Date.now() - (activeMessages.length - idx) * 100);
+      const existingValues = Array.from(itemsById.values());
+      const normText = m.text.trim();
+      const overlapsBridge = existingValues.some(
+        (ex) =>
+          (m.wamid && ex.wamid === m.wamid) ||
+          (m.clientMsgId && ex.clientMsgId === m.clientMsgId) ||
+          (ex.direction === m.direction &&
+            ex.text.trim() === normText &&
+            Math.abs(ex._sortMs - sortMs) < 90000),
+      );
+      if (overlapsBridge) return;
+      upsertItem({
+        ...m,
+        timestampMs: sortMs,
+        origin: 'firestore',
+        _sortMs: sortMs,
+      });
+    });
+
+    // 3. Contact memory recent_turns fallback (only when not already covered by server history/Firestore)
+    const turns = activeChat.contactMemory?.recent_turns || [];
     turns.forEach((turn, idx) => {
       const direction: 'inbound' | 'outbound' =
         turn.role === 'assistant' ? 'outbound' : 'inbound';
-      const sig = `${direction}|${turn.text.trim().slice(0, 80)}`;
-      if (seen.has(sig)) return;
-      seen.add(sig);
+      const normText = turn.text.trim();
+      const sortMs = toParsedTimestampMs(turn.timestamp, idx);
+      const existingValues = Array.from(itemsById.values());
+      const overlaps = existingValues.some(
+        (ex) =>
+          ex.direction === direction &&
+          ex.text.trim() === normText &&
+          Math.abs(ex._sortMs - sortMs) < 90000,
+      );
+      if (overlaps) return;
+
       const hasMedia = Boolean(
         turn.imageUrl ||
           turn.mediaUrl ||
@@ -686,7 +1016,7 @@ export default function App() {
           turn.attachment?.imageUrl ||
           turn.productCard?.imageUrl,
       );
-      memoryExtras.push({
+      upsertItem({
         id: `mem_turn_${idx}_${turn.timestamp || idx}`,
         direction,
         type: hasMedia ? 'image' : 'text',
@@ -700,25 +1030,47 @@ export default function App() {
         productCard: turn.productCard,
         mediaSummary: turn.mediaSummary,
         timestamp: formatShortTime(turn.timestamp),
+        timestampMs: sortMs,
         status: direction === 'outbound' ? 'delivered' : 'read',
         origin: 'memory',
+        _sortMs: sortMs,
       });
     });
 
-    const optList = activeChat?.phoneKey
-      ? optimisticMessagesByChat[activeChat.phoneKey] || []
-      : [];
-    const optimisticExtras: UnifiedTimelineMessage[] = [];
+    // 4. Optimistic UI sends (kept if failed or until server confirms via id/clientMsgId)
+    const optList = optimisticMessagesByChat[activeChat.phoneKey] || [];
     for (const opt of optList) {
-      const sig = `${opt.direction}|${opt.text.trim().slice(0, 80)}`;
-      // Keep failed optimistic bubbles visible so the operator sees the exact error even if Firestore failed/skipped
-      if (opt.status !== 'failed' && seen.has(sig)) continue;
-      seen.add(sig);
-      optimisticExtras.push(opt);
+      const sortMs = opt.timestampMs || Date.now();
+      if (opt.status !== 'failed') {
+        const existingValues = Array.from(itemsById.values());
+        const normText = opt.text.trim();
+        const confirmed = existingValues.some(
+          (ex) =>
+            (opt.clientMsgId && ex.clientMsgId === opt.clientMsgId) ||
+            ex.id === opt.id ||
+            (ex.direction === opt.direction &&
+              ex.text.trim() === normText &&
+              Math.abs(ex._sortMs - sortMs) < 45000),
+        );
+        if (confirmed) continue;
+      }
+      upsertItem({
+        ...opt,
+        timestampMs: sortMs,
+        _sortMs: sortMs,
+      });
     }
 
-    return [...base, ...memoryExtras, ...optimisticExtras];
-  }, [activeMessages, activeChat?.contactMemory?.recent_turns, activeChat?.phoneKey, optimisticMessagesByChat]);
+    return Array.from(itemsById.values())
+      .sort((a, b) => a._sortMs - b._sortMs)
+      .map(({_sortMs: _ignored, ...msg}) => msg);
+  }, [
+    activeChat,
+    activeChatQueryTarget,
+    bridgeMessagesByChat,
+    activeMessages,
+    optimisticMessagesByChat,
+  ]);
 
   const activeLinkedEvents = useMemo(() => {
     if (!activeChat) return [];
@@ -858,8 +1210,9 @@ export default function App() {
     const channelUsed: 'local' | 'cloud' = useLocalBridge ? 'local' : 'cloud';
     const chatKey = activeChat.phoneKey;
     const optimisticId = `opt_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const nowMs = Date.now();
     const timestamp = formatNowTime();
-    const nowIso = new Date().toISOString();
+    const nowIso = new Date(nowMs).toISOString();
 
     // Immediately show the outgoing message bubble in the thread
     setOptimisticMessagesByChat((prev) => ({
@@ -868,10 +1221,12 @@ export default function App() {
         ...(prev[chatKey] || []),
         {
           id: optimisticId,
+          clientMsgId: optimisticId,
           direction: 'outbound',
           type: 'text',
           text,
           timestamp,
+          timestampMs: nowMs,
           status: 'queued',
           deliveryChannelUsed: channelUsed,
           origin: 'optimistic',
@@ -889,11 +1244,24 @@ export default function App() {
     let usedEndpoint = resolvedBridgeUrl;
 
     if (useLocalBridge) {
-      const bridgeRes = await sendViaLocalBridge(resolvedBridgeUrl, activeChat.phoneKey, text);
+      const bridgeRes = await sendViaLocalBridge(
+        resolvedBridgeUrl,
+        activeChatQueryTarget || activeChat.phoneKey,
+        text,
+        {clientMsgId: optimisticId},
+      );
       sendOk = bridgeRes.ok;
       usedEndpoint = bridgeRes.endpoint;
       modeLabel = bridgeRes.ok ? 'live' : 'preview';
       errorMsg = bridgeRes.error;
+      if (bridgeRes.ok && bridgeRes.message) {
+        const recorded = bridgeRes.message;
+        setBridgeMessagesByChat((prev) => ({
+          ...prev,
+          [chatKey]: mergeBridgeMessageIntoBucket(prev[chatKey], recorded),
+        }));
+        wamid = recorded.waMessageId;
+      }
       if (bridgeRes.ok && !bridgeSnapshot.reachable) {
         void refreshBridge();
       }
@@ -1637,6 +2005,8 @@ export default function App() {
               templates={templates}
               isSending={isSending}
               sendError={sendError}
+              isLoadingHistory={Boolean(activeChat && bridgeHistoryLoadingKey === activeChat.phoneKey)}
+              bridgeStreamConnected={bridgeStreamConnected}
               bridgeReachable={bridgeSnapshot.reachable}
               bridgeIsNoaReady={bridgeSnapshot.isNoaReady}
               bridgeUrlResolved={resolvedBridgeUrl}

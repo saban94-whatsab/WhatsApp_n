@@ -32,6 +32,7 @@ export interface ProductCardPayload {
 
 export interface WhatsAppMessage {
   id: string;
+  clientMsgId?: string;
   wamid?: string;
   direction: MessageDirection;
   type: 'text' | 'template' | 'image';
@@ -45,6 +46,7 @@ export interface WhatsAppMessage {
   productCard?: ProductCardPayload;
   templateName?: string;
   timestamp: string;
+  timestampMs?: number;
   status: MessageDeliveryStatus;
   errorMessage?: string;
   deliveryChannelUsed?: 'local' | 'cloud';

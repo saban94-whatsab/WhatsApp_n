@@ -109,6 +109,49 @@ export interface NoaInquiryDoc {
   source?: 'firestore' | 'bridge';
 }
 
+export interface BridgeChatMessage {
+  id: string;
+  clientMsgId?: string;
+  waMessageId?: string;
+  chatId: string;
+  rawChatId?: string;
+  lid?: string;
+  phoneKey: string;
+  canonicalKey?: string;
+  aliases?: string[];
+  senderName?: string;
+  direction: 'inbound' | 'outbound';
+  type: 'text' | 'template' | 'image';
+  text: string;
+  caption?: string;
+  imageUrl?: string;
+  mediaUrl?: string;
+  base64?: string;
+  mimeType?: string;
+  productCard?: ProductCardPayload;
+  mediaSummary?: string;
+  status: 'queued' | 'sent' | 'delivered' | 'read' | 'failed';
+  channel?: 'local' | 'cloud';
+  timestamp: string;
+  timestampMs: number;
+  createdAt?: string;
+}
+
+export interface BridgeChatSummary {
+  key: string;
+  phoneKey: string;
+  canonicalKey: string;
+  chatId: string;
+  rawChatId?: string;
+  lid?: string;
+  displayName?: string;
+  lastMessagePreview: string;
+  lastDirection: 'inbound' | 'outbound';
+  lastTimestamp: string;
+  lastTimestampMs: number;
+  messageCount: number;
+}
+
 export interface BridgeLiveSnapshot {
   reachable: boolean;
   checkedAt: string;
@@ -119,6 +162,8 @@ export interface BridgeLiveSnapshot {
   contacts: WhatsappContactMemory[];
   inquiries: NoaInquiryDoc[];
   chatMutes: Record<string, boolean>;
+  chatSummaries?: BridgeChatSummary[];
+  recentMessages?: BridgeChatMessage[];
 }
 
 export interface UnifiedChatSummary {

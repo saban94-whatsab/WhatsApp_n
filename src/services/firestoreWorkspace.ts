@@ -14,6 +14,8 @@ import {OperationType, db, handleFirestoreError} from '../firebase';
 import {sanitizeFirestorePayload} from './firestoreSanitizer';
 import {NoaMediaItem, NoaMenuConfig, NoaRoutingConfig} from '../types/noaServer';
 import {
+  BridgeChatMessage,
+  BridgeChatSummary,
   BridgeLiveSnapshot,
   CalendarEventDoc,
   CalendarEventStatus,
@@ -64,12 +66,56 @@ export function normalizePhoneKey(raw: string): string {
 export function formatDisplayPhone(phoneKeyOrRaw: string): string {
   const raw = String(phoneKeyOrRaw || '').trim();
   if (!raw) return '';
-  if (raw.startsWith('lid_')) return `@lid:${raw.slice(4, 14)}`;
+  if (raw.toLowerCase().endsWith('@lid')) return raw;
+  if (raw.toLowerCase().startsWith('lid_')) return `${raw.slice(4)}@lid`;
   const digits = normalizePhoneKey(raw);
   if (digits.startsWith('972') && digits.length === 12) {
     return `0${digits.slice(3, 5)}-${digits.slice(5, 8)}-${digits.slice(8)}`;
   }
   return digits ? `+${digits}` : raw;
+}
+
+export function toWhatsAppChatJid(keyOrJid: string): string {
+  const raw = String(keyOrJid || '').trim();
+  if (!raw) return '';
+  if (raw.includes('@g.us') || raw.toLowerCase().endsWith('@lid') || raw.toLowerCase().endsWith('@c.us')) {
+    return raw;
+  }
+  if (raw.toLowerCase().startsWith('lid_')) {
+    const cleaned = raw.slice(4).replace(/[^a-zA-Z0-9_-]/g, '');
+    return cleaned ? `${cleaned}@lid` : '';
+  }
+  const pk = normalizePhoneKey(raw);
+  if (!pk) return raw;
+  if (pk.startsWith('lid_')) return `${pk.slice(4)}@lid`;
+  return `${pk}@c.us`;
+}
+
+export function collectChatIdentifierKeys(inputs: Array<string | undefined | null>): string[] {
+  const out = new Set<string>();
+  for (const item of inputs) {
+    const raw = String(item || '').trim();
+    if (!raw) continue;
+    out.add(raw);
+    const norm = normalizePhoneKey(raw);
+    if (norm) out.add(norm);
+    const jid = toWhatsAppChatJid(raw);
+    if (jid) out.add(jid);
+    if (raw.toLowerCase().endsWith('@lid')) {
+      const stripped = raw.replace(/@lid$/i, '').trim();
+      if (stripped) {
+        out.add(stripped);
+        out.add(`lid_${stripped}`);
+      }
+    } else if (raw.toLowerCase().startsWith('lid_')) {
+      const stripped = raw.slice(4).trim();
+      if (stripped) {
+        out.add(stripped);
+        out.add(`${stripped}@lid`);
+      }
+    }
+  }
+  return Array.from(out).filter(Boolean);
 }
 
 export function isGroupIdentifier(raw: string): boolean {
@@ -829,6 +875,35 @@ export async function fetchLocalBridgeSnapshot(
           source: 'bridge',
         }));
 
+      const rawChatSummaries = Array.isArray(data.chatSummaries) ? data.chatSummaries : [];
+      const chatSummaries: BridgeChatSummary[] = rawChatSummaries
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .map((s): BridgeChatSummary => {
+          const phoneKey = normalizePhoneKey(String(s.phoneKey || s.canonicalKey || s.chatId || s.key || ''));
+          const lastDirection: 'inbound' | 'outbound' =
+            s.lastDirection === 'outbound' ? 'outbound' : 'inbound';
+          return {
+            key: phoneKey || String(s.key || ''),
+            phoneKey: phoneKey || String(s.phoneKey || ''),
+            canonicalKey: String(s.canonicalKey || phoneKey || ''),
+            chatId: String(s.chatId || toWhatsAppChatJid(phoneKey)),
+            rawChatId: s.rawChatId ? String(s.rawChatId) : undefined,
+            lid: s.lid ? String(s.lid) : undefined,
+            displayName: s.displayName ? String(s.displayName) : undefined,
+            lastMessagePreview: String(s.lastMessagePreview || ''),
+            lastDirection,
+            lastTimestamp: String(s.lastTimestamp || ''),
+            lastTimestampMs: Number(s.lastTimestampMs || 0),
+            messageCount: Number(s.messageCount || 0),
+          };
+        })
+        .filter((s) => (s.phoneKey || s.chatId) && !isGroupIdentifier(s.chatId));
+
+      const rawRecentMessages = Array.isArray(data.recentMessages) ? data.recentMessages : [];
+      const recentMessages: BridgeChatMessage[] = rawRecentMessages
+        .map((m) => normalizeBridgeChatMessage(m))
+        .filter((m): m is BridgeChatMessage => Boolean(m));
+
       return {
         reachable: true,
         checkedAt,
@@ -841,6 +916,8 @@ export async function fetchLocalBridgeSnapshot(
           data.chatMutes && typeof data.chatMutes === 'object'
             ? (data.chatMutes as Record<string, boolean>)
             : {},
+        chatSummaries,
+        recentMessages,
       };
     }
 
@@ -901,12 +978,267 @@ export async function fetchLocalBridgeSnapshot(
   }
 }
 
+function normalizeBridgeChatMessage(raw: unknown): BridgeChatMessage | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const id = String(r.id || '').trim();
+  const chatId = String(r.chatId || r.rawChatId || r.lid || r.phoneKey || '').trim();
+  if (!id || !chatId || isGroupIdentifier(chatId)) return null;
+
+  const timestampMs = Number.isFinite(Number(r.timestampMs))
+    ? Number(r.timestampMs)
+    : toMillis(r.createdAt) || Date.now();
+  const direction: 'inbound' | 'outbound' =
+    r.direction === 'outbound' ? 'outbound' : 'inbound';
+  const phoneKey =
+    normalizePhoneKey(String(r.phoneKey || r.canonicalKey || chatId)) ||
+    String(r.phoneKey || chatId);
+  const type =
+    r.type === 'image' ? 'image' : r.type === 'template' ? 'template' : 'text';
+  const rawStatus = String(r.status || '');
+  const status: BridgeChatMessage['status'] =
+    rawStatus === 'queued' ||
+    rawStatus === 'sent' ||
+    rawStatus === 'delivered' ||
+    rawStatus === 'read' ||
+    rawStatus === 'failed'
+      ? rawStatus
+      : direction === 'outbound'
+        ? 'sent'
+        : 'read';
+
+  const text = String(r.text || r.caption || '').trim();
+  const caption = r.caption ? String(r.caption).trim() : undefined;
+  if (!text && !caption && !r.imageUrl && !r.mediaUrl && !r.productCard && !r.mediaSummary) {
+    return null;
+  }
+
+  return {
+    id,
+    clientMsgId: r.clientMsgId ? String(r.clientMsgId) : undefined,
+    waMessageId: r.waMessageId ? String(r.waMessageId) : undefined,
+    chatId,
+    rawChatId: r.rawChatId ? String(r.rawChatId) : undefined,
+    lid: r.lid ? String(r.lid) : undefined,
+    phoneKey,
+    canonicalKey: r.canonicalKey ? String(r.canonicalKey) : undefined,
+    aliases: Array.isArray(r.aliases) ? r.aliases.map((a) => String(a)) : undefined,
+    senderName: r.senderName ? String(r.senderName) : undefined,
+    direction,
+    type,
+    text: text || caption || '',
+    caption,
+    imageUrl: r.imageUrl ? String(r.imageUrl) : undefined,
+    mediaUrl: r.mediaUrl ? String(r.mediaUrl) : undefined,
+    base64: r.base64 ? String(r.base64) : undefined,
+    mimeType: r.mimeType ? String(r.mimeType) : undefined,
+    productCard:
+      r.productCard && typeof r.productCard === 'object'
+        ? (r.productCard as BridgeChatMessage['productCard'])
+        : undefined,
+    mediaSummary: r.mediaSummary ? String(r.mediaSummary) : undefined,
+    status,
+    channel: r.channel === 'cloud' ? 'cloud' : 'local',
+    timestamp:
+      String(r.timestamp || '').trim() ||
+      new Date(timestampMs).toLocaleTimeString('he-IL', {hour: '2-digit', minute: '2-digit'}),
+    timestampMs,
+    createdAt: r.createdAt ? String(r.createdAt) : undefined,
+  };
+}
+
+export async function fetchBridgeChatHistory(
+  bridgeUrl: string | undefined,
+  chatKeyOrId: string,
+  limit = 250,
+  externalSignal?: AbortSignal,
+): Promise<{ok: boolean; messages: BridgeChatMessage[]; chatId?: string; error?: string}> {
+  const trimmed = resolveLocalBridgeUrl(bridgeUrl);
+  const queryChatId = toWhatsAppChatJid(chatKeyOrId) || chatKeyOrId;
+  if (!trimmed || !queryChatId || isGroupIdentifier(queryChatId)) {
+    return {ok: false, messages: []};
+  }
+  if (isHttpsPageTargetingHttpLocal(trimmed)) {
+    return {ok: false, messages: [], error: 'https_to_http_blocked'};
+  }
+
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, {once: true});
+  }
+  const timeout = setTimeout(() => controller.abort(), 5000);
+
+  try {
+    const res = await fetch(
+      `${trimmed}/api/messages/history?chatId=${encodeURIComponent(queryChatId)}&limit=${encodeURIComponent(String(limit))}`,
+      {
+        signal: controller.signal,
+        headers: buildBridgeHeaders(trimmed, false),
+        cache: 'no-store',
+      },
+    );
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) {
+      return {ok: false, messages: [], error: `HTTP ${res.status}`};
+    }
+    const payload = (await res.json()) as {
+      ok?: boolean;
+      chatId?: string;
+      messages?: unknown[];
+    };
+    const messages = Array.isArray(payload.messages)
+      ? payload.messages
+          .map((m) => normalizeBridgeChatMessage(m))
+          .filter((m): m is BridgeChatMessage => Boolean(m))
+      : [];
+    return {
+      ok: Boolean(payload.ok),
+      chatId: payload.chatId || queryChatId,
+      messages,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      messages: [],
+      error: err instanceof Error ? err.message : 'history_fetch_failed',
+    };
+  } finally {
+    clearTimeout(timeout);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+export function subscribeBridgeMessageStream(
+  bridgeUrl: string | undefined,
+  callbacks: {
+    onMessage: (message: BridgeChatMessage) => void;
+    onConnectionChange?: (connected: boolean) => void;
+  },
+): () => void {
+  const trimmed = resolveLocalBridgeUrl(bridgeUrl);
+  if (!trimmed || isHttpsPageTargetingHttpLocal(trimmed)) {
+    callbacks.onConnectionChange?.(false);
+    return () => {};
+  }
+
+  let closed = false;
+  let activeController: AbortController | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectDelayMs = 1500;
+  let lastSeenMs = 0;
+
+  const connect = async () => {
+    if (closed) return;
+    activeController = new AbortController();
+    const qs = lastSeenMs > 0 ? `?sinceMs=${encodeURIComponent(String(lastSeenMs))}` : '';
+    const streamUrl = `${trimmed}/api/messages/stream${qs}`;
+
+    try {
+      const headers = buildBridgeHeaders(trimmed, false);
+      headers.Accept = 'text/event-stream';
+
+      const res = await fetch(streamUrl, {
+        method: 'GET',
+        headers,
+        signal: activeController.signal,
+        cache: 'no-store',
+      });
+
+      const ct = String(res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || !ct.includes('text/event-stream') || !res.body) {
+        throw new Error(`SSE HTTP ${res.status}`);
+      }
+
+      callbacks.onConnectionChange?.(true);
+      reconnectDelayMs = 1500;
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (!closed) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        buffer += decoder.decode(value, {stream: true}).replace(/\r\n/g, '\n');
+
+        let sepIndex = buffer.indexOf('\n\n');
+        while (sepIndex >= 0) {
+          const rawEvent = buffer.slice(0, sepIndex);
+          buffer = buffer.slice(sepIndex + 2);
+          sepIndex = buffer.indexOf('\n\n');
+
+          if (!rawEvent.trim() || rawEvent.trim().startsWith(':')) continue;
+          let eventType = 'message';
+          const dataLines: string[] = [];
+          for (const line of rawEvent.split('\n')) {
+            if (line.startsWith('event:')) {
+              eventType = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (eventType === 'message' && dataLines.length > 0) {
+            try {
+              const parsed = JSON.parse(dataLines.join('\n'));
+              const normalized = normalizeBridgeChatMessage(parsed);
+              if (normalized) {
+                if (normalized.timestampMs > lastSeenMs) {
+                  lastSeenMs = normalized.timestampMs;
+                }
+                callbacks.onMessage(normalized);
+              }
+            } catch {
+              // Ignore malformed JSON chunk
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall through to reconnect
+    }
+
+    callbacks.onConnectionChange?.(false);
+    if (!closed) {
+      const waitMs = reconnectDelayMs;
+      reconnectDelayMs = Math.min(10000, Math.round(reconnectDelayMs * 1.6));
+      retryTimer = setTimeout(() => {
+        void connect();
+      }, waitMs);
+    }
+  };
+
+  void connect();
+
+  return () => {
+    closed = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    activeController?.abort();
+    callbacks.onConnectionChange?.(false);
+  };
+}
+
 export async function sendViaLocalBridge(
   bridgeUrl: string | undefined,
   phoneKey: string,
   text: string,
-  options?: {imageUrl?: string; caption?: string; productLabel?: string},
-): Promise<{ok: boolean; endpoint: string; sentAsImage?: boolean; error?: string}> {
+  options?: {
+    imageUrl?: string;
+    caption?: string;
+    productLabel?: string;
+    clientMsgId?: string;
+  },
+): Promise<{
+  ok: boolean;
+  endpoint: string;
+  sentAsImage?: boolean;
+  message?: BridgeChatMessage | null;
+  error?: string;
+}> {
   const trimmed = resolveLocalBridgeUrl(bridgeUrl);
   const endpoint = `${trimmed}/api/send`;
   if (!trimmed) return {ok: false, endpoint, error: 'לא הוגדרה כתובת שרת מקומי'};
@@ -914,9 +1246,7 @@ export async function sendViaLocalBridge(
     return {ok: false, endpoint, error: 'חסימת בטיחות: שליחה לקבוצות חסומה הרמטית'};
   }
 
-  const jid = phoneKey.startsWith('lid_')
-    ? `${phoneKey.slice(4)}@lid`
-    : `${normalizePhoneKey(phoneKey)}@c.us`;
+  const jid = toWhatsAppChatJid(phoneKey);
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 9000);
@@ -927,6 +1257,7 @@ export async function sendViaLocalBridge(
       body: JSON.stringify({
         jid,
         text,
+        ...(options?.clientMsgId ? {clientMsgId: options.clientMsgId} : {}),
         ...(options?.imageUrl ? {imageUrl: options.imageUrl, caption: options.caption || text} : {}),
         ...(options?.productLabel ? {productLabel: options.productLabel} : {}),
       }),
@@ -943,6 +1274,7 @@ export async function sendViaLocalBridge(
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       sentAsImage?: boolean;
+      message?: unknown;
       error?: string;
     };
     if (!res.ok || !data.ok) {
@@ -954,7 +1286,12 @@ export async function sendViaLocalBridge(
           : `השרת המקומי (${endpoint}) החזיר שגיאה HTTP ${res.status}`,
       };
     }
-    return {ok: true, endpoint, sentAsImage: Boolean(data.sentAsImage)};
+    return {
+      ok: true,
+      endpoint,
+      sentAsImage: Boolean(data.sentAsImage),
+      message: data.message ? normalizeBridgeChatMessage(data.message) : null,
+    };
   } catch (err) {
     const isTimeout = err instanceof Error && err.name === 'AbortError';
     const rawDetail = err instanceof Error ? err.message : 'שגיאת רשת';

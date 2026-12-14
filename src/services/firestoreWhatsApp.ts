@@ -136,6 +136,7 @@ export function subscribeConversationMessages(
                 ? data.templateName
                 : undefined,
             timestamp: String(data.timestampLabel || ''),
+            timestampMs: toMillis(data.createdAt) || undefined,
             status: (data.status as MessageDeliveryStatus) || 'sent',
             errorMessage:
               typeof data.errorMessage === 'string' && data.errorMessage
