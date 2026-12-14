@@ -2,6 +2,7 @@ import {
   Activity,
   Bot,
   ContactRound,
+  MessageSquare,
   RefreshCw,
   Users,
 } from 'lucide-react';
@@ -21,7 +22,8 @@ const NAV_ITEMS: Array<{
   Icon: React.ComponentType<{className?: string; 'aria-hidden'?: boolean}>;
 }> = [
   {id: 'contacts', label: 'אנשי קשר', Icon: Users},
-  {id: 'card', label: 'כרטיס ידע', Icon: ContactRound},
+  {id: 'rami_room', label: 'חדר ראמי', Icon: MessageSquare},
+  {id: 'card', label: 'כרטיס', Icon: ContactRound},
   {id: 'simulator', label: 'סימולטור', Icon: Bot},
   {id: 'knowledge', label: 'מרכז ידע', Icon: Activity},
   {id: 'sync', label: 'סנכרון', Icon: RefreshCw},
@@ -38,7 +40,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
       aria-label="ניווט ראשי במובייל"
       className="fixed inset-x-0 bottom-0 z-40 border-t border-[#CBD5E1] bg-white pb-[env(safe-area-inset-bottom)]"
     >
-      <div className="mx-auto grid max-w-xl grid-cols-5">
+      <div className="mx-auto grid max-w-xl grid-cols-6">
         {NAV_ITEMS.map(({id, label, Icon}) => {
           const active = activeScreen === id;
           const showPendingDot = id === 'sync' && (pendingCount > 0 || !isOnline);
@@ -51,7 +53,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
                 e.stopPropagation();
                 onSelectScreen(id);
               }}
-              className={`relative flex min-h-14 flex-col items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-semibold transition-colors ${
+              className={`relative flex min-h-14 flex-col items-center justify-center gap-1 px-0.5 py-1.5 text-[10px] font-semibold transition-colors ${
                 active
                   ? 'text-[#075E54]'
                   : 'text-[#475569] hover:text-[#0F172A]'
@@ -61,7 +63,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
               {active && (
                 <span
                   aria-hidden="true"
-                  className="absolute top-0 h-0.5 w-10 rounded-full bg-[#075E54]"
+                  className="absolute top-0 h-0.5 w-8 rounded-full bg-[#075E54]"
                 />
               )}
               <span className="relative inline-flex items-center justify-center">

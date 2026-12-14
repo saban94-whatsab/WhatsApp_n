@@ -13,12 +13,15 @@ import {OfflineIndicator} from './components/OfflineIndicator';
 import {OrderMonitorIngestInput} from './components/OrderMonitoringPanel';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {RamiCalendarView} from './components/RamiCalendarView';
+import {RamiWorkspaceChatView} from './components/RamiWorkspaceChatView';
 import {TemplatesView} from './components/TemplatesView';
 import {NoaKnowledgeHubApp} from './components/knowledgeHub/NoaKnowledgeHubApp';
 import {APPROVED_TEMPLATES} from './data/initialData';
 import {DEFAULT_NOA_SERVER_CONFIG} from './data/noaServerDefaults';
 import {auth} from './firebase';
 import {upsertContactKnowledgeItemInFirestore} from './services/firestoreKnowledgeHub';
+import {playNoaAlertSound} from './services/noaAudioService';
+import {getAllLocalKnowledgeItems} from './services/offlineSyncEngine';
 import {
   PRIMARY_NOA_CONFIG_ID,
   saveNoaServerConfig,
@@ -121,7 +124,7 @@ import {
   WhatsAppTemplate,
 } from './types/whatsapp';
 
-type ActiveTab = 'inbox' | 'inquiries' | 'calendar' | 'studio' | 'settings';
+type ActiveTab = 'inbox' | 'rami_room' | 'inquiries' | 'calendar' | 'studio' | 'settings';
 
 function formatNowTime(): string {
   const now = new Date();
@@ -240,6 +243,10 @@ export default function App() {
   const [chatFilter, setChatFilter] = useState<UnifiedChatFilter>('all');
   const [mobileShowThread, setMobileShowThread] = useState(false);
   const [mobileDetailsOpen, setMobileDetailsOpen] = useState(false);
+  const [ramiInitialContactKey, setRamiInitialContactKey] = useState<string | null>(null);
+  const [studioKnowledgeItems, setStudioKnowledgeItems] = useState<
+    import('./types/knowledgeHub').ContactKnowledgeItemDoc[]
+  >([]);
   const [isSending, setIsSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [newConvOpen, setNewConvOpen] = useState(false);
@@ -306,6 +313,7 @@ export default function App() {
   useEffect(() => {
     void refreshHealth();
     void refreshTemplates();
+    void getAllLocalKnowledgeItems().then(setStudioKnowledgeItems).catch(() => {});
   }, []);
 
   const uid = user?.uid || null;
@@ -901,9 +909,17 @@ export default function App() {
             },
           };
         });
+
+        if (
+          msg.direction === 'inbound' &&
+          !isHarelContactKey(bucketKey, noaConfig.routingConfig) &&
+          !bridgeSnapshot.chatMutes[bucketKey]
+        ) {
+          void playNoaAlertSound();
+        }
       },
     });
-  }, [authReady, uid, resolvedBridgeUrl]);
+  }, [authReady, uid, resolvedBridgeUrl, noaConfig.routingConfig, bridgeSnapshot.chatMutes]);
 
   // Fetch full conversation history from local server whenever activeChat changes or bridge reconnects
   const activeChatQueryTarget = useMemo(() => {
@@ -1591,6 +1607,15 @@ export default function App() {
         onMatchUnrecognizedItem={handleMatchOrderUnrecognizedItem}
         onRecordComaxOrder={handleRecordComaxOrderNumber}
         onOpenOrderInquiry={handleOpenOrderMonitorInquiry}
+        onCreateRamiTask={async (input) => {
+          const res = await handleCreateSyncedTask(input);
+          return {
+            task: res.task,
+            savedToCalendar: res.savedToCalendar,
+            bridgeOk: res.dispatch.ok,
+          };
+        }}
+        onRefreshBridge={() => void refreshBridge(resolvedBridgeUrl)}
         onOpenLegacyWorkspace={() => setWorkspaceMode('legacy_studio')}
       />
     );
@@ -2317,6 +2342,7 @@ export default function App() {
           {(
             [
               {id: 'inbox', label: 'ווטסאפ נועה'},
+              {id: 'rami_room', label: 'חדר ראמי'},
               {
                 id: 'inquiries',
                 label: openInquiriesBadge > 0 ? `פניות ומשימות (${openInquiriesBadge})` : 'פניות ומשימות',
@@ -2381,6 +2407,7 @@ export default function App() {
         {(
           [
             {id: 'inbox', label: 'ווטסאפ'},
+            {id: 'rami_room', label: 'חדר ראמי'},
             {id: 'inquiries', label: 'פניות'},
             {id: 'calendar', label: 'יומן ראמי'},
             {id: 'studio', label: 'שרת נועה'},
@@ -2543,10 +2570,47 @@ export default function App() {
             }}
             onSelectEvent={(ev) => setHighlightedEvent(ev)}
             onSimulateInbound={activeChat?.conversationId ? handleSimulateInbound : undefined}
+            onOpenRamiRoom={(pk) => {
+              setRamiInitialContactKey(pk);
+              setActiveTab('rami_room');
+            }}
             mobileOpen={mobileDetailsOpen}
             onCloseMobile={() => setMobileDetailsOpen(false)}
           />
         </main>
+      ) : activeTab === 'rami_room' ? (
+        <RamiWorkspaceChatView
+          uid={uid!}
+          contacts={Array.from(contactMemoryByPhoneKey.values())}
+          knowledgeItems={studioKnowledgeItems}
+          inquiries={mergedInquiries}
+          orderMonitors={mergedOrderMonitors}
+          noaConfig={noaConfig}
+          bridgeUrl={resolvedBridgeUrl}
+          bridgeReachable={bridgeSnapshot.reachable}
+          bridgeStreamConnected={bridgeStreamConnected}
+          isMobileHub={false}
+          initialContactPhoneKey={ramiInitialContactKey}
+          onConsumeInitialContext={() => setRamiInitialContactKey(null)}
+          onCreateTask={async (input) => {
+            const res = await handleCreateSyncedTask(input);
+            return {
+              task: res.task,
+              savedToCalendar: res.savedToCalendar,
+              bridgeOk: res.dispatch.ok,
+            };
+          }}
+          onOpenContactCard={(pk) => {
+            void openChatByPhoneKey(pk);
+          }}
+          onKnowledgeInjected={(_updatedContact, item) => {
+            setStudioKnowledgeItems((prev) => [
+              item,
+              ...prev.filter((k) => k.id !== item.id),
+            ]);
+          }}
+          onRefreshBridge={() => void refreshBridge(resolvedBridgeUrl)}
+        />
       ) : activeTab === 'inquiries' ? (
         <LiveInquiriesTasksView
           inquiries={mergedInquiries}

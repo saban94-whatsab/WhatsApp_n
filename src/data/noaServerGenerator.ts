@@ -6621,6 +6621,120 @@ app.post('/api/contacts/:key', async (req, res) => {
   return res.json({ ok: true, phoneKey: saved.phoneKey, contact: saved });
 });
 
+app.post('/api/knowledge/inject', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawKey = String(body.phoneKey || body.chatId || '').trim();
+    const phoneKey = resolveCanonicalKeyFromAliases([rawKey]) || normalizeContactPhoneKey(rawKey);
+    if (!phoneKey) return res.status(400).json({ ok: false, error: 'invalid_phone_key' });
+
+    const title = String(body.title || '').trim();
+    const content = String(body.content || '').trim();
+    if (!title && !content) {
+      return res.status(400).json({ ok: false, error: 'missing_knowledge_content' });
+    }
+
+    const scope = body.scope === 'personal' ? 'personal' : 'business';
+    const category = String(body.category || 'general').trim();
+    const site = String(body.site || '').trim();
+    const customerNo = String(body.customerNo || '').trim();
+    const displayName = String(body.displayName || '').trim();
+    const nowIso = new Date().toISOString();
+    const localTimeIL = formatIsraelTimestampFull(Date.now());
+
+    const existing = readContactMemoryDisk(phoneKey) || createEmptyContactMemory(phoneKey, [rawKey]);
+    const patch = {
+      phoneKey,
+      identity: {
+        ...(displayName ? { displayName } : {}),
+      },
+      business_context:
+        scope === 'business'
+          ? {
+              ...(customerNo ? { customerNo } : {}),
+              ...(site
+                ? {
+                    sites: Array.from(
+                      new Set([...(existing.business_context?.sites || []), site].filter(Boolean))
+                    ).slice(0, 30),
+                  }
+                : {}),
+              ...(content
+                ? {
+                    openOrdersSummary: [
+                      \`[\${title || 'עדכון ידע'} · \${localTimeIL}] \${content}\`,
+                      existing.business_context?.openOrdersSummary || '',
+                    ]
+                      .filter(Boolean)
+                      .join(' | ')
+                      .slice(0, 1450),
+                  }
+                : {}),
+            }
+          : undefined,
+      personal_context:
+        scope === 'personal'
+          ? {
+              ...(category === 'tone_rule'
+                ? {
+                    toneRules: [content, existing.personal_context?.toneRules || '']
+                      .filter(Boolean)
+                      .join(' · ')
+                      .slice(0, 580),
+                  }
+                : {
+                    preferences: [content, existing.personal_context?.preferences || '']
+                      .filter(Boolean)
+                      .join(' · ')
+                      .slice(0, 980),
+                  }),
+              lastPersonalNoteAt: nowIso,
+            }
+          : undefined,
+      recent_turns: [
+        ...(existing.recent_turns || []).slice(-28),
+        {
+          role: 'assistant',
+          text: \`הוזרק כלל ידע (\${title || category}): \${content}\`.slice(0, 1100),
+          timestamp: nowIso,
+        },
+      ],
+    };
+
+    const merged = mergeContactMemoryDocs(existing, patch, phoneKey);
+    const savedContact = saveContactMemory(merged, { syncCloud: true });
+
+    let semanticRecord = null;
+    if (typeof semanticMemoryStore !== 'undefined' && semanticMemoryStore?.saveConversation) {
+      semanticRecord = await semanticMemoryStore.saveConversation({
+        chatId: phoneKey,
+        senderName: savedContact.identity?.displayName || displayName || phoneKey,
+        role: 'assistant',
+        text: \`[כלל ידע קבוע: \${title || category}] \${content}\`,
+        replyText: content,
+        category: scope,
+        metadata: {
+          source: String(body.source || 'rami_workspace'),
+          knowledgeCategory: category,
+          site,
+          customerNo,
+          localTimeIL,
+        },
+      });
+    }
+
+    return res.json({
+      ok: true,
+      phoneKey: savedContact.phoneKey,
+      semanticId: semanticRecord?.id || null,
+      localTimeIL,
+      contact: savedContact,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'knowledge_inject_failed' });
+  }
+});
+
 app.post('/api/mute', (req, res) => {
   const nextMuted = Boolean(req.body?.allMuted);
   agentState.allMuted = nextMuted;

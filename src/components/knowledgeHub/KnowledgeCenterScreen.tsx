@@ -1,4 +1,4 @@
-import {Bell, BellRing, CheckCircle2, Database, RefreshCw, Send, ShieldCheck, Smartphone, Wrench} from 'lucide-react';
+import {Bell, BellRing, CheckCircle2, Database, MessageSquare, RefreshCw, Send, ShieldCheck, Smartphone, Wrench} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {
   ContactKnowledgeItemDoc,
@@ -49,6 +49,7 @@ interface KnowledgeCenterScreenProps {
   onActivateOwnerChannel?: () => Promise<boolean>;
   onSendDailyReportNow?: (reportText: string) => Promise<{ok: boolean; message: string}>;
   onOpenLegacyStudio?: () => void;
+  onOpenRamiRoom?: () => void;
 }
 
 export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
@@ -70,6 +71,7 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
   onActivateOwnerChannel,
   onSendDailyReportNow,
   onOpenLegacyStudio,
+  onOpenRamiRoom,
 }) => {
   const [subView, setSubView] = useState<'orders' | 'reports'>('orders');
   const [catalogTesting, setCatalogTesting] = useState(false);
@@ -224,11 +226,23 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
 
   return (
     <div className="mx-auto flex w-full max-w-xl flex-col gap-3 px-3 pb-24 pt-3">
-      <div>
-        <h1 className="text-lg font-bold text-[#0F172A]">מרכז ידע ובקרה</h1>
-        <p className="text-xs text-[#475569]">
-          ניטור הזמנות וקומקס, מדדי ביצועים בזמן אמת ומאגרי הנתונים של נועה
-        </p>
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <h1 className="text-lg font-bold text-[#0F172A]">מרכז ידע ובקרה · ידע מורחב</h1>
+          <p className="text-xs text-[#475569]">
+            ניטור הזמנות וקומקס, מדדי ביצועים בזמן אמת ומאגרי הנתונים של נועה
+          </p>
+        </div>
+        {onOpenRamiRoom && (
+          <button
+            type="button"
+            onClick={onOpenRamiRoom}
+            className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl bg-[#075E54] px-3 py-2 text-xs font-bold text-white hover:bg-[#064e46] whitespace-nowrap"
+          >
+            <MessageSquare className="h-4 w-4" aria-hidden="true" />
+            <span>חדר ראמי</span>
+          </button>
+        )}
       </div>
 
       {/* Segmented Switcher: Order Monitoring & Comax vs Reports/Metrics */}

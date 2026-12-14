@@ -18,6 +18,7 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'sounds/noa_alert.mp3',
         ],
         manifest: {
           id: '/',
@@ -37,6 +38,12 @@ export default defineConfig(() => {
               name: 'אנשי קשר',
               short_name: 'אנשי קשר',
               url: '/?screen=contacts',
+              icons: [{src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+            {
+              name: 'חדר עבודה ראמי',
+              short_name: 'חדר ראמי',
+              url: '/?screen=rami_room',
               icons: [{src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
             },
             {
@@ -69,7 +76,7 @@ export default defineConfig(() => {
         },
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mp3}'],
           globIgnores: ['OneSignalSDKWorker.js', 'OneSignalSDK*.js', 'push/**'],
           navigateFallbackDenylist: [/^\/api\//, /^\/OneSignalSDK/, /^\/push\//],
           runtimeCaching: [

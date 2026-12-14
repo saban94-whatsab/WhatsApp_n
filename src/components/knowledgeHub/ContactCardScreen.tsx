@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   CloudOff,
   Lock,
+  MessageSquare,
   Pin,
   Plus,
   RefreshCw,
@@ -46,6 +47,7 @@ interface ContactCardScreenProps {
   onSaveKnowledgeItem: (item: ContactKnowledgeItemDoc) => Promise<boolean>;
   onDeleteKnowledgeItem: (itemId: string) => Promise<boolean>;
   onOpenInSimulator: () => void;
+  onOpenInRamiRoom?: (phoneKey: string) => void;
   onApproveOrderMonitor?: (monitor: OrderMonitorDoc) => Promise<void>;
   onRecordComaxOrder?: (monitor: OrderMonitorDoc, comaxOrderNumber: string) => Promise<void>;
   onOpenOrderInquiry?: (monitor: OrderMonitorDoc) => Promise<void>;
@@ -101,6 +103,7 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
   onSaveKnowledgeItem,
   onDeleteKnowledgeItem,
   onOpenInSimulator,
+  onOpenInRamiRoom,
   onApproveOrderMonitor,
   onRecordComaxOrder,
   onOpenOrderInquiry,
@@ -795,6 +798,21 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
               <Plus className="h-4 w-4" aria-hidden="true" />
               <span>{isSavingRule ? 'שומר במכשיר ובענן...' : 'הוסף לידע הקבוע'}</span>
             </button>
+
+            {onOpenInRamiRoom && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onOpenInRamiRoom(draft.phoneKey);
+                }}
+                className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-[#075E54] bg-white px-4 py-2 text-xs font-bold text-[#075E54] hover:bg-emerald-50"
+              >
+                <MessageSquare className="h-4 w-4" aria-hidden="true" />
+                <span>פתח בחדר עבודה ראמי (עדכון/שאילתת ידע מורחבת)</span>
+              </button>
+            )}
           </div>
 
           {/* Existing Knowledge Items */}
@@ -869,6 +887,21 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
             <Bot className="h-4 w-4" aria-hidden="true" />
             <span>בדוק איש קשר בסימולטור</span>
           </button>
+
+          {onOpenInRamiRoom && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onOpenInRamiRoom(draft.phoneKey);
+              }}
+              className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-[#075E54] bg-emerald-50 px-4 py-3 text-sm font-bold text-[#075E54] hover:bg-emerald-100"
+            >
+              <MessageSquare className="h-4 w-4" aria-hidden="true" />
+              <span>נהל בחדר עבודה ראמי</span>
+            </button>
+          )}
 
           <button
             type="button"

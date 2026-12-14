@@ -1,5 +1,6 @@
 export type KnowledgeHubScreenId =
   | 'contacts'
+  | 'rami_room'
   | 'card'
   | 'simulator'
   | 'knowledge'

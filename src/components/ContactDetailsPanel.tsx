@@ -47,6 +47,7 @@ interface ContactDetailsPanelProps {
   }) => Promise<void>;
   onSelectEvent: (ev: CalendarEventDoc) => void;
   onSimulateInbound?: (text: string) => Promise<void>;
+  onOpenRamiRoom?: (phoneKey: string) => void;
   onEditingStateChange?: (isEditing: boolean) => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -74,6 +75,7 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
   onQuickScheduleMeeting,
   onSelectEvent,
   onSimulateInbound,
+  onOpenRamiRoom,
   onEditingStateChange,
   mobileOpen,
   onCloseMobile,
@@ -585,6 +587,19 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
             <Save className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
             <span>{savingMemory ? 'שומר...' : 'שמור זיכרון'}</span>
           </button>
+          {onOpenRamiRoom && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onOpenRamiRoom(chat.phoneKey);
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+            >
+              <span>פתח בחדר ראמי (ידע מורחב)</span>
+            </button>
+          )}
         </div>
       </div>
 

@@ -58,6 +58,7 @@ import {KnowledgeCenterScreen} from './KnowledgeCenterScreen';
 import {SimulatorScreen} from './SimulatorScreen';
 import {SyncStatusScreen} from './SyncStatusScreen';
 import {UnsavedGuardSheet} from './UnsavedGuardSheet';
+import {RamiWorkspaceChatView} from '../RamiWorkspaceChatView';
 
 interface NoaKnowledgeHubAppProps {
   user: User;
@@ -79,6 +80,12 @@ interface NoaKnowledgeHubAppProps {
   ) => Promise<void>;
   onRecordComaxOrder: (monitor: OrderMonitorDoc, comaxOrderNumber: string) => Promise<void>;
   onOpenOrderInquiry: (monitor: OrderMonitorDoc) => Promise<void>;
+  onCreateRamiTask?: (input: {
+    title: string;
+    kind: 'work' | 'private';
+    place?: string;
+  }) => Promise<{task: import('../../types/noaServer').NoaTaskItem; savedToCalendar: boolean; bridgeOk: boolean}>;
+  onRefreshBridge?: () => void;
   onOpenLegacyWorkspace: () => void;
 }
 
@@ -92,6 +99,7 @@ function readInitialScreen(): KnowledgeHubScreenId {
   const param = new URLSearchParams(window.location.search).get('screen');
   if (
     param === 'contacts' ||
+    param === 'rami_room' ||
     param === 'card' ||
     param === 'simulator' ||
     param === 'knowledge' ||
@@ -117,6 +125,8 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
   onMatchUnrecognizedItem,
   onRecordComaxOrder,
   onOpenOrderInquiry,
+  onCreateRamiTask,
+  onRefreshBridge,
   onOpenLegacyWorkspace,
 }) => {
   const uid = user.uid;
@@ -124,6 +134,7 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
   const [activeScreen, setActiveScreen] = useState<KnowledgeHubScreenId>(readInitialScreen);
   const [activeCardTab, setActiveCardTab] = useState<ContactCardTabId>('identity');
   const [selectedPhoneKey, setSelectedPhoneKey] = useState<string>('');
+  const [ramiInitialContactKey, setRamiInitialContactKey] = useState<string | null>(null);
 
   const [localContacts, setLocalContacts] = useState<WhatsappContactMemory[]>([]);
   const [cloudKnowledge, setCloudKnowledge] = useState<ContactKnowledgeItemDoc[]>([]);
@@ -807,6 +818,43 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
           />
         )}
 
+        {activeScreen === 'rami_room' && (
+          <RamiWorkspaceChatView
+            uid={uid}
+            contacts={mergedContacts}
+            knowledgeItems={[...localKnowledge, ...cloudKnowledge]}
+            inquiries={inquiries}
+            orderMonitors={orderMonitors}
+            noaConfig={noaConfig}
+            bridgeUrl={bridgeUrl}
+            bridgeReachable={bridgeReachable}
+            isMobileHub={true}
+            initialContactPhoneKey={ramiInitialContactKey}
+            onConsumeInitialContext={() => setRamiInitialContactKey(null)}
+            onCreateTask={async (input) => {
+              if (onCreateRamiTask) {
+                return onCreateRamiTask(input);
+              }
+              const fallbackTask = {
+                id: `task_${Date.now().toString(36)}`,
+                kind: input.kind,
+                title: input.title,
+                place: input.place || '',
+                leadMin: 15,
+                status: 'active' as const,
+              };
+              return {task: fallbackTask, savedToCalendar: false, bridgeOk: false};
+            }}
+            onOpenContactCard={(pk) =>
+              requestGuardedAction({type: 'select_contact', phoneKey: pk})
+            }
+            onKnowledgeInjected={() => {
+              void refreshLocalCaches();
+            }}
+            onRefreshBridge={onRefreshBridge}
+          />
+        )}
+
         {activeScreen === 'card' && (
           <ContactCardScreen
             contact={activeContact}
@@ -838,6 +886,10 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
             onOpenInSimulator={() =>
               requestGuardedAction({type: 'screen', screen: 'simulator'})
             }
+            onOpenInRamiRoom={(pk) => {
+              setRamiInitialContactKey(pk);
+              requestGuardedAction({type: 'screen', screen: 'rami_room'});
+            }}
             onApproveOrderMonitor={onApproveOrderMonitor}
             onRecordComaxOrder={onRecordComaxOrder}
             onOpenOrderInquiry={onOpenOrderInquiry}
@@ -980,6 +1032,9 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
               };
             }}
             onOpenLegacyStudio={onOpenLegacyWorkspace}
+            onOpenRamiRoom={() =>
+              requestGuardedAction({type: 'screen', screen: 'rami_room'})
+            }
           />
         )}
 
