@@ -44,7 +44,12 @@ import {
   SyncStepStatus,
 } from '../../types/knowledgeHub';
 import {NoaServerConfig} from '../../types/noaServer';
-import {NoaInquiryDoc, WhatsappContactMemory} from '../../types/noaWorkspace';
+import {
+  NoaInquiryDoc,
+  OrderMonitorDoc,
+  WhatsappContactMemory,
+} from '../../types/noaWorkspace';
+import {OrderMonitorIngestInput} from '../OrderMonitoringPanel';
 import {PWAInstallButton} from '../PWAInstallButton';
 import {BottomNav} from './BottomNav';
 import {ContactCardScreen} from './ContactCardScreen';
@@ -59,10 +64,21 @@ interface NoaKnowledgeHubAppProps {
   isAdminUser: boolean;
   cloudContacts: WhatsappContactMemory[];
   inquiries: NoaInquiryDoc[];
+  orderMonitors: OrderMonitorDoc[];
   noaConfig: NoaServerConfig;
   bridgeUrl?: string;
   bridgeReachable: boolean;
   onSaveNoaConfig?: (next: NoaServerConfig) => Promise<{ok: boolean; error?: string} | void>;
+  onIngestOrderMonitor: (input: OrderMonitorIngestInput) => Promise<OrderMonitorDoc | null>;
+  onApproveOrderMonitor: (monitor: OrderMonitorDoc) => Promise<void>;
+  onMatchUnrecognizedItem: (
+    monitor: OrderMonitorDoc,
+    itemId: string,
+    sku: string,
+    assignedName: string,
+  ) => Promise<void>;
+  onRecordComaxOrder: (monitor: OrderMonitorDoc, comaxOrderNumber: string) => Promise<void>;
+  onOpenOrderInquiry: (monitor: OrderMonitorDoc) => Promise<void>;
   onOpenLegacyWorkspace: () => void;
 }
 
@@ -91,10 +107,16 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
   isAdminUser,
   cloudContacts,
   inquiries,
+  orderMonitors,
   noaConfig,
   bridgeUrl,
   bridgeReachable,
   onSaveNoaConfig,
+  onIngestOrderMonitor,
+  onApproveOrderMonitor,
+  onMatchUnrecognizedItem,
+  onRecordComaxOrder,
+  onOpenOrderInquiry,
   onOpenLegacyWorkspace,
 }) => {
   const uid = user.uid;
@@ -582,6 +604,7 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
           tempPhone: input.tempPhone,
           question: input.question,
           knowledgeItems: contactRules,
+          orderMonitors,
           noaConfig,
         });
 
@@ -610,7 +633,15 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
         setIsSimulating(false);
       }
     },
-    [uid, mergedContacts, localKnowledge, cloudKnowledge, noaConfig, refreshLocalCaches],
+    [
+      uid,
+      mergedContacts,
+      localKnowledge,
+      cloudKnowledge,
+      orderMonitors,
+      noaConfig,
+      refreshLocalCaches,
+    ],
   );
 
   const handleSaveRunAsKnowledge = useCallback(
@@ -780,6 +811,11 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
           <ContactCardScreen
             contact={activeContact}
             knowledgeItems={activeContactKnowledge}
+            orderMonitors={
+              activeContact
+                ? orderMonitors.filter((m) => m.contactPhoneKey === activeContact.phoneKey)
+                : []
+            }
             routingConfig={noaConfig.routingConfig}
             activeTab={activeCardTab}
             isDirty={isCardDirty}
@@ -801,6 +837,12 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
             onDeleteKnowledgeItem={handleDeleteKnowledgeItem}
             onOpenInSimulator={() =>
               requestGuardedAction({type: 'screen', screen: 'simulator'})
+            }
+            onApproveOrderMonitor={onApproveOrderMonitor}
+            onRecordComaxOrder={onRecordComaxOrder}
+            onOpenOrderInquiry={onOpenOrderInquiry}
+            onOpenOrderMonitoringTab={() =>
+              requestGuardedAction({type: 'screen', screen: 'knowledge'})
             }
             onCreateHandoffReminder={async () => {
               if (!activeContact) return;
@@ -853,10 +895,16 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
             allKnowledgeItemsCount={localKnowledge.length + cloudKnowledge.length}
             simulatorRuns={mergedSimRuns}
             inquiries={inquiries}
+            orderMonitors={orderMonitors}
             noaConfig={noaConfig}
             syncStatus={syncStatus}
             bridgeUrl={bridgeUrl}
             bridgeReachable={bridgeReachable}
+            onIngestOrderMonitor={onIngestOrderMonitor}
+            onApproveOrderMonitor={onApproveOrderMonitor}
+            onMatchUnrecognizedItem={onMatchUnrecognizedItem}
+            onRecordComaxOrder={onRecordComaxOrder}
+            onOpenOrderInquiry={onOpenOrderInquiry}
             onActivateOwnerChannel={
               onSaveNoaConfig
                 ? async () => {

@@ -1,6 +1,6 @@
 import {NoaServerConfig} from '../types/noaServer';
 import {ContactKnowledgeItemDoc, NoaSimulatorRunDoc} from '../types/knowledgeHub';
-import {WhatsappContactMemory} from '../types/noaWorkspace';
+import {NoaInquiryDoc, OrderMonitorDoc, WhatsappContactMemory} from '../types/noaWorkspace';
 import {
   formatDisplayPhone,
   isGroupIdentifier,
@@ -8,9 +8,13 @@ import {
   isPersonalContactKey,
   normalizePhoneKey,
 } from './firestoreWorkspace';
-import {NoaInquiryDoc} from '../types/noaWorkspace';
 import {NoaRoutingConfig} from '../types/noaServer';
 import {classifyConversationCategory, normalizeHebrewAndText} from './semanticConversationMemory';
+import {
+  detectOrderLogisticsException,
+  formatIsraelClock,
+  parseAndCrossReferenceOrderLines,
+} from './orderMonitoringService';
 
 export const RAMI_LOCKED_OWNER_KEYS = ['972508861080', '0508861080', '140901368230048'];
 
@@ -34,6 +38,7 @@ export function buildClientDailyReportText(params: {
   knowledgeCount: number;
   simulatorRunsCount: number;
   inquiries: NoaInquiryDoc[];
+  orderMonitors?: OrderMonitorDoc[];
   noaConfig: NoaServerConfig;
 }): string {
   const now = new Date();
@@ -56,20 +61,36 @@ export function buildClientDailyReportText(params: {
   );
   const activeTasks = params.noaConfig.tasks.filter((t) => t.status === 'active');
   const ownerToolsCount = params.noaConfig.toolsConfig.filter((t) => t.ownerEnabled).length;
+  const monitors = params.orderMonitors || [];
+  const pendingApprovalCount = monitors.filter((m) => m.status === 'pending_rami_approval').length;
+  const comaxHistoryOrders = monitors.filter((m) => m.status === 'comax_recorded' || m.inHistory);
+  const unrecognizedOpenCount = monitors.reduce(
+    (sum, m) => sum + m.unrecognizedItems.filter((u) => u.status === 'unrecognized').length,
+    0,
+  );
+  const recentComaxRefs = comaxHistoryOrders
+    .filter((m) => m.comaxOrderNumber)
+    .slice(0, 4)
+    .map((m) => `#${m.comaxOrderNumber} (${m.contactName})`)
+    .join(', ');
 
   return [
     `📊 *דוח יומי מרוכז לראמי — נועה AI*`,
     '━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
-    `• 📅 *תאריך ושעה:* ${dateLabel} · ${timeLabel}`,
+    `• 📅 *תאריך ושעה (Asia/Jerusalem):* ${dateLabel} · ${timeLabel}`,
     `• 💬 *שיחות פעילות היום:* ${activeToday.length} (עסקי: ${businessToday} | אישי: ${personalToday}) מתוך ${params.contacts.length} כרטיסים`,
+    `• 📦 *ניטור הזמנות וקומקס:* ממתינות לאישור רמי: ${pendingApprovalCount} | בהיסטוריית קומקס: ${comaxHistoryOrders.length} | פריטים לא מזוהים: ${unrecognizedOpenCount}`,
+    recentComaxRefs ? `• 🧾 *מספרי הזמנה בקומקס:* ${recentComaxRefs}` : '',
     `• 🧠 *ידע שנצבר:* ${params.knowledgeCount} פריטי ידע · ${params.simulatorRunsCount} בדיקות סימולטור`,
     `• 🤝 *פניות פתוחות לראמי:* ${openHandoffs.length}`,
     `• 📋 *משימות פעילות:* ${activeTasks.length}`,
     `• 🛠️ *ערוץ בעלים פעיל:* +972508861080 · 140901368230048@lid (${ownerToolsCount}/${params.noaConfig.toolsConfig.length} כלים)`,
     `• 🤖 *מודל:* ${params.noaConfig.brainProvider} / ${params.noaConfig.brainModel}`,
     '',
-    '👉 שלח "זיקית קבלן", "מצב" או כל משימה ישירות בווטסאפ להפעלה מיידית.',
-  ].join('\n');
+    '👉 שלח "ממתינים", "קומקס <טלפון> <מספר>", "זיקית קבלן" או כל משימה ישירות בווטסאפ.',
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 export const SABAN_CATALOG_URL =
@@ -232,6 +253,7 @@ export interface RunSimulatorParams {
   tempPhone?: string;
   question: string;
   knowledgeItems: ContactKnowledgeItemDoc[];
+  orderMonitors?: OrderMonitorDoc[];
   noaConfig: NoaServerConfig;
 }
 
@@ -239,8 +261,11 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
   const now = Date.now();
   const rawQuestion = params.question.trim();
   const qNorm = normalizeHebrewAndText(rawQuestion);
+  const normalizedPhone = normalizePhoneKey(
+    params.contact?.phoneKey || params.tempPhone || '',
+  );
   const phoneKey =
-    params.contact?.phoneKey ||
+    normalizedPhone ||
     params.tempPhone?.replace(/[^\d]/g, '') ||
     `temp_${now.toString(36)}`;
   const contactName =
@@ -357,9 +382,20 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
     };
   }
 
-  // 4. Business Flow Simulation (Catalog, Orders, Delivery/Ituran, Routes, Handoff)
+  // 4. Business Flow Simulation (Order Monitor Protocol, Catalog, Orders, Delivery/Ituran, Routes, Handoff)
   const {items: catalog} = await getLiveSabanCatalog(false);
   const matchedProduct = matchCatalogProduct(rawQuestion, catalog);
+  const logisticsException = detectOrderLogisticsException(rawQuestion, contactName);
+  const isMaterialOrderRequest =
+    rawQuestion.includes('\n') ||
+    rawQuestion.includes('+') ||
+    /הזמנה|רוצה להזמין|תזמיני|לשלוח|שק|שקים|בלות|באלה|משטח|מכולה|מנוף|במפר|טיט|סומסום|מלט/.test(qNorm);
+  const contactMonitors = (params.orderMonitors || []).filter(
+    (m) => m.contactPhoneKey === phoneKey,
+  );
+  const pastComaxOrders = contactMonitors.filter(
+    (m) => m.comaxOrderNumber && (m.status === 'comax_recorded' || m.inHistory),
+  );
 
   let toolUsed = 'find_customer';
   let expectedStage = 'ACTIVE_ORDER';
@@ -402,6 +438,59 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
       '',
       '👉 אפשר להמשיך בשאלת מוצר (עם מחירי נטו), "זיקית קבלן" או יצירת משימה.',
     ].join('\n');
+  } else if (logisticsException.isException || isMaterialOrderRequest) {
+    const parsedOrder = parseAndCrossReferenceOrderLines(rawQuestion, catalog, params.contact);
+    const hasUnrecognized = parsedOrder.unrecognizedItems.length > 0;
+    const hasDeposits = Boolean(parsedOrder.openDepositsSummary);
+    const requiresRamiApproval = logisticsException.isException || hasUnrecognized || hasDeposits;
+    const nowIL = formatIsraelClock(now);
+
+    toolUsed = logisticsException.isException
+      ? 'order_monitor_pending_rami_approval'
+      : 'order_monitor_cross_reference';
+    expectedStage = requiresRamiApproval ? 'PENDING_RAMI_APPROVAL' : 'ORDER_CONFIRM';
+    confidence = hasUnrecognized ? 87 : 95;
+    handoffRequired = requiresRamiApproval;
+    handoffReason =
+      logisticsException.reason ||
+      (hasUnrecognized
+        ? `${parsedOrder.unrecognizedItems.length} פריטים לא מזוהים הופרדו לבדיקת ראמי לפני קומקס`
+        : 'בדיקת פיקדונות פתוחים והזנה לקומקס מול ראמי');
+
+    const verifiedText = parsedOrder.verifiedItems.length
+      ? parsedOrder.verifiedItems
+          .map((v, i) => `  ${i + 1}. [${v.sku}] ${v.name} — ${v.quantity} ${v.unit}`)
+          .join('\n')
+      : '  • ממתין להצלבה מול גיליון משלוחים';
+
+    const unrecognizedText = hasUnrecognized
+      ? `\n⚠️ *פריטים לא מזוהים / לבדיקה (שורות מופרדות):*\n${parsedOrder.unrecognizedItems
+          .map(
+            (u, i) =>
+              `  ${i + 1}. "${u.rawText}" | כמות: ${u.requestedQty} ${u.requestedUnit} | סטטוס: ${u.statusLabel}`,
+          )
+          .join('\n')}`
+      : '';
+
+    answer = [
+      `📦 *פרוטוקול ניטור הזמנות — ${requiresRamiApproval ? 'ממתין לאישור רמי' : 'מוכן לאישור'}*`,
+      `• מזהה לקוח מנורמל: ${formatDisplayPhone(phoneKey)} (${phoneKey}) · 🕒 ${nowIL} (Asia/Jerusalem)`,
+      logisticsException.isException ? `• 🚨 חריג לוגיסטי: ${logisticsException.reason}` : '',
+      siteHint ? `• אתר יעד: *${siteHint}*` : '',
+      '',
+      '✅ *מק״טים מאומתים מול הקטלוג והמילון הלוגיסטי:*',
+      verifiedText,
+      unrecognizedText,
+      parsedOrder.openDepositsSummary
+        ? `\n🪵 *משימת בדיקת פיקדונות בקומקס:* ${parsedOrder.openDepositsSummary}`
+        : '',
+      '',
+      requiresRamiApproval
+        ? '🔔 נפתחה משימה והתראה למכשיר של ראמי לאישור, שיוך מק״טים והזנת מס׳ הזמנה בקומקס לפני פתיחת הזמנה בפועל.'
+        : 'לאשר העברה להזנה בקומקס ולסבב הובלות?',
+    ]
+      .filter(Boolean)
+      .join('\n');
   } else if (matchedProduct) {
     toolUsed = 'lookup_logistics_product';
     expectedStage = 'PRODUCT_CARD';
@@ -442,23 +531,32 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
     answer = `היי ${contactName}, קיבלתי את הפנייה שלך והעברתי את הפרטים ישירות לראמי (${branchHint}) לטיפול אישי מהיר 👨‍💼.\n${
       relevantKnowledge[0] ? `לקחתי בחשבון גם את ההנחיה השמורה שלך (${relevantKnowledge[0].title}). ` : ''
     }אחזור אליך מיד עם תשובה סופית.`;
-  } else if (/הזמנה|רוצה להזמין|תזמיני|לשלוח|שק|שקים|בלות|משטח|מנוף|במפר/.test(qNorm)) {
-    toolUsed = 'inject_order_to_sheet';
-    expectedStage = 'ORDER_CONFIRM';
-    confidence = 91;
-    answer = `בשמחה ${contactName} ✅ פתחתי טיוטת הזמנה עבורך:\n${
-      siteHint ? `• אתר אספקה: *${siteHint}*\n` : '• אתר אספקה: נא לאשר כתובת מדויקת\n'
-    }${
-      unloadingHint ? `• אופן פריקה קבוע: *${unloadingHint}*\n` : '• אופן פריקה: מנוף / רמפה — נא לציין\n'
-    }• תוכן הבקשה: ${rawQuestion}\n\nלאשר ולהעביר לתכנון הובלה לבוקר?`;
-  } else if (/סטטוס הזמנה|מה עם ההזמנה|הזמנות פתוחות|הזמנתי/.test(qNorm)) {
+  } else if (/סטטוס הזמנה|מה עם ההזמנה|הזמנות פתוחות|הזמנתי|קומקס|היסטוריה/.test(qNorm)) {
     toolUsed = 'get_orders';
     expectedStage = 'ORDER_STATUS';
-    confidence = 90;
+    confidence = 93;
     const openSummary = params.contact?.business_context.openOrdersSummary;
-    answer = openSummary
-      ? `היי ${contactName}, הנה הסטטוס העדכני מהכרטיס שלך:\n• ${openSummary}\nרוצה לעדכן פריט או לתאם שעת פריקה?`
-      : `היי ${contactName}, בדקתי בכרטיס הלקוח (${branchHint}) — כרגע לא מופיעה הזמנה פתוחה על המספר הזה. אם הוזמן על שם קבלן אחר שלח לי מספר טלפון או מספר הזמנה ואבדוק מיד.`;
+    const comaxLines = pastComaxOrders
+      .slice(0, 3)
+      .map(
+        (m) =>
+          `• הזמנת קומקס #${m.comaxOrderNumber} (${m.comaxRecordedAtIL || m.localTimeIL}) — ${m.verifiedItems
+            .map((v) => `${v.quantity} ${v.unit} ${v.name}`)
+            .join(', ')}`,
+      );
+    if (comaxLines.length > 0 || openSummary) {
+      answer = [
+        `היי ${contactName}, הנה היסטוריית ההזמנות וקומקס מהכרטיס המנורמל (${formatDisplayPhone(phoneKey)}):`,
+        ...comaxLines,
+        openSummary ? `• סיכום פתוח: ${openSummary}` : '',
+        unloadingHint ? `• פריקה קבועה: ${unloadingHint}` : '',
+        'רוצה לשכפל הזמנה, לעדכן פריט או לבדוק יתרת פקדונות?',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    } else {
+      answer = `היי ${contactName}, בדקתי בכרטיס הלקוח (${branchHint}) — כרגע לא מופיעה הזמנה פתוחה על המספר הזה. אם הוזמן על שם קבלן אחר שלח לי מספר טלפון או מספר הזמנה בקומקס ואבדוק מיד.`;
+    }
   } else {
     // Check menu route match
     const matchedRoute = params.noaConfig.menuConfig.routes.find(

@@ -6,7 +6,11 @@ import {
   SyncStatusSnapshot,
 } from '../../types/knowledgeHub';
 import {NoaServerConfig} from '../../types/noaServer';
-import {NoaInquiryDoc, WhatsappContactMemory} from '../../types/noaWorkspace';
+import {
+  NoaInquiryDoc,
+  OrderMonitorDoc,
+  WhatsappContactMemory,
+} from '../../types/noaWorkspace';
 import {
   buildClientDailyReportText,
   getLiveSabanCatalog,
@@ -19,6 +23,7 @@ import {
   requestRamiPushOptIn,
   sendOneSignalTestPush,
 } from '../../services/oneSignalClient';
+import {OrderMonitorIngestInput, OrderMonitoringPanel} from '../OrderMonitoringPanel';
 
 interface KnowledgeCenterScreenProps {
   uid?: string;
@@ -26,10 +31,21 @@ interface KnowledgeCenterScreenProps {
   allKnowledgeItemsCount: number;
   simulatorRuns: NoaSimulatorRunDoc[];
   inquiries: NoaInquiryDoc[];
+  orderMonitors: OrderMonitorDoc[];
   noaConfig: NoaServerConfig;
   syncStatus: SyncStatusSnapshot;
   bridgeUrl?: string;
   bridgeReachable: boolean;
+  onIngestOrderMonitor: (input: OrderMonitorIngestInput) => Promise<OrderMonitorDoc | null>;
+  onApproveOrderMonitor: (monitor: OrderMonitorDoc) => Promise<void>;
+  onMatchUnrecognizedItem: (
+    monitor: OrderMonitorDoc,
+    itemId: string,
+    sku: string,
+    assignedName: string,
+  ) => Promise<void>;
+  onRecordComaxOrder: (monitor: OrderMonitorDoc, comaxOrderNumber: string) => Promise<void>;
+  onOpenOrderInquiry: (monitor: OrderMonitorDoc) => Promise<void>;
   onActivateOwnerChannel?: () => Promise<boolean>;
   onSendDailyReportNow?: (reportText: string) => Promise<{ok: boolean; message: string}>;
   onOpenLegacyStudio?: () => void;
@@ -41,14 +57,21 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
   allKnowledgeItemsCount,
   simulatorRuns,
   inquiries,
+  orderMonitors,
   noaConfig,
   syncStatus,
   bridgeUrl,
   bridgeReachable,
+  onIngestOrderMonitor,
+  onApproveOrderMonitor,
+  onMatchUnrecognizedItem,
+  onRecordComaxOrder,
+  onOpenOrderInquiry,
   onActivateOwnerChannel,
   onSendDailyReportNow,
   onOpenLegacyStudio,
 }) => {
+  const [subView, setSubView] = useState<'orders' | 'reports'>('orders');
   const [catalogTesting, setCatalogTesting] = useState(false);
   const [catalogStatus, setCatalogStatus] = useState<string>('מוכן · רענון כל 5 דקות');
   const [activatingOwner, setActivatingOwner] = useState(false);
@@ -156,6 +179,7 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
       knowledgeCount: totalSavedKnowledge,
       simulatorRunsCount: simulatorRuns.length,
       inquiries,
+      orderMonitors,
       noaConfig,
     });
     setReportPreview(text);
@@ -194,18 +218,59 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
   };
 
   const pushConnected = pushStatus.permission === 'granted' && pushStatus.optedIn;
+  const pendingOrdersCount = orderMonitors.filter(
+    (m) => m.status === 'pending_rami_approval',
+  ).length;
 
   return (
     <div className="mx-auto flex w-full max-w-xl flex-col gap-3 px-3 pb-24 pt-3">
       <div>
         <h1 className="text-lg font-bold text-[#0F172A]">מרכז ידע ובקרה</h1>
         <p className="text-xs text-[#475569]">
-          מדדי ביצועים בזמן אמת, כלים פעילים ומצב מאגרי הנתונים של נועה
+          ניטור הזמנות וקומקס, מדדי ביצועים בזמן אמת ומאגרי הנתונים של נועה
         </p>
       </div>
 
-      {/* 5 Live KPIs */}
-      <div className="grid grid-cols-2 gap-2.5">
+      {/* Segmented Switcher: Order Monitoring & Comax vs Reports/Metrics */}
+      <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-[#CBD5E1] bg-white p-1">
+        <button
+          type="button"
+          onClick={() => setSubView('orders')}
+          className={`min-h-10 rounded-lg px-2.5 text-xs font-bold transition-colors tabular-nums ${
+            subView === 'orders'
+              ? 'bg-[#075E54] text-white'
+              : 'text-[#475569] hover:text-[#0F172A]'
+          }`}
+        >
+          ניטור הזמנות וקומקס ({pendingOrdersCount})
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubView('reports')}
+          className={`min-h-10 rounded-lg px-2.5 text-xs font-bold transition-colors ${
+            subView === 'reports'
+              ? 'bg-[#075E54] text-white'
+              : 'text-[#475569] hover:text-[#0F172A]'
+          }`}
+        >
+          דוחות ומדדי מערכת
+        </button>
+      </div>
+
+      {subView === 'orders' ? (
+        <OrderMonitoringPanel
+          orderMonitors={orderMonitors}
+          contacts={contacts}
+          onIngestOrderMonitor={onIngestOrderMonitor}
+          onApproveOrderMonitor={onApproveOrderMonitor}
+          onMatchUnrecognizedItem={onMatchUnrecognizedItem}
+          onRecordComaxOrder={onRecordComaxOrder}
+          onOpenOrderInquiry={onOpenOrderInquiry}
+        />
+      ) : (
+        <>
+          {/* 5 Live KPIs */}
+          <div className="grid grid-cols-2 gap-2.5">
         <div className="rounded-2xl border border-[#CBD5E1] bg-white p-3.5">
           <p className="text-xs font-medium text-[#475569]">שיחות פעילות היום</p>
           <p className="mt-1 text-2xl font-bold text-[#0F172A] tabular-nums">
@@ -516,6 +581,8 @@ export const KnowledgeCenterScreen: React.FC<KnowledgeCenterScreenProps> = ({
           </button>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 };

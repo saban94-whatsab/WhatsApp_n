@@ -865,5 +865,136 @@ service cloud.firestore {
 
       allow delete: if isValidId(runId) && (isOwner(existing().ownerId) || isAdmin());
     }
+
+    function isValidOrderMonitor(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'contactPhoneKey',
+        'rawPhone',
+        'customerNo',
+        'contactName',
+        'exceptionType',
+        'exceptionReason',
+        'status',
+        'comaxOrderNumber',
+        'rawRequestText',
+        'verifiedItems',
+        'unrecognizedItems',
+        'openDepositsSummary',
+        'targetSite',
+        'unloadingType',
+        'requestedTime',
+        'localTimeIL',
+        'approvedAtIL',
+        'comaxRecordedAtIL',
+        'inHistory',
+        'inquiryOpened',
+        'sourceChannel',
+        'notes',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'contactPhoneKey',
+        'rawPhone',
+        'customerNo',
+        'contactName',
+        'exceptionType',
+        'exceptionReason',
+        'status',
+        'comaxOrderNumber',
+        'rawRequestText',
+        'verifiedItems',
+        'unrecognizedItems',
+        'openDepositsSummary',
+        'targetSite',
+        'unloadingType',
+        'requestedTime',
+        'localTimeIL',
+        'approvedAtIL',
+        'comaxRecordedAtIL',
+        'inHistory',
+        'inquiryOpened',
+        'sourceChannel',
+        'notes',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.contactPhoneKey is string && data.contactPhoneKey.size() >= 1 && data.contactPhoneKey.size() <= 128
+      && data.rawPhone is string && data.rawPhone.size() <= 48
+      && data.customerNo is string && data.customerNo.size() <= 64
+      && data.contactName is string && data.contactName.size() >= 1 && data.contactName.size() <= 120
+      && data.exceptionType is string && data.exceptionType in ['none', 'container_swap', 'unrecognized_items', 'deposit_check', 'special_logistics']
+      && data.exceptionReason is string && data.exceptionReason.size() <= 400
+      && data.status is string && data.status in ['pending_rami_approval', 'approved_for_comax', 'comax_recorded', 'rejected']
+      && data.comaxOrderNumber is string && data.comaxOrderNumber.size() <= 32
+      && data.rawRequestText is string && data.rawRequestText.size() >= 1 && data.rawRequestText.size() <= 3000
+      && data.verifiedItems is list && data.verifiedItems.size() <= 50 && (data.verifiedItems.size() == 0 || data.verifiedItems[0] is map)
+      && data.unrecognizedItems is list && data.unrecognizedItems.size() <= 50 && (data.unrecognizedItems.size() == 0 || data.unrecognizedItems[0] is map)
+      && data.openDepositsSummary is string && data.openDepositsSummary.size() <= 500
+      && data.targetSite is string && data.targetSite.size() <= 240
+      && data.unloadingType is string && data.unloadingType.size() <= 64
+      && data.requestedTime is string && data.requestedTime.size() <= 80
+      && data.localTimeIL is string && data.localTimeIL.size() >= 1 && data.localTimeIL.size() <= 40
+      && data.approvedAtIL is string && data.approvedAtIL.size() <= 40
+      && data.comaxRecordedAtIL is string && data.comaxRecordedAtIL.size() <= 40
+      && data.inHistory is bool
+      && data.inquiryOpened is bool
+      && data.sourceChannel is string && data.sourceChannel in ['whatsapp', 'simulator', 'manual', 'bridge']
+      && data.notes is string && data.notes.size() <= 1500
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    match /order_monitors/{monitorId} {
+      allow get: if isValidId(monitorId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified()
+        && isValidId(monitorId)
+        && isValidOrderMonitor(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(monitorId)
+        && isValidOrderMonitor(incoming())
+        && (isOwner(existing().ownerId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().status != 'comax_recorded'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'verifiedItems',
+              'unrecognizedItems',
+              'comaxOrderNumber',
+              'openDepositsSummary',
+              'inHistory',
+              'approvedAtIL',
+              'comaxRecordedAtIL',
+              'notes',
+              'inquiryOpened',
+              'targetSite',
+              'unloadingType',
+              'requestedTime',
+              'updatedAt'
+            ])
+          )
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'notes',
+            'inquiryOpened',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isValidId(monitorId) && (isOwner(existing().ownerId) || isAdmin());
+    }
   }
 }

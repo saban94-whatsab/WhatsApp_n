@@ -10,6 +10,7 @@ import {MessageThread, UnifiedTimelineMessage} from './components/MessageThread'
 import {NewConversationModal} from './components/NewConversationModal';
 import {NoaServerStudioView} from './components/NoaServerStudioView';
 import {OfflineIndicator} from './components/OfflineIndicator';
+import {OrderMonitorIngestInput} from './components/OrderMonitoringPanel';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {RamiCalendarView} from './components/RamiCalendarView';
 import {TemplatesView} from './components/TemplatesView';
@@ -17,11 +18,20 @@ import {NoaKnowledgeHubApp} from './components/knowledgeHub/NoaKnowledgeHubApp';
 import {APPROVED_TEMPLATES} from './data/initialData';
 import {DEFAULT_NOA_SERVER_CONFIG} from './data/noaServerDefaults';
 import {auth} from './firebase';
+import {upsertContactKnowledgeItemInFirestore} from './services/firestoreKnowledgeHub';
 import {
   PRIMARY_NOA_CONFIG_ID,
   saveNoaServerConfig,
   subscribeNoaServerConfig,
 } from './services/firestoreNoaConfig';
+import {
+  approveOrderMonitorInFirestore,
+  createOrderMonitorInFirestore,
+  markOrderMonitorInquiryInFirestore,
+  matchUnrecognizedItemInFirestore,
+  recordComaxOrderInFirestore,
+  subscribeOrderMonitors,
+} from './services/firestoreOrderMonitors';
 import {
   ConversationSummaryDoc,
   appendMessageInFirestore,
@@ -60,14 +70,27 @@ import {
   updateNoaInquiryStatusInFirestore,
   upsertWhatsappContactState,
 } from './services/firestoreWorkspace';
+import {getLiveSabanCatalog} from './services/noaSimulatorEngine';
 import {
   RAMI_ONESIGNAL_EXTERNAL_ID,
   syncOneSignalIfGranted,
   triggerOneSignalPushViaServer,
 } from './services/oneSignalClient';
 import {
+  approveOrderMonitorOnBridge,
+  buildOrderMonitorDraft,
+  buildOrderMonitorWhatsAppAlert,
+  formatIsraelClock,
+  getOrderMonitorStatusLabel,
+  ingestOrderMonitorOnBridge,
+  matchOrderUnrecognizedItemOnBridge,
+  openOrderMonitorInquiryOnBridge,
+  recordComaxOrderNumberOnBridge,
+} from './services/orderMonitoringService';
+import {
   TaskChannelMode,
   TaskWhatsAppDispatchResult,
+  dispatchOwnerTextToRamiWhatsApp,
   dispatchTaskToRamiWhatsApp,
 } from './services/taskSyncService';
 import {fetchCloudApiHealth, fetchMetaTemplates, sendWhatsAppMessage} from './services/whatsappApi';
@@ -83,6 +106,9 @@ import {
   InquiryCategory,
   InquiryStatus,
   NoaInquiryDoc,
+  OrderMonitorDoc,
+  OrderUnrecognizedItem,
+  OrderVerifiedItem,
   UnifiedChatFilter,
   UnifiedChatSummary,
   WhatsappContactMemory,
@@ -179,6 +205,7 @@ export default function App() {
   const [calendarEvents, setCalendarEvents] = useState<CalendarEventDoc[]>([]);
   const [loadingCalendar, setLoadingCalendar] = useState(true);
   const [noaInquiries, setNoaInquiries] = useState<NoaInquiryDoc[]>([]);
+  const [firestoreOrderMonitors, setFirestoreOrderMonitors] = useState<OrderMonitorDoc[]>([]);
 
   const [bridgeSnapshot, setBridgeSnapshot] = useState<BridgeLiveSnapshot>(EMPTY_BRIDGE_SNAPSHOT);
   const [isRefreshingBridge, setIsRefreshingBridge] = useState(false);
@@ -251,6 +278,7 @@ export default function App() {
         setWhatsappContacts([]);
         setCalendarEvents([]);
         setNoaInquiries([]);
+        setFirestoreOrderMonitors([]);
         setSelectedChatKey('');
         setHighlightedEvent(null);
         setActiveMessages([]);
@@ -343,6 +371,19 @@ export default function App() {
       (items) => setNoaInquiries(items),
       () => {
         setSyncWarning('סנכרון פניות חיות מ-Firestore הושהה זמנית.');
+      },
+    );
+  }, [authReady, uid, isAdminUser]);
+
+  // Real-time Firestore listener: order_monitors (Customer Order Monitoring & Comax Verification)
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    return subscribeOrderMonitors(
+      uid,
+      isAdminUser,
+      (items) => setFirestoreOrderMonitors(items),
+      () => {
+        setSyncWarning('סנכרון ניטור הזמנות מ-Firestore הושהה זמנית.');
       },
     );
   }, [authReady, uid, isAdminUser]);
@@ -521,6 +562,21 @@ export default function App() {
     }
     return Array.from(byKey.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   }, [noaInquiries, bridgeSnapshot.inquiries]);
+
+  // Merged Order Monitors (Firestore + local bridge order_monitors.json)
+  const mergedOrderMonitors = useMemo(() => {
+    const byId = new Map<string, OrderMonitorDoc>();
+    for (const item of firestoreOrderMonitors) {
+      byId.set(item.id, item);
+    }
+    for (const bItem of bridgeSnapshot.orderMonitors || []) {
+      const existing = byId.get(bItem.id);
+      if (!existing || (bItem.updatedAtMs || 0) > (existing.updatedAtMs || 0)) {
+        byId.set(bItem.id, bItem);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  }, [firestoreOrderMonitors, bridgeSnapshot.orderMonitors]);
 
   // Merged Contact Memory Map (Firestore takes precedence, bridge enriches)
   const contactMemoryByPhoneKey = useMemo(() => {
@@ -1127,6 +1183,397 @@ export default function App() {
     return <AuthGate />;
   }
 
+  // Unified Order Monitoring & Comax Verification Handlers (used by both Mobile Hub & Studio)
+  const handleIngestOrderMonitor = async (
+    input: OrderMonitorIngestInput,
+  ): Promise<OrderMonitorDoc | null> => {
+    if (!uid) return null;
+    const phoneKey = normalizePhoneKey(input.rawPhone);
+    if (!phoneKey || isGroupIdentifier(input.rawPhone) || isHarelContactKey(phoneKey, noaConfig.routingConfig)) {
+      setSyncWarning('מספר חסום או לא תקין לניטור הזמנה.');
+      return null;
+    }
+
+    const catalogRes = await getLiveSabanCatalog(false).catch(() => ({items: []}));
+    const existingContact = contactMemoryByPhoneKey.get(phoneKey) || null;
+    const draft = buildOrderMonitorDraft({
+      uid,
+      rawPhone: input.rawPhone,
+      contact: existingContact,
+      fallbackName: input.customerName,
+      rawRequestText: input.rawRequestText,
+      catalog: catalogRes.items,
+      targetSite: input.targetSite,
+      unloadingType: input.unloadingType,
+      requestedTime: input.requestedTime,
+      sourceChannel: 'manual',
+    });
+
+    const created = await createOrderMonitorInFirestore({uid, monitor: draft});
+
+    // Save linked task for Rami (Comax & deposit balance verification)
+    const todayDate = new Date().toISOString().slice(0, 10);
+    const linkedTask: NoaTaskItem = {
+      id: `om_task_${created.id.slice(-8)}`,
+      kind: 'work',
+      title: `ניטור קומקס: ${created.contactName} (${formatDisplayPhone(created.contactPhoneKey)})`,
+      dueDate: todayDate,
+      dueTime: formatNowTime(),
+      place: created.targetSite || created.openDepositsSummary || 'בדיקת קומקס ופיקדונות',
+      leadMin: 15,
+      status: 'active',
+    };
+    const nextTasks = [linkedTask, ...noaConfig.tasks.filter((t) => t.id !== linkedTask.id)];
+    setNoaConfig((prev) => ({...prev, tasks: nextTasks}));
+    void handleSaveNoaConfigSafe({...noaConfig, tasks: nextTasks});
+
+    if (created.inquiryOpened) {
+      void createNoaInquiryInFirestore({
+        uid,
+        contactPhoneKey: created.contactPhoneKey,
+        contactName: created.contactName,
+        scope: 'business',
+        category: 'order',
+        summary: `${getOrderMonitorStatusLabel(created.status)}: ${created.exceptionReason || created.rawRequestText.slice(0, 160)}`,
+        status: 'handed_off',
+        assignee: 'ראמי',
+      }).catch(() => {});
+    }
+
+    let bridgeNotified = false;
+    if (bridgeSnapshot.reachable && resolvedBridgeUrl) {
+      const bridgeRes = await ingestOrderMonitorOnBridge(resolvedBridgeUrl, created);
+      bridgeNotified = bridgeRes.ok;
+      if (bridgeRes.ok) {
+        void refreshBridge();
+      }
+    }
+
+    // Fallback to cloud WhatsApp + OneSignal Push when local bridge is unreachable
+    if (!bridgeNotified) {
+      const alertText = buildOrderMonitorWhatsAppAlert(created);
+      void Promise.all([
+        dispatchOwnerTextToRamiWhatsApp({
+          text: alertText,
+          ownerPhone: noaConfig.ownerPhone || '972508861080',
+          bridgeUrl: resolvedBridgeUrl,
+          bridgeReachable: bridgeSnapshot.reachable,
+        }),
+        triggerOneSignalPushViaServer({
+          title: `📦 ממתין לאישור רמי: ${created.contactName}`,
+          message:
+            created.exceptionReason ||
+            `${created.verifiedItems.length} מאומתים · ${created.unrecognizedItems.length} לבדיקה`,
+          category: 'handoff',
+          dedupKey: `om_ingest_${created.id}`,
+          url: '/?screen=knowledge',
+          ignoreMute: true,
+          bridgeUrl: resolvedBridgeUrl,
+          bridgeReachable: bridgeSnapshot.reachable,
+          data: {monitorId: created.id, phoneKey: created.contactPhoneKey},
+        }),
+      ]);
+    }
+
+    return created;
+  };
+
+  const handleApproveOrderMonitor = async (monitor: OrderMonitorDoc): Promise<void> => {
+    const existsInFirestore = firestoreOrderMonitors.some((m) => m.id === monitor.id);
+    if (existsInFirestore) {
+      await approveOrderMonitorInFirestore(monitor);
+    } else if (uid) {
+      await createOrderMonitorInFirestore({
+        uid,
+        monitor: {
+          ...monitor,
+          status: 'approved_for_comax',
+          approvedAtIL: formatIsraelClock(Date.now()),
+        },
+      });
+    }
+
+    let bridgeNotified = false;
+    if (bridgeSnapshot.reachable && resolvedBridgeUrl) {
+      const res = await approveOrderMonitorOnBridge(resolvedBridgeUrl, monitor.id);
+      bridgeNotified = res.ok;
+      if (res.ok) void refreshBridge();
+    }
+
+    if (!bridgeNotified) {
+      void dispatchOwnerTextToRamiWhatsApp({
+        text: `✅ *אושר להזנה בקומקס* (${formatIsraelClock()})\n• לקוח: ${monitor.contactName} (${formatDisplayPhone(monitor.contactPhoneKey)})\n• פקודה לאחר הזנה: *קומקס ${monitor.contactPhoneKey} <מספר>*`,
+        ownerPhone: noaConfig.ownerPhone || '972508861080',
+        bridgeUrl: resolvedBridgeUrl,
+        bridgeReachable: bridgeSnapshot.reachable,
+      });
+    }
+  };
+
+  const handleMatchOrderUnrecognizedItem = async (
+    monitor: OrderMonitorDoc,
+    itemId: string,
+    sku: string,
+    assignedName: string,
+  ): Promise<void> => {
+    const cleanSku = sku.trim().toUpperCase();
+    const cleanName = assignedName.trim();
+    const existsInFirestore = firestoreOrderMonitors.some((m) => m.id === monitor.id);
+    let matchedRawText = '';
+
+    if (existsInFirestore) {
+      const targetItem = monitor.unrecognizedItems.find((u) => u.id === itemId);
+      matchedRawText = targetItem?.rawText || '';
+      await matchUnrecognizedItemInFirestore({
+        monitor,
+        itemId,
+        sku: cleanSku,
+        assignedName: cleanName,
+      });
+    } else if (uid) {
+      const nowIL = formatIsraelClock(Date.now());
+      let matchedItem: OrderUnrecognizedItem | null = null;
+      const nextUnrecognized: OrderUnrecognizedItem[] = monitor.unrecognizedItems.map((u) => {
+        if (u.id !== itemId) return u;
+        matchedItem = u;
+        matchedRawText = u.rawText;
+        return {
+          ...u,
+          status: 'matched' as const,
+          statusLabel: `שויך למק״ט ${cleanSku}`,
+          assignedSku: cleanSku,
+          assignedName: cleanName || u.rawText,
+          matchedAtIL: nowIL,
+        };
+      });
+      const nextVerified: OrderVerifiedItem[] = [...monitor.verifiedItems];
+      if (matchedItem) {
+        const hit = matchedItem as OrderUnrecognizedItem;
+        nextVerified.push({
+          id: `vi_match_${Date.now().toString(36)}`,
+          sku: cleanSku,
+          name: cleanName || hit.rawText,
+          quantity: hit.requestedQty,
+          unit: hit.requestedUnit || 'יחידה',
+          rawText: hit.rawText,
+          source: 'manual_match',
+        });
+      }
+      await createOrderMonitorInFirestore({
+        uid,
+        monitor: {
+          ...monitor,
+          verifiedItems: nextVerified,
+          unrecognizedItems: nextUnrecognized,
+        },
+      });
+    }
+
+    // Persist the SKU slang mapping into the contact's knowledge archive for future chats
+    if (uid && monitor.contactPhoneKey && matchedRawText) {
+      const existingContact = contactMemoryByPhoneKey.get(monitor.contactPhoneKey) || null;
+      void upsertWhatsappContactState({
+        uid,
+        phoneKey: monitor.contactPhoneKey,
+        existing: existingContact,
+        displayName: monitor.contactName,
+        scope: 'business',
+      })
+        .then(() =>
+          upsertContactKnowledgeItemInFirestore({
+            uid,
+            item: {
+              id: `know_sku_${cleanSku}_${Date.now().toString(36)}`,
+              ownerId: uid,
+              contactPhoneKey: monitor.contactPhoneKey,
+              scope: 'business',
+              category: 'product_rule',
+              title: `שיוך מק״ט ידני: ${cleanSku}`,
+              content: `ביטוי לקוח: "${matchedRawText}" -> מק״ט קומקס מאומת: [${cleanSku}] ${cleanName || matchedRawText} (${formatIsraelClock()})`,
+              source: 'manual',
+              pinned: true,
+              createdAtMs: Date.now(),
+              updatedAtMs: Date.now(),
+            },
+          }),
+        )
+        .catch(() => {});
+    }
+
+    if (bridgeSnapshot.reachable && resolvedBridgeUrl) {
+      const res = await matchOrderUnrecognizedItemOnBridge(
+        resolvedBridgeUrl,
+        monitor.id,
+        itemId,
+        cleanSku,
+        cleanName,
+      );
+      if (res.ok) void refreshBridge();
+    }
+  };
+
+  const handleRecordComaxOrderNumber = async (
+    monitor: OrderMonitorDoc,
+    comaxOrderNumber: string,
+  ): Promise<void> => {
+    const cleanOrderNo = comaxOrderNumber.trim();
+    if (!cleanOrderNo) return;
+    const nowIL = formatIsraelClock(Date.now());
+    const existsInFirestore = firestoreOrderMonitors.some((m) => m.id === monitor.id);
+
+    if (existsInFirestore && monitor.status !== 'comax_recorded') {
+      await recordComaxOrderInFirestore({monitor, comaxOrderNumber: cleanOrderNo});
+    } else if (!existsInFirestore && uid) {
+      await createOrderMonitorInFirestore({
+        uid,
+        monitor: {
+          ...monitor,
+          status: 'comax_recorded',
+          comaxOrderNumber: cleanOrderNo,
+          approvedAtIL: monitor.approvedAtIL || nowIL,
+          comaxRecordedAtIL: nowIL,
+          inHistory: true,
+        },
+      });
+    }
+
+    // Complete any linked task for this order monitor
+    const linkedTaskId = `om_task_${monitor.id.slice(-8)}`;
+    if (noaConfig.tasks.some((t) => t.id === linkedTaskId && t.status !== 'done')) {
+      const nextTasks: NoaTaskItem[] = noaConfig.tasks.map((t) =>
+        t.id === linkedTaskId ? {...t, status: 'done'} : t,
+      );
+      setNoaConfig((prev) => ({...prev, tasks: nextTasks}));
+      void handleSaveNoaConfigSafe({...noaConfig, tasks: nextTasks});
+    }
+
+    // Promote Comax order record into contact memory & permanent knowledge archive for past-chat retrieval
+    if (uid && monitor.contactPhoneKey) {
+      const existingContact = contactMemoryByPhoneKey.get(monitor.contactPhoneKey) || null;
+      const prevSummary = existingContact?.business_context.openOrdersSummary || '';
+      const itemsLine = monitor.verifiedItems
+        .slice(0, 4)
+        .map((v) => `${v.quantity} ${v.unit} ${v.name}`)
+        .join(', ');
+      const newSummaryLine = `קומקס #${cleanOrderNo} (${nowIL}): ${itemsLine || monitor.rawRequestText.slice(0, 80)}`;
+      const mergedSummary = [newSummaryLine, prevSummary].filter(Boolean).join(' | ').slice(0, 1400);
+
+      void upsertWhatsappContactState({
+        uid,
+        phoneKey: monitor.contactPhoneKey,
+        existing: existingContact,
+        displayName: monitor.contactName,
+        scope: 'business',
+        businessPatch: {
+          customerNo: monitor.customerNo || existingContact?.business_context.customerNo || '',
+          openOrdersSummary: mergedSummary,
+          lastOrderAt: new Date().toISOString(),
+        },
+        appendTurn: {
+          role: 'assistant',
+          text: `הזמנת קומקס #${cleanOrderNo} תועדה להיסטוריה (${nowIL})${itemsLine ? `: ${itemsLine}` : ''}.`,
+          timestamp: new Date().toISOString(),
+        },
+      })
+        .then(() =>
+          upsertContactKnowledgeItemInFirestore({
+            uid,
+            item: {
+              id: `know_comax_${cleanOrderNo.replace(/[^a-zA-Z0-9_-]/g, '')}_${Date.now().toString(36)}`,
+              ownerId: uid,
+              contactPhoneKey: monitor.contactPhoneKey,
+              scope: 'business',
+              category: 'general',
+              title: `הזמנת קומקס #${cleanOrderNo}`,
+              content: `תועד בשעון ${nowIL}. אתר: ${monitor.targetSite || 'לא צוין'}. פריטים: ${itemsLine || monitor.rawRequestText.slice(0, 200)}`,
+              source: 'manual',
+              pinned: true,
+              createdAtMs: Date.now(),
+              updatedAtMs: Date.now(),
+            },
+          }),
+        )
+        .catch(() => {});
+    }
+
+    let bridgeSynced = false;
+    if (bridgeSnapshot.reachable && resolvedBridgeUrl) {
+      const res = await recordComaxOrderNumberOnBridge(
+        resolvedBridgeUrl,
+        monitor.id,
+        cleanOrderNo,
+      );
+      bridgeSynced = res.ok;
+      if (res.ok) void refreshBridge();
+    }
+
+    if (!bridgeSynced) {
+      void dispatchOwnerTextToRamiWhatsApp({
+        text: `🧾 *הזמנת קומקס #${cleanOrderNo} תועדה להיסטוריה*\n• לקוח: ${monitor.contactName} (${formatDisplayPhone(monitor.contactPhoneKey)})\n• שעון ישראל: ${nowIL}\n• שולב בדוח היומי ובשליפת הידע של נועה.`,
+        ownerPhone: noaConfig.ownerPhone || '972508861080',
+        bridgeUrl: resolvedBridgeUrl,
+        bridgeReachable: bridgeSnapshot.reachable,
+      });
+    }
+  };
+
+  const handleOpenOrderMonitorInquiry = async (monitor: OrderMonitorDoc): Promise<void> => {
+    const existsInFirestore = firestoreOrderMonitors.some((m) => m.id === monitor.id);
+    if (existsInFirestore) {
+      await markOrderMonitorInquiryInFirestore(monitor.id);
+    } else if (uid) {
+      await createOrderMonitorInFirestore({
+        uid,
+        monitor: {...monitor, inquiryOpened: true},
+      });
+    }
+
+    if (uid) {
+      await createNoaInquiryInFirestore({
+        uid,
+        contactPhoneKey: monitor.contactPhoneKey,
+        contactName: monitor.contactName,
+        scope: 'business',
+        category: 'order',
+        summary: `פנייה מניטור הזמנות (${getOrderMonitorStatusLabel(monitor.status)}): ${monitor.exceptionReason || monitor.rawRequestText.slice(0, 140)}`,
+        status: 'handed_off',
+        assignee: 'ראמי',
+      }).catch(() => {});
+    }
+
+    let bridgeNotified = false;
+    if (bridgeSnapshot.reachable && resolvedBridgeUrl) {
+      const res = await openOrderMonitorInquiryOnBridge(resolvedBridgeUrl, monitor.id);
+      bridgeNotified = res.ok;
+      if (res.ok) void refreshBridge();
+    }
+
+    if (!bridgeNotified) {
+      const alertText = buildOrderMonitorWhatsAppAlert(monitor);
+      void Promise.all([
+        dispatchOwnerTextToRamiWhatsApp({
+          text: alertText,
+          ownerPhone: noaConfig.ownerPhone || '972508861080',
+          bridgeUrl: resolvedBridgeUrl,
+          bridgeReachable: bridgeSnapshot.reachable,
+        }),
+        triggerOneSignalPushViaServer({
+          title: `🚨 פנייה מניטור הזמנות: ${monitor.contactName}`,
+          message:
+            monitor.exceptionReason ||
+            `${monitor.unrecognizedItems.filter((u) => u.status !== 'matched').length} פריטים לבדיקה`,
+          category: 'handoff',
+          dedupKey: `om_inq_${monitor.id}_${Math.floor(Date.now() / 10000)}`,
+          url: '/?screen=knowledge',
+          ignoreMute: true,
+          bridgeUrl: resolvedBridgeUrl,
+          bridgeReachable: bridgeSnapshot.reachable,
+          data: {monitorId: monitor.id, phoneKey: monitor.contactPhoneKey},
+        }),
+      ]);
+    }
+  };
+
   if (workspaceMode === 'knowledge_hub') {
     return (
       <NoaKnowledgeHubApp
@@ -1134,10 +1581,16 @@ export default function App() {
         isAdminUser={isAdminUser}
         cloudContacts={Array.from(contactMemoryByPhoneKey.values())}
         inquiries={mergedInquiries}
+        orderMonitors={mergedOrderMonitors}
         noaConfig={noaConfig}
         bridgeUrl={resolvedBridgeUrl}
         bridgeReachable={bridgeSnapshot.reachable}
         onSaveNoaConfig={(next) => handleSaveNoaConfigSafe(next)}
+        onIngestOrderMonitor={handleIngestOrderMonitor}
+        onApproveOrderMonitor={handleApproveOrderMonitor}
+        onMatchUnrecognizedItem={handleMatchOrderUnrecognizedItem}
+        onRecordComaxOrder={handleRecordComaxOrderNumber}
+        onOpenOrderInquiry={handleOpenOrderMonitorInquiry}
         onOpenLegacyWorkspace={() => setWorkspaceMode('legacy_studio')}
       />
     );
@@ -2099,6 +2552,8 @@ export default function App() {
           inquiries={mergedInquiries}
           tasks={noaConfig.tasks}
           chats={unifiedChats}
+          orderMonitors={mergedOrderMonitors}
+          contacts={Array.from(contactMemoryByPhoneKey.values())}
           bridgeSnapshot={bridgeSnapshot}
           bridgeUrl={resolvedBridgeUrl}
           isRefreshingBridge={isRefreshingBridge}
@@ -2106,6 +2561,11 @@ export default function App() {
           taskChannelMode={taskChannelMode}
           onTaskChannelModeChange={setTaskChannelMode}
           onRefreshBridge={() => refreshBridge(resolvedBridgeUrl)}
+          onIngestOrderMonitor={handleIngestOrderMonitor}
+          onApproveOrderMonitor={handleApproveOrderMonitor}
+          onMatchUnrecognizedItem={handleMatchOrderUnrecognizedItem}
+          onRecordComaxOrder={handleRecordComaxOrderNumber}
+          onOpenOrderInquiry={handleOpenOrderMonitorInquiry}
           onCreateInquiry={async (payload) => {
             if (!uid) return;
             await createNoaInquiryInFirestore({uid, ...payload});

@@ -19,15 +19,21 @@ import {
   SyncStepStatus,
 } from '../../types/knowledgeHub';
 import {NoaRoutingConfig} from '../../types/noaServer';
-import {ContactRole, WhatsappContactMemory} from '../../types/noaWorkspace';
+import {
+  ContactRole,
+  OrderMonitorDoc,
+  WhatsappContactMemory,
+} from '../../types/noaWorkspace';
 import {
   formatDisplayPhone,
   isHarelContactKey,
 } from '../../services/firestoreWorkspace';
+import {getOrderMonitorStatusLabel} from '../../services/orderMonitoringService';
 
 interface ContactCardScreenProps {
   contact: WhatsappContactMemory | null;
   knowledgeItems: ContactKnowledgeItemDoc[];
+  orderMonitors?: OrderMonitorDoc[];
   routingConfig: NoaRoutingConfig;
   activeTab: ContactCardTabId;
   isDirty: boolean;
@@ -40,6 +46,10 @@ interface ContactCardScreenProps {
   onSaveKnowledgeItem: (item: ContactKnowledgeItemDoc) => Promise<boolean>;
   onDeleteKnowledgeItem: (itemId: string) => Promise<boolean>;
   onOpenInSimulator: () => void;
+  onApproveOrderMonitor?: (monitor: OrderMonitorDoc) => Promise<void>;
+  onRecordComaxOrder?: (monitor: OrderMonitorDoc, comaxOrderNumber: string) => Promise<void>;
+  onOpenOrderInquiry?: (monitor: OrderMonitorDoc) => Promise<void>;
+  onOpenOrderMonitoringTab?: () => void;
   onCreateHandoffReminder: () => Promise<void>;
 }
 
@@ -78,6 +88,7 @@ function cloneContact(c: WhatsappContactMemory): WhatsappContactMemory {
 export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
   contact,
   knowledgeItems,
+  orderMonitors = [],
   routingConfig,
   activeTab,
   isDirty,
@@ -90,6 +101,10 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
   onSaveKnowledgeItem,
   onDeleteKnowledgeItem,
   onOpenInSimulator,
+  onApproveOrderMonitor,
+  onRecordComaxOrder,
+  onOpenOrderInquiry,
+  onOpenOrderMonitoringTab,
   onCreateHandoffReminder,
 }) => {
   const [draft, setDraft] = useState<WhatsappContactMemory | null>(() =>
@@ -98,6 +113,7 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
   const [sitesText, setSitesText] = useState(() =>
     (contact?.business_context.sites || []).join('\n'),
   );
+  const [comaxDraftById, setComaxDraftById] = useState<Record<string, string>>({});
 
   // New knowledge item form state
   const [newRuleTitle, setNewRuleTitle] = useState('');
@@ -514,6 +530,79 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
                   className="w-full rounded-xl border border-[#CBD5E1] bg-white p-3 text-base text-[#0F172A] focus:border-[#075E54] focus:outline-none"
                 />
               </div>
+
+              {orderMonitors.length > 0 && (
+                <div className="border-t border-slate-100 pt-3">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-bold text-[#0F172A]">
+                      ניטור הזמנות וקומקס ללקוח ({orderMonitors.length})
+                    </h3>
+                    {onOpenOrderMonitoringTab && (
+                      <button
+                        type="button"
+                        onClick={onOpenOrderMonitoringTab}
+                        className="text-xs font-bold text-[#075E54] underline"
+                      >
+                        למסך הניטור המלא
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    {orderMonitors.slice(0, 4).map((m) => (
+                      <div
+                        key={m.id}
+                        className="rounded-xl border border-[#CBD5E1] bg-[#F4F6F8] p-2.5 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-[#0F172A]">
+                            {getOrderMonitorStatusLabel(m.status)}
+                          </span>
+                          <span className="font-mono text-[11px] text-[#475569] tabular-nums">
+                            {m.comaxOrderNumber
+                              ? `קומקס #${m.comaxOrderNumber}`
+                              : m.localTimeIL}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[11px] text-[#475569]">
+                          מאומתים: {m.verifiedItems.length} · לבדיקה:{' '}
+                          {m.unrecognizedItems.filter((u) => u.status !== 'matched').length}
+                        </p>
+                        {m.status !== 'comax_recorded' && onRecordComaxOrder && (
+                          <div className="mt-2 flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              dir="ltr"
+                              value={comaxDraftById[m.id] || ''}
+                              onChange={(e) =>
+                                setComaxDraftById((prev) => ({
+                                  ...prev,
+                                  [m.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="מס׳ קומקס (621041)"
+                              className="min-h-9 flex-1 rounded-lg border border-[#CBD5E1] bg-white px-2.5 font-mono text-xs text-[#0F172A] tabular-nums"
+                            />
+                            <button
+                              type="button"
+                              disabled={!String(comaxDraftById[m.id] || '').trim()}
+                              onClick={() => {
+                                const num = (comaxDraftById[m.id] || '').trim();
+                                if (!num) return;
+                                void onRecordComaxOrder(m, num).then(() => {
+                                  setComaxDraftById((prev) => ({...prev, [m.id]: ''}));
+                                });
+                              }}
+                              className="min-h-9 rounded-lg bg-[#075E54] px-2.5 text-[11px] font-bold text-white disabled:opacity-50 whitespace-nowrap"
+                            >
+                              תעד קומקס
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </>
           )}
         </div>
@@ -806,6 +895,50 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
             <RefreshCw className="h-4 w-4" aria-hidden="true" />
             <span>אמת ושמור כרטיס לענן עכשיו</span>
           </button>
+
+          {onOpenOrderMonitoringTab && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onOpenOrderMonitoringTab();
+              }}
+              className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-[#075E54] bg-white px-4 py-3 text-sm font-semibold text-[#075E54] hover:bg-emerald-50"
+            >
+              <span>פתח ניטור הזמנות וקומקס ({orderMonitors.length})</span>
+            </button>
+          )}
+
+          {orderMonitors[0] &&
+            orderMonitors[0].status === 'pending_rami_approval' &&
+            onApproveOrderMonitor && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void onApproveOrderMonitor(orderMonitors[0]);
+                }}
+                className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-amber-600 px-4 py-3 text-sm font-bold text-white hover:bg-amber-700"
+              >
+                <span>אישור משימה לקומקס ({orderMonitors[0].localTimeIL})</span>
+              </button>
+            )}
+
+          {orderMonitors[0] && onOpenOrderInquiry && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                void onOpenOrderInquiry(orderMonitors[0]);
+              }}
+              className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-semibold text-[#B45309] hover:bg-amber-100"
+            >
+              <span>התראה מחודשת לראמי על הזמנה פתוחה</span>
+            </button>
+          )}
         </div>
       )}
 

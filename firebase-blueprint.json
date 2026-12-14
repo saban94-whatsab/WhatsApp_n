@@ -800,6 +800,167 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "OrderMonitor": {
+      "title": "OrderMonitor",
+      "description": "Normalized phone-keyed order monitoring, SKU cross-reference, unrecognized item isolation, Comax verification, and history record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "contactPhoneKey": {
+          "type": "string",
+          "description": "Canonical normalized customer phone key (e.g. 972524404222).",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "rawPhone": {
+          "type": "string",
+          "description": "Raw incoming phone string (e.g. 052-440-4222).",
+          "maxLength": 48
+        },
+        "customerNo": {
+          "type": "string",
+          "description": "Customer number matched from customers/delivery sheets.",
+          "maxLength": 64
+        },
+        "contactName": {
+          "type": "string",
+          "description": "Customer or contractor display name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "exceptionType": {
+          "type": "string",
+          "description": "Logistics or order exception classification.",
+          "enum": ["none", "container_swap", "unrecognized_items", "deposit_check", "special_logistics"]
+        },
+        "exceptionReason": {
+          "type": "string",
+          "description": "Human-readable explanation for exception / Rami approval gate.",
+          "maxLength": 400
+        },
+        "status": {
+          "type": "string",
+          "description": "Order monitoring workflow status.",
+          "enum": ["pending_rami_approval", "approved_for_comax", "comax_recorded", "rejected"]
+        },
+        "comaxOrderNumber": {
+          "type": "string",
+          "description": "Official Comax order reference (e.g. 621041).",
+          "maxLength": 32
+        },
+        "rawRequestText": {
+          "type": "string",
+          "description": "Original customer/WhatsApp materials or logistics request text.",
+          "minLength": 1,
+          "maxLength": 3000
+        },
+        "verifiedItems": {
+          "type": "array",
+          "description": "Cross-referenced items with verified SKU and unit of measure."
+        },
+        "unrecognizedItems": {
+          "type": "array",
+          "description": "Unrecognized line items isolated separately with raw text, requested quantity, and status."
+        },
+        "openDepositsSummary": {
+          "type": "string",
+          "description": "Open pallets/bags deposit verification note for Comax.",
+          "maxLength": 500
+        },
+        "targetSite": {
+          "type": "string",
+          "description": "Delivery site or branch.",
+          "maxLength": 240
+        },
+        "unloadingType": {
+          "type": "string",
+          "description": "Crane, manual, pickup, or container swap unloading mode.",
+          "maxLength": 64
+        },
+        "requestedTime": {
+          "type": "string",
+          "description": "Requested delivery window.",
+          "maxLength": 80
+        },
+        "localTimeIL": {
+          "type": "string",
+          "description": "Creation timestamp formatted in Asia/Jerusalem local time.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "approvedAtIL": {
+          "type": "string",
+          "description": "Approval timestamp formatted in Asia/Jerusalem local time.",
+          "maxLength": 40
+        },
+        "comaxRecordedAtIL": {
+          "type": "string",
+          "description": "Comax entry timestamp formatted in Asia/Jerusalem local time.",
+          "maxLength": 40
+        },
+        "inHistory": {
+          "type": "boolean",
+          "description": "Whether the order moved into finalized Comax order history."
+        },
+        "inquiryOpened": {
+          "type": "boolean",
+          "description": "Whether a dedicated Rami inquiry/handoff was opened."
+        },
+        "sourceChannel": {
+          "type": "string",
+          "description": "Origin channel of the monitored order.",
+          "enum": ["whatsapp", "simulator", "manual", "bridge"]
+        },
+        "notes": {
+          "type": "string",
+          "description": "Dispatcher or Rami notes.",
+          "maxLength": 1500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "contactPhoneKey",
+        "rawPhone",
+        "customerNo",
+        "contactName",
+        "exceptionType",
+        "exceptionReason",
+        "status",
+        "comaxOrderNumber",
+        "rawRequestText",
+        "verifiedItems",
+        "unrecognizedItems",
+        "openDepositsSummary",
+        "targetSite",
+        "unloadingType",
+        "requestedTime",
+        "localTimeIL",
+        "approvedAtIL",
+        "comaxRecordedAtIL",
+        "inHistory",
+        "inquiryOpened",
+        "sourceChannel",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -856,6 +1017,12 @@
         "$ref": "#/entities/NoaSimulatorRun"
       },
       "description": "Persisted simulator questions, AI replies, and performance metrics."
+    },
+    "/order_monitors/{monitorId}": {
+      "schema": {
+        "$ref": "#/entities/OrderMonitor"
+      },
+      "description": "Monitored customer orders with normalized phone keys, isolated unrecognized SKUs, deposit checks, and Comax history."
     }
   }
 }

@@ -24,6 +24,11 @@ import {
   InquiryCategory,
   InquiryStatus,
   NoaInquiryDoc,
+  OrderExceptionType,
+  OrderMonitorDoc,
+  OrderMonitorStatus,
+  OrderUnrecognizedItem,
+  OrderVerifiedItem,
   WhatsappContactMemory,
 } from '../types/noaWorkspace';
 
@@ -904,6 +909,100 @@ export async function fetchLocalBridgeSnapshot(
         .map((m) => normalizeBridgeChatMessage(m))
         .filter((m): m is BridgeChatMessage => Boolean(m));
 
+      const rawOrderMonitors = Array.isArray(data.orderMonitors) ? data.orderMonitors : [];
+      const orderMonitors: OrderMonitorDoc[] = rawOrderMonitors
+        .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object'))
+        .map((o, idx) => {
+          const phoneKey = normalizePhoneKey(String(o.contactPhoneKey || o.rawPhone || '')) || String(o.contactPhoneKey || 'unknown');
+          const statusVal = String(o.status || 'pending_rami_approval');
+          const status: OrderMonitorStatus =
+            statusVal === 'approved_for_comax' ||
+            statusVal === 'comax_recorded' ||
+            statusVal === 'rejected'
+              ? statusVal
+              : 'pending_rami_approval';
+          const excVal = String(o.exceptionType || 'none');
+          const exceptionType: OrderExceptionType =
+            excVal === 'container_swap' ||
+            excVal === 'unrecognized_items' ||
+            excVal === 'deposit_check' ||
+            excVal === 'special_logistics'
+              ? excVal
+              : 'none';
+          const verifiedItems: OrderVerifiedItem[] = Array.isArray(o.verifiedItems)
+            ? o.verifiedItems
+                .filter((v): v is Record<string, unknown> => Boolean(v && typeof v === 'object'))
+                .slice(0, 50)
+                .map((v, vIdx) => ({
+                  id: String(v.id || `v_${idx}_${vIdx}`),
+                  sku: String(v.sku || ''),
+                  name: String(v.name || ''),
+                  quantity: Math.max(0, Number(v.quantity || 1)),
+                  unit: String(v.unit || 'יחידה'),
+                  rawText: String(v.rawText || ''),
+                  source:
+                    v.source === 'logistics_dictionary' ||
+                    v.source === 'delivery_sheet' ||
+                    v.source === 'manual_match'
+                      ? v.source
+                      : 'catalog',
+                  depositNote: v.depositNote ? String(v.depositNote) : undefined,
+                }))
+            : [];
+          const unrecognizedItems: OrderUnrecognizedItem[] = Array.isArray(o.unrecognizedItems)
+            ? o.unrecognizedItems
+                .filter((u): u is Record<string, unknown> => Boolean(u && typeof u === 'object'))
+                .slice(0, 50)
+                .map((u, uIdx) => ({
+                  id: String(u.id || `u_${idx}_${uIdx}`),
+                  rawText: String(u.rawText || ''),
+                  requestedQty: Math.max(0, Number(u.requestedQty || 1)),
+                  requestedUnit: String(u.requestedUnit || 'יחידה'),
+                  status: u.status === 'matched' ? 'matched' : 'unrecognized',
+                  statusLabel: String(
+                    u.statusLabel || (u.status === 'matched' ? 'שויך למק״ט' : 'לא מזוהה / לבדיקה'),
+                  ),
+                  assignedSku: String(u.assignedSku || ''),
+                  assignedName: String(u.assignedName || ''),
+                  matchedAtIL: u.matchedAtIL ? String(u.matchedAtIL) : undefined,
+                }))
+            : [];
+          return {
+            id: String(o.id || `bridge_om_${idx}`),
+            ownerId: 'bridge',
+            contactPhoneKey: phoneKey,
+            rawPhone: String(o.rawPhone || formatDisplayPhone(phoneKey)),
+            customerNo: String(o.customerNo || ''),
+            contactName: String(o.contactName || formatDisplayPhone(phoneKey) || 'לקוח'),
+            exceptionType,
+            exceptionReason: String(o.exceptionReason || ''),
+            status,
+            comaxOrderNumber: String(o.comaxOrderNumber || ''),
+            rawRequestText: String(o.rawRequestText || ''),
+            verifiedItems,
+            unrecognizedItems,
+            openDepositsSummary: String(o.openDepositsSummary || ''),
+            targetSite: String(o.targetSite || ''),
+            unloadingType: String(o.unloadingType || ''),
+            requestedTime: String(o.requestedTime || ''),
+            localTimeIL: String(o.localTimeIL || ''),
+            approvedAtIL: String(o.approvedAtIL || ''),
+            comaxRecordedAtIL: String(o.comaxRecordedAtIL || ''),
+            inHistory: Boolean(o.inHistory),
+            inquiryOpened: Boolean(o.inquiryOpened),
+            sourceChannel:
+              o.sourceChannel === 'whatsapp' ||
+              o.sourceChannel === 'simulator' ||
+              o.sourceChannel === 'manual'
+                ? o.sourceChannel
+                : 'bridge',
+            notes: String(o.notes || ''),
+            createdAtMs: Number(o.createdAtMs || toMillis(o.createdAt) || Date.now()),
+            updatedAtMs: Number(o.updatedAtMs || toMillis(o.updatedAt) || Date.now()),
+            source: 'bridge',
+          };
+        });
+
       return {
         reachable: true,
         checkedAt,
@@ -918,6 +1017,7 @@ export async function fetchLocalBridgeSnapshot(
             : {},
         chatSummaries,
         recentMessages,
+        orderMonitors,
       };
     }
 

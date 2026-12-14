@@ -2236,6 +2236,9 @@ function buildDailyReportForRami() {
     : 0;
   const activeTasks = noaTasks.filter((t) => t.status === 'active');
   const dueTodayTasks = activeTasks.filter((t) => taskDueToday(t, n));
+  const omStats = typeof getOrderMonitorStatsServer === 'function'
+    ? getOrderMonitorStatsServer(n.date)
+    : { pendingApproval: 0, unrecognizedCount: 0, recordedToday: 0, totalRecorded: 0, recentComaxNumbers: [] };
   const mutedCount = agentState.chatMutes && typeof agentState.chatMutes === 'object'
     ? Object.keys(agentState.chatMutes).length
     : 0;
@@ -2243,8 +2246,10 @@ function buildDailyReportForRami() {
   const activeChameleon = chameleonState.get(getOwnerPhone()) || chameleonState.get(onlyDigits(getOwnerLidJid())) || '';
 
   const bullets = [
-    \`📅 *תאריך:* \${fmtILDate(n)} · שעה \${n.hm}\`,
+    \`📅 *תאריך:* \${fmtILDate(n)} · שעה \${n.hm} (Asia/Jerusalem)\`,
     \`💬 *שיחות פעילות היום:* \${activeTodayCount} (עסקי: \${businessActiveToday} | אישי: \${personalActiveToday}) מתוך \${totalContacts} כרטיסים\`,
+    \`📦 *ניטור הזמנות וקומקס:* ממתינים לאישור ראמי: \${omStats.pendingApproval} | פריטים לא מזוהים: \${omStats.unrecognizedCount} | תועדו בקומקס היום: \${omStats.recordedToday} (סה״כ \${omStats.totalRecorded})\`,
+    omStats.recentComaxNumbers.length ? \`🧾 *הזמנות קומקס אחרונות:* \${omStats.recentComaxNumbers.join(', ')}\` : null,
     \`🧠 *זיכרון שיחות:* \${semanticToday} רשומות מהיום (סה״כ \${semanticTotal} במאגר הסמנטי)\`,
     \`📋 *משימות פעילות:* \${activeTasks.length} (מתוכן \${dueTodayTasks.length} להיום)\`,
     lastOrderSummary ? \`🚚 *הזמנה/פנייה אחרונה:* \${lastOrderSummary}\` : null,
@@ -2258,7 +2263,7 @@ function buildDailyReportForRami() {
     emoji: '📊',
     headline: 'דוח יומי מרוכז לראמי — נועה AI',
     bullets,
-    footer: 'קשר רציף פעיל ל-+972508861080 ו-+140901368230048 · אפשר להשיב "זיקית קבלן", "משימות" או כל שאלה חופשית.'
+    footer: 'קשר רציף פעיל ל-+972508861080 ו-+140901368230048 · אפשר להשיב "ממתינים", "קומקס <טל> <מס>", "זיקית קבלן" או כל שאלה חופשית.'
   });
 }
 
@@ -4164,6 +4169,580 @@ function buildLiveChatSummariesAndRecent() {
   };
 }
 
+// ==============================================================================
+// פרוטוקול ניטור הזמנות לקוחות, הצלבת מק״טים ותיעוד קומקס (Asia/Jerusalem)
+// ==============================================================================
+const ORDER_MONITORS_FILE = path.join(MEMORY_ROOT_DIR, 'order_monitors.json');
+let orderMonitorsStore = [];
+let orderMonitorsLoaded = false;
+
+const ORDER_LOGISTICS_SLANG_DICTIONARY = [
+  { sku: 'AD700', name: 'דבק קרמיקה AD700 ח. סבן', unit: 'שק', aliases: ['דבק ad700', 'ad700', 'איי די 700', 'דבק גרניט פורצלן', 'דבק 700'], hasDeposit: true, depositLabel: 'משטח עץ תקני' },
+  { sku: 'CEM-25', name: 'מלט פורטלנד אפור 25 ק״ג', unit: 'שק', aliases: ['מלט', 'צמנט', 'שקי מלט', 'שק מלט', 'פורטלנד'], hasDeposit: true, depositLabel: 'משטח עץ תקני' },
+  { sku: 'SAND-BULK', name: 'חול בניין מסונן בבלה', unit: 'בלה', aliases: ['חול', 'בלה חול', 'בלות חול', 'זיוזיף', 'חול מחצבה'], hasDeposit: true, depositLabel: 'בלה רב פעמית (פיקדון)' },
+  { sku: 'SUMSUM-BULK', name: 'שומשום גרוס בבלה', unit: 'בלה', aliases: ['שומשום', 'סומסום', 'בלה שומשום', 'בלות שומשום', 'חצץ שומשום'], hasDeposit: true, depositLabel: 'בלה רב פעמית (פיקדון)' },
+  { sku: 'BLK-20', name: 'בלוק איטונג/בטון 20 תקני', unit: 'משטח', aliases: ['בלוק 20', 'בלוקים 20', 'משטח בלוקים', 'איטונג 20'], hasDeposit: true, depositLabel: 'משטח בלוקים' },
+  { sku: 'BLK-10', name: 'בלוק מחיצות 10 תקני', unit: 'משטח', aliases: ['בלוק 10', 'בלוקים 10', 'מחיצות 10'], hasDeposit: true, depositLabel: 'משטח בלוקים' },
+  { sku: 'PLASTER-25', name: 'טיח גבס / צמנטי 25 ק״ג', unit: 'שק', aliases: ['טיח', 'טיח שחור', 'טיח לבן', 'שפכטל', 'שקי טיח'], hasDeposit: true, depositLabel: 'משטח עץ' },
+  { sku: 'IRON-MESH', name: 'רשת ברזל מרותכת 6 מ״מ', unit: 'יחידה', aliases: ['רשת ברזל', 'רשתות ברזל', 'ברזל זיון', 'פלאחים'], hasDeposit: false, depositLabel: '' },
+  { sku: 'GYP-STD', name: 'לוח גבס לבן סטנדרט 12.5 מ״מ', unit: 'לוח', aliases: ['גבס', 'לוחות גבס', 'לוח גבס', 'גבס לבן'], hasDeposit: true, depositLabel: 'משטח גבס' },
+  { sku: 'CONT-8M', name: 'מכולת פסולת בניין 8 קוב (שירות החלפה)', unit: 'מכולה', aliases: ['החלפת מכולה', 'מכולה', 'מכולת פסולת', 'פינוי מכולה'], hasDeposit: false, depositLabel: 'שירות מכולה מתואם' }
+];
+
+function formatIsraelTimestampFull(tsInput = Date.now()) {
+  try {
+    const dt = new Date(tsInput);
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Jerusalem',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).formatToParts(dt).map((p) => [p.type, p.value]));
+    const h = String(+parts.hour % 24).padStart(2, '0');
+    return \`\${parts.day}/\${parts.month}/\${parts.year} \${h}:\${parts.minute}\`;
+  } catch {
+    return new Date(tsInput || Date.now()).toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+function getOrderMonitorStatusLabelServer(status) {
+  switch (status) {
+    case 'pending_rami_approval':
+      return 'ממתין לאישור רמי';
+    case 'approved_for_comax':
+      return 'אושר להזנה לקומקס';
+    case 'comax_recorded':
+      return 'תועד בקומקס · בהיסטוריה';
+    default:
+      return 'ממתין לבדיקה';
+  }
+}
+
+function ensureOrderMonitorsLoaded() {
+  if (orderMonitorsLoaded) return orderMonitorsStore;
+  orderMonitorsLoaded = true;
+  ensureMemoryDirs();
+  const saved = readJsonSafe(ORDER_MONITORS_FILE, null);
+  orderMonitorsStore = Array.isArray(saved) ? saved : [];
+  return orderMonitorsStore;
+}
+
+function saveOrderMonitorsStore() {
+  ensureOrderMonitorsLoaded();
+  writeJsonAtomic(ORDER_MONITORS_FILE, orderMonitorsStore.slice(0, 400));
+}
+
+function listOrderMonitors(limit = 80) {
+  ensureOrderMonitorsLoaded();
+  return orderMonitorsStore
+    .slice()
+    .sort((a, b) => Number(b.updatedAtMs || 0) - Number(a.updatedAtMs || 0))
+    .slice(0, Math.min(250, Math.max(1, Number(limit) || 80)));
+}
+
+function getOrderMonitorStatsServer(todayDateStr = nowIL().date) {
+  const all = listOrderMonitors(250);
+  const pendingApproval = all.filter((m) => m.status === 'pending_rami_approval').length;
+  const unrecognizedCount = all.reduce(
+    (sum, m) => sum + (Array.isArray(m.unrecognizedItems) ? m.unrecognizedItems.filter((u) => !u.matchedSku).length : 0),
+    0
+  );
+  const recorded = all.filter((m) => m.status === 'comax_recorded' || Boolean(m.comaxOrderNumber));
+  const recordedToday = recorded.filter((m) => String(m.comaxRecordedAt || m.updatedAt || '').startsWith(todayDateStr)).length;
+  const recentComaxNumbers = recorded
+    .map((m) => m.comaxOrderNumber)
+    .filter(Boolean)
+    .slice(0, 5)
+    .map((num) => \`#\${num}\`);
+  return {
+    pendingApproval,
+    unrecognizedCount,
+    recordedToday,
+    totalRecorded: recorded.length,
+    recentComaxNumbers
+  };
+}
+
+function broadcastOrderMonitorSSE(monitor) {
+  if (!monitor || sseChatClients.size === 0) return;
+  const payloadJson = JSON.stringify(monitor);
+  for (const client of Array.from(sseChatClients)) {
+    try {
+      client.res.write(\`event: order_monitor\\ndata: \${payloadJson}\\n\\n\`, 'utf8');
+    } catch (_) {
+      sseChatClients.delete(client);
+    }
+  }
+}
+
+function detectLogisticsExceptionServer(rawText = '') {
+  const txt = String(rawText || '').trim();
+  if (!txt) return { hasException: false, exceptionType: 'none', reason: '' };
+  if (/דודי\\s*שטיכמוס|דודי\\s*אוזנה|החלפת\\s*מכולה|מכולת\\s*פסולת|פינוי\\s*מכולה/i.test(txt)) {
+    return {
+      hasException: true,
+      exceptionType: 'container_swap',
+      reason: 'פנייה חריגה/לוגיסטית (דודי שטיכמוס / דודי אוזנה / החלפת מכולה) — נדרש אישור ראמי לפני יצירת הזמנה'
+    };
+  }
+  if (/מנוף\\s*מיוחד|הנפה\\s*לגג|רחוב\\s*צר|גישה\\s*בעייתית|משאית\\s*סמי|דחוף\\s*להיום/i.test(txt)) {
+    return {
+      hasException: true,
+      exceptionType: 'crane_or_special_haul',
+      reason: 'דרישת הובלה/מנוף מיוחדת — ממתין לאישור סידור עבודה של ראמי'
+    };
+  }
+  return { hasException: false, exceptionType: 'none', reason: '' };
+}
+
+function extractDepositsSummaryServer(rawText = '', verifiedItems = []) {
+  const parts = [];
+  const lower = String(rawText || '');
+  if (/בלות|בלה/i.test(lower) || verifiedItems.some((i) => /בלה/.test(String(i.unit || '') + ' ' + String(i.depositLabel || '')))) {
+    parts.push('בדיקת יתרת/פיקדון בלות (חיוב-זיכוי בהחזרה)');
+  }
+  if (/משטח|פלטה|פלטות|משטחים/i.test(lower) || verifiedItems.some((i) => /משטח/.test(String(i.depositLabel || '') + ' ' + String(i.unit || '')))) {
+    parts.push('בדיקת יתרת/פיקדון משטחי עץ תקניים בקומקס');
+  }
+  if (/מכולה|שטיכמוס|אוזנה/i.test(lower)) {
+    parts.push('בדיקת תיאום החלפת מכולה / פיקדון שירות');
+  }
+  return Array.from(new Set(parts)).join(' · ');
+}
+
+function matchFromBuiltInLogisticsDict(queryText) {
+  const normQ = normalizeCatalogText(queryText);
+  if (!normQ) return null;
+  for (const entry of ORDER_LOGISTICS_SLANG_DICTIONARY) {
+    if (normQ.includes(normalizeCatalogText(entry.sku))) {
+      return entry;
+    }
+    for (const alias of entry.aliases) {
+      const normA = normalizeCatalogText(alias);
+      if (normA && normQ.includes(normA)) {
+        return entry;
+      }
+    }
+  }
+  return null;
+}
+
+async function parseOrderMaterialsServer(rawText = '') {
+  const rawLines = String(rawText || '')
+    .split(/[\\n;]+/)
+    .flatMap((line) => (line.includes(',') && !/טלפון|כתובת|הערות/i.test(line) ? line.split(',') : [line]))
+    .map((l) => l.replace(/^[•\\-*\\u2022]+/, '').trim())
+    .filter((l) => l.length >= 2)
+    .filter((l) => !/^(?:כתובת|מועד|פריקה|טלפון|לקוח)\\s*[:\\-]/i.test(l));
+
+  const verifiedItems = [];
+  const unrecognizedItems = [];
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const qtyMatch = line.match(/(\\d+(?:\\.\\d+)?)\\s*(שקים|שק|משטחים|משטח|בלות|בלה|יחידות|יחידה|יח׳|יח|לוחות|לוח|קוב|מכולה|מכולות|מ\\"ר|מטר)?/i);
+    const requestedQty = qtyMatch ? Number(qtyMatch[1]) : 1;
+    const requestedUnit = (qtyMatch && qtyMatch[2]) ? String(qtyMatch[2]).trim() : 'יחידה';
+    const cleanedDesc = line
+      .replace(/(\\d+(?:\\.\\d+)?)\\s*(שקים|שק|משטחים|משטח|בלות|בלה|יחידות|יחידה|יח׳|יח|לוחות|לוח|קוב|מכולה|מכולות|מ\\"ר|מטר)?/gi, ' ')
+      .replace(/\\s+/g, ' ')
+      .trim() || line;
+
+    let matchedProd = await matchProductFromCatalog(cleanedDesc).catch(() => null);
+    if (!matchedProd) {
+      const dictHit = matchFromBuiltInLogisticsDict(line);
+      if (dictHit) {
+        matchedProd = {
+          sku: dictHit.sku,
+          name: dictHit.name,
+          unit: dictHit.unit,
+          deposit: dictHit.hasDeposit ? dictHit.depositLabel : ''
+        };
+      }
+    }
+
+    if (matchedProd && (matchedProd.sku || matchedProd.name)) {
+      verifiedItems.push({
+        id: \`vi_\${Date.now().toString(36)}_\${i}\`,
+        rawText: line,
+        sku: String(matchedProd.sku || 'GEN').trim(),
+        name: String(matchedProd.name || cleanedDesc).trim(),
+        qty: Number.isFinite(requestedQty) && requestedQty > 0 ? requestedQty : 1,
+        quantity: Number.isFinite(requestedQty) && requestedQty > 0 ? requestedQty : 1,
+        unit: String(matchedProd.unit || requestedUnit || 'יחידה').trim(),
+        depositLabel: String(matchedProd.deposit || '').trim(),
+        depositNote: String(matchedProd.deposit || '').trim(),
+        source: 'logistics_dictionary',
+        matchedBy: 'catalog_and_dictionary'
+      });
+    } else {
+      unrecognizedItems.push({
+        id: \`ui_\${Date.now().toString(36)}_\${i}_\${nodeCrypto.randomBytes(2).toString('hex')}\`,
+        rawText: line,
+        requestedQty: Number.isFinite(requestedQty) && requestedQty > 0 ? requestedQty : 1,
+        requestedUnit,
+        status: 'unrecognized',
+        statusLabel: 'לא מזוהה / לבדיקה',
+        assignedSku: '',
+        assignedName: ''
+      });
+    }
+  }
+
+  return { verifiedItems, unrecognizedItems };
+}
+
+function findOrderMonitorByIdOrPhone(idOrPhone) {
+  ensureOrderMonitorsLoaded();
+  const q = String(idOrPhone || '').trim();
+  if (!q) return null;
+  const exact = orderMonitorsStore.find((m) => m.id === q);
+  if (exact) return exact;
+  const normPhone = normalizeContactPhoneKey(q);
+  const digits = onlyDigits(q);
+  return orderMonitorsStore.find((m) => {
+    if (normPhone && (m.phoneKey === normPhone || m.canonicalKey === normPhone)) return true;
+    if (digits.length >= 7) {
+      const mDigits = onlyDigits(m.phoneKey || m.normalizedPhone || '');
+      if (mDigits && mDigits.endsWith(digits.slice(-9))) return true;
+    }
+    return false;
+  }) || null;
+}
+
+function formatOrderMonitorWhatsAppAlert(monitor, opts = {}) {
+  const headline = opts.headline || (monitor.status === 'comax_recorded'
+    ? \`הזמנה תועדה בקומקס (#\${monitor.comaxOrderNumber})\`
+    : monitor.status === 'pending_rami_approval'
+      ? 'ניטור הזמנה — ממתין לאישור רמי'
+      : 'כרטיס ניטור הזמנה וקומקס');
+  const lines = [
+    \`👤 *לקוח:* \${monitor.customerName || 'לקוח מזוהה'} · 📞 \${monitor.phoneKey}\`,
+    \`🕒 *זמן מקומי (Asia/Jerusalem):* \${monitor.localTimestamp || formatIsraelTimestampFull(monitor.createdAtMs)}\`,
+    \`📌 *סטטוס:* \${getOrderMonitorStatusLabelServer(monitor.status)}\`,
+    monitor.exceptionReason ? \`⚠️ *חריג לוגיסטי:* \${monitor.exceptionReason}\` : null,
+    monitor.verifiedItems?.length
+      ? \`✅ *פריטים מזוהים (\${monitor.verifiedItems.length}):* \${monitor.verifiedItems.map((v) => \`[\${v.sku}] \${v.name} × \${v.qty} \${v.unit}\`).join(' | ')}\`
+      : null,
+    monitor.unrecognizedItems?.length
+      ? \`🟠 *פריטים לא מזוהים / לבדיקה (\${monitor.unrecognizedItems.length}):*\\n\${monitor.unrecognizedItems.map((u, idx) => \`   \${idx + 1}. "\${u.rawText}" (כמות: \${u.requestedQty} \${u.requestedUnit}) — לא מזוהה / לבדיקה\`).join('\\n')}\`
+      : null,
+    monitor.depositsSummary ? \`🪵 *פיקדונות/יתרות לבדיקה:* \${monitor.depositsSummary}\` : null,
+    monitor.comaxOrderNumber ? \`🧾 *מס׳ הזמנה בקומקס:* \${monitor.comaxOrderNumber}\` : null
+  ].filter(Boolean);
+
+  return formatNoaWhatsAppReply({
+    emoji: monitor.status === 'comax_recorded' ? '✅' : monitor.exceptionFlag ? '🚨' : '📦',
+    headline,
+    bullets: lines,
+    footer: monitor.status === 'comax_recorded'
+      ? 'הועבר להיסטוריית הזמנות, לדוח היומי ולזיכרון שיחות עבר.'
+      : \`פעולות מהירות בווטסאפ: "אשר \${monitor.phoneKey}" | "קומקס \${monitor.phoneKey} 621041" | "שייך \${monitor.phoneKey} 1 AD700" | "פנייה \${monitor.phoneKey}"\`
+  });
+}
+
+function syncOrderMonitorToRamiTask(monitor) {
+  if (!monitor) return null;
+  const taskId = monitor.linkedTaskId || \`om_\${monitor.id.slice(-6)}\`;
+  const existingIdx = noaTasks.findIndex((t) => t.id === taskId);
+  const now = nowIL();
+  const isDone = monitor.status === 'comax_recorded';
+  const unrecCount = (monitor.unrecognizedItems || []).length;
+  const titleParts = [
+    monitor.exceptionFlag ? '🚨 אישור חריג לוגיסטי' : '🧾 קליטה בקומקס',
+    monitor.customerName || monitor.phoneKey,
+    monitor.depositsSummary ? '(בדיקת פיקדונות)' : '',
+    unrecCount > 0 ? \`(\${unrecCount} לא מזוהים)\` : '',
+    monitor.comaxOrderNumber ? \`[קומקס #\${monitor.comaxOrderNumber}]\` : ''
+  ].filter(Boolean);
+
+  const taskObj = {
+    id: taskId,
+    kind: 'work',
+    title: titleParts.join(' · ').slice(0, 140),
+    dueDate: now.date,
+    dow: null,
+    dueTime: now.hm,
+    place: monitor.address || 'החרש 10 / הוד השרון · ח. סבן',
+    leadMin: 5,
+    status: isDone ? 'done' : 'active'
+  };
+
+  if (existingIdx >= 0) {
+    noaTasks[existingIdx] = { ...noaTasks[existingIdx], ...taskObj };
+  } else {
+    noaTasks.unshift(taskObj);
+  }
+  saveNoaTasks();
+  monitor.linkedTaskId = taskId;
+  return taskObj;
+}
+
+async function upsertOrderMonitorFromInput({
+  rawPhone = '',
+  rawChatId = '',
+  customerName = '',
+  customerNo = '',
+  rawRequestText = '',
+  address = '',
+  unloadingType = '',
+  requestedTime = '',
+  triggerSource = 'whatsapp',
+  notifyRamiFlag = true
+} = {}) {
+  ensureOrderMonitorsLoaded();
+  const phoneKey = resolveCanonicalKeyFromAliases([rawPhone, rawChatId]) || normalizeContactPhoneKey(rawPhone || rawChatId);
+  if (!phoneKey || isTargetBlockedBySafety(phoneKey) || isTargetBlockedBySafety(rawChatId)) {
+    return null;
+  }
+
+  let contactDoc = readContactMemoryDisk(phoneKey);
+  let resolvedName = String(customerName || contactDoc?.identity?.displayName || contactDoc?.business_context?.companyName || '').trim();
+  let resolvedCustomerNo = String(customerNo || contactDoc?.business_context?.customerNo || '').trim();
+  let pastOrdersSummary = '';
+
+  if (!resolvedName || !resolvedCustomerNo) {
+    const custRes = await callSabanBackend('find_customer', { phone: phoneKey, sender_phone: phoneKey }).catch(() => null);
+    if (custRes?.found) {
+      resolvedName = resolvedName || String(custRes.customerName || custRes.firstName || '').trim();
+      resolvedCustomerNo = resolvedCustomerNo || String(custRes.customerNo || '').trim();
+    }
+  }
+  const ordersRes = await callSabanBackend('get_orders', { phone: phoneKey }).catch(() => null);
+  if (ordersRes?.ok && Array.isArray(ordersRes.orders) && ordersRes.orders.length > 0) {
+    pastOrdersSummary = \`\${ordersRes.orders.length} תעודות משלוח קודמות\`;
+  }
+
+  const exceptionInfo = detectLogisticsExceptionServer(rawRequestText);
+  const { verifiedItems, unrecognizedItems } = await parseOrderMaterialsServer(rawRequestText);
+  const depositsSummary = extractDepositsSummaryServer(rawRequestText, verifiedItems);
+  const requiresApproval = Boolean(exceptionInfo.hasException || unrecognizedItems.length > 0 || Boolean(depositsSummary));
+  const initialStatus = requiresApproval ? 'pending_rami_approval' : 'approved_for_comax';
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const monitor = {
+    id: \`ord_\${nowMs.toString(36)}_\${nodeCrypto.randomBytes(2).toString('hex')}\`,
+    phoneKey,
+    contactPhoneKey: phoneKey,
+    rawPhone: String(rawPhone || rawChatId || phoneKey),
+    canonicalKey: phoneKey,
+    rawChatId: String(rawChatId || rawPhone || phoneKey),
+    customerName: resolvedName || phoneKey,
+    contactName: resolvedName || phoneKey,
+    customerNo: resolvedCustomerNo,
+    pastOrdersSummary,
+    rawRequestText: String(rawRequestText || '').slice(0, 3000),
+    address: String(address || '').slice(0, 300),
+    targetSite: String(address || '').slice(0, 300),
+    unloadingType: String(unloadingType || '').slice(0, 80),
+    requestedTime: String(requestedTime || '').slice(0, 80),
+    status: initialStatus,
+    statusLabel: getOrderMonitorStatusLabelServer(initialStatus),
+    exceptionFlag: exceptionInfo.hasException,
+    exceptionType: exceptionInfo.exceptionType,
+    exceptionReason: exceptionInfo.reason,
+    requiresDepositCheck: Boolean(depositsSummary),
+    depositsSummary,
+    openDepositsSummary: depositsSummary,
+    verifiedItems,
+    unrecognizedItems,
+    comaxOrderNumber: '',
+    inHistory: false,
+    inquiryOpened: exceptionInfo.hasException,
+    triggerSource,
+    sourceChannel: triggerSource === 'ui_ingest' ? 'manual' : 'whatsapp',
+    localTimestamp: formatIsraelTimestampFull(nowMs),
+    localTimeIL: formatIsraelTimestampFull(nowMs),
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    createdAtMs: nowMs,
+    updatedAtMs: nowMs
+  };
+
+  syncOrderMonitorToRamiTask(monitor);
+  orderMonitorsStore.unshift(monitor);
+  saveOrderMonitorsStore();
+  broadcastOrderMonitorSSE(monitor);
+
+  if (contactDoc) {
+    recordContactTurn(contactDoc, {
+      role: 'user',
+      text: '',
+      stage: initialStatus === 'pending_rami_approval' ? 'RAMI_APPROVAL_WAIT' : 'COMAX_READY',
+      intent: 'ORDER_MONITORED',
+      businessPatch: {
+        customerNo: resolvedCustomerNo || contactDoc.business_context?.customerNo || '',
+        companyName: resolvedName || contactDoc.business_context?.companyName || '',
+        openOrdersSummary: \`[\${monitor.localTimestamp}] \${getOrderMonitorStatusLabelServer(monitor.status)}: \${String(rawRequestText || '').slice(0, 220)}\`,
+        lastOrderAt: nowIso
+      }
+    });
+  }
+
+  if (notifyRamiFlag && !agentState.allMuted) {
+    const alertText = formatOrderMonitorWhatsAppAlert(monitor);
+    notifyRami(alertText).catch(() => {});
+    sendOneSignalPushToRami({
+      title: monitor.exceptionFlag
+        ? \`🚨 חריג לוגיסטי ממתין לאישור · \${monitor.customerName}\`
+        : \`📦 ניטור הזמנה לקומקס · \${monitor.customerName}\`,
+      message: [
+        monitor.exceptionReason || \`\${verifiedItems.length} מזוהים · \${unrecognizedItems.length} לבדיקה\`,
+        monitor.depositsSummary || '',
+        monitor.phoneKey
+      ].filter(Boolean).join(' · '),
+      dedupKey: \`order_monitor:\${monitor.id}\`,
+      category: monitor.exceptionFlag ? 'handoff' : 'task',
+      url: '/?screen=knowledge',
+      ignoreMute: true,
+      data: { monitorId: monitor.id, phoneKey: monitor.phoneKey, status: monitor.status }
+    }).catch(() => {});
+  }
+
+  return monitor;
+}
+
+function approveOrderMonitorServer(idOrPhone, actor = 'ראמי') {
+  const m = findOrderMonitorByIdOrPhone(idOrPhone);
+  if (!m) return null;
+  if (m.status !== 'comax_recorded') {
+    m.status = 'approved_for_comax';
+    m.statusLabel = getOrderMonitorStatusLabelServer(m.status);
+  }
+  m.ramiApprovedAt = new Date().toISOString();
+  m.ramiApprovedBy = actor;
+  m.updatedAt = m.ramiApprovedAt;
+  m.updatedAtMs = Date.now();
+  m.localTimestamp = formatIsraelTimestampFull(m.updatedAtMs);
+  syncOrderMonitorToRamiTask(m);
+  saveOrderMonitorsStore();
+  broadcastOrderMonitorSSE(m);
+  return m;
+}
+
+function matchOrderUnrecognizedItemServer(idOrPhone, { itemId = '', itemIndex = -1, sku = '', matchedName = '', unit = '' } = {}) {
+  const m = findOrderMonitorByIdOrPhone(idOrPhone);
+  if (!m) return { ok: false, error: 'monitor_not_found' };
+  const cleanSku = String(sku || '').trim().toUpperCase();
+  if (!cleanSku) return { ok: false, error: 'missing_sku' };
+
+  const list = Array.isArray(m.unrecognizedItems) ? m.unrecognizedItems : [];
+  let idx = itemId ? list.findIndex((x) => x.id === itemId) : Number(itemIndex);
+  if (idx < 0 || idx >= list.length) {
+    if (list.length === 1) idx = 0;
+    else return { ok: false, error: 'unrecognized_item_not_found' };
+  }
+
+  const target = list[idx];
+  list.splice(idx, 1);
+  m.unrecognizedItems = list;
+  m.verifiedItems = Array.isArray(m.verifiedItems) ? m.verifiedItems : [];
+  m.verifiedItems.push({
+    id: \`vi_manual_\${Date.now().toString(36)}\`,
+    rawText: target.rawText,
+    sku: cleanSku,
+    name: String(matchedName || \`מק״ט \${cleanSku} (\${target.rawText})\`).trim(),
+    qty: Number(target.requestedQty || 1),
+    quantity: Number(target.requestedQty || 1),
+    unit: String(unit || target.requestedUnit || 'יחידה').trim(),
+    depositLabel: '',
+    depositNote: '',
+    source: 'manual_match',
+    matchedBy: 'rami_manual'
+  });
+
+  if (m.status === 'pending_rami_approval' && !m.exceptionFlag && m.unrecognizedItems.length === 0) {
+    m.status = 'approved_for_comax';
+    m.statusLabel = getOrderMonitorStatusLabelServer(m.status);
+  }
+  m.updatedAt = new Date().toISOString();
+  m.updatedAtMs = Date.now();
+  syncOrderMonitorToRamiTask(m);
+  saveOrderMonitorsStore();
+  broadcastOrderMonitorSSE(m);
+  return { ok: true, monitor: m };
+}
+
+function recordComaxOrderServer(idOrPhone, comaxOrderNumber, notes = '') {
+  const m = findOrderMonitorByIdOrPhone(idOrPhone);
+  if (!m) return null;
+  const cleanNum = String(comaxOrderNumber || '').trim();
+  if (!cleanNum) return null;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  m.comaxOrderNumber = cleanNum;
+  m.status = 'comax_recorded';
+  m.statusLabel = getOrderMonitorStatusLabelServer('comax_recorded');
+  m.inHistory = true;
+  m.comaxRecordedAt = nowIso;
+  m.updatedAt = nowIso;
+  m.updatedAtMs = nowMs;
+  m.localTimestamp = formatIsraelTimestampFull(nowMs);
+  if (notes) m.notes = String(notes).slice(0, 600);
+
+  syncOrderMonitorToRamiTask(m);
+  saveOrderMonitorsStore();
+  broadcastOrderMonitorSSE(m);
+
+  const doc = readContactMemoryDisk(m.phoneKey);
+  if (doc) {
+    const itemsDesc = (m.verifiedItems || []).map((v) => \`\${v.name} (\${v.sku}) ×\${v.qty}\`).join(', ') || m.rawRequestText.slice(0, 120);
+    recordContactTurn(doc, {
+      role: 'assistant',
+      text: \`הזמנה תועדה בקומקס מס׳ \${cleanNum} (\${m.localTimestamp}): \${itemsDesc}\`,
+      stage: 'ORDER_COMPLETED',
+      intent: 'COMAX_RECORDED',
+      businessPatch: {
+        openOrdersSummary: \`קומקס #\${cleanNum} (\${m.localTimestamp}): \${itemsDesc}\`,
+        lastOrderAt: nowIso
+      }
+    });
+  }
+
+  semanticMemoryStore.saveConversation({
+    chatId: m.phoneKey,
+    senderName: m.customerName || m.phoneKey,
+    role: 'assistant',
+    text: \`הזמנת לקוח \${m.customerName} (\${m.phoneKey}): \${m.rawRequestText}\`,
+    replyText: \`אושר ותועד בקומקס מס׳ \${cleanNum} בשעה \${m.localTimestamp} | פיקדונות: \${m.depositsSummary || 'תקין'}\`,
+    category: 'business',
+    metadata: { subCategory: 'comax_order', comaxOrderNumber: cleanNum, phoneKey: m.phoneKey, status: 'comax_recorded' }
+  }).catch(() => {});
+
+  return m;
+}
+
+function openOrderMonitorInquiryServer(idOrPhone, reason = '') {
+  const m = findOrderMonitorByIdOrPhone(idOrPhone);
+  if (!m) return null;
+  m.inquiryOpened = true;
+  m.inquiryReason = String(reason || 'נפתחה פנייה לבדיקת ראמי').slice(0, 300);
+  m.updatedAt = new Date().toISOString();
+  m.updatedAtMs = Date.now();
+  saveOrderMonitorsStore();
+  broadcastOrderMonitorSSE(m);
+
+  if (!agentState.allMuted) {
+    const alertText = formatOrderMonitorWhatsAppAlert(m, { headline: \`פנייה דחופה לראמי · \${m.customerName}\` });
+    notifyRami(alertText).catch(() => {});
+    sendOneSignalPushToRami({
+      title: \`🤝 פנייה לראמי מהניטור · \${m.customerName}\`,
+      message: \`\${m.inquiryReason} · טלפון: \${m.phoneKey}\`,
+      dedupKey: \`om_inquiry:\${m.id}:\${Math.floor(Date.now() / 60000)}\`,
+      category: 'handoff',
+      url: '/?screen=knowledge',
+      ignoreMute: true,
+      data: { monitorId: m.id, phoneKey: m.phoneKey }
+    }).catch(() => {});
+  }
+  return m;
+}
+
 const RAW_GEMINI_KEYS = Array.from(new Set((process.env.GEMINI_API_KEY || '').split(',').map((k) => k.trim()).filter(Boolean)));
 const GEMINI_API_KEY = RAW_GEMINI_KEYS[0] || '';
 const GEMINI_BACKUP_KEY = RAW_GEMINI_KEYS[1] || '';
@@ -4627,6 +5206,19 @@ async function runBrainTool(name, input, ctx) {
         });
         if (!res || !res.ok) return { ok: false, error: 'sheet_failed' };
         seen.add(key);
+
+        const orderMonitor = await upsertOrderMonitorFromInput({
+          rawPhone: ctx.phone,
+          rawChatId: ctx.chatId,
+          customerName: input.customerName || ctx.contactName || '',
+          rawRequestText: input.itemsText,
+          address: finalAddress,
+          unloadingType: input.unloadingType,
+          requestedTime: input.requestedTime,
+          triggerSource: 'ai_inject_order',
+          notifyRamiFlag: true
+        }).catch(() => null);
+
         if (ctx.contactDoc) {
           recordContactTurn(ctx.contactDoc, {
             role: 'assistant',
@@ -4644,7 +5236,15 @@ async function runBrainTool(name, input, ctx) {
         broadcastToDispatchGroup(
           \`🚨 כרטיס הזמנה חדש לסידור 🚨\\n\\n• לקוח: \${input.customerName} (📞 \${ctx.phone})\\n• יעד: \${finalAddress}\\n• פריטים: \${input.itemsText}\\n• פריקה מבוקשת: \${input.unloadingType}\\n• מועד מבוקש: \${input.requestedTime}\`
         ).catch(() => {});
-        return { ok: true, addressUsed: finalAddress };
+        return {
+          ok: true,
+          addressUsed: finalAddress,
+          monitorId: orderMonitor?.id || '',
+          monitorStatus: orderMonitor?.status || 'pending_rami_approval',
+          requiresRamiApproval: orderMonitor?.status === 'pending_rami_approval',
+          unrecognizedItems: orderMonitor?.unrecognizedItems || [],
+          depositsSummary: orderMonitor?.depositsSummary || ''
+        };
       }
       case 'handoff_to_human': {
         const tag = input.privateForRami ? '🔒 אישי' : '🤝 פנייה';
@@ -5373,6 +5973,36 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
       sessState.lastProduct = contactDoc.business_context.lastProduct;
     }
 
+    const detectedLogisticsExc = detectLogisticsExceptionServer(text);
+    if (detectedLogisticsExc.hasException) {
+      const excMonitor = await upsertOrderMonitorFromInput({
+        rawPhone: phone,
+        rawChatId: msg.from,
+        customerName: contactDoc?.identity?.displayName || profile?.customerName || profile?.firstName || '',
+        customerNo: profile?.customerNo || contactDoc?.business_context?.customerNo || '',
+        rawRequestText: text,
+        address: effectiveLocation?.label || effectiveLocation?.mapsUrl || (contactDoc?.business_context?.sites || [])[0] || '',
+        triggerSource: 'whatsapp_logistics_exception',
+        notifyRamiFlag: !isSimulatedChameleon
+      }).catch(() => null);
+
+      const ackLines = [
+        \`קיבלתי את פנייתך הלוגיסטית (\${contactDoc?.identity?.displayName || phone}) בשעה \${formatIsraelTimestampFull(Date.now())}.\`,
+        'הבקשה סווגה כמקרה לוגיסטי חריג בסטטוס *ממתין לאישור רמי* (ללא פתיחת הזמנה אוטומטית עד לאישור).',
+        excMonitor?.unrecognizedItems?.length
+          ? \`זוהו \${excMonitor.unrecognizedItems.length} שורות לבדיקה ידנית מול רמי.\`
+          : null,
+        excMonitor?.depositsSummary
+          ? \`נפתחה משימת בדיקת פיקדונות/קומקס: \${excMonitor.depositsSummary}.\`
+          : null,
+        'רמי קיבל התראה מיידית ויחזור אליך מיד עם האישור ✅'
+      ].filter(Boolean).join('\\n');
+
+      await sendAsNoa(msg.from, ackLines, msg);
+      commitTurn(ackLines, 'RAMI_APPROVAL_WAIT', 'ORDER_EXCEPTION_MONITOR');
+      return;
+    }
+
     const prodCmd = text.match(/^(?:מוצר|מילון\\s*לוגסטי|פרטי\\s*מוצר|כרטיס\\s*מוצר)\\s+(.+)$/i);
     if (prodCmd && prodCmd[1]) {
       const prodQuery = prodCmd[1].trim();
@@ -5657,6 +6287,13 @@ function isRamiCommand(bodyText) {
     norm.startsWith('חיפוש קצר ') ||
     norm.startsWith('חפשי בשיחות ') ||
     norm.startsWith('זיכרון סמנטי ') ||
+    norm === 'ממתינים' ||
+    norm === 'ניטור הזמנות' ||
+    norm === 'הזמנות קומקס' ||
+    norm.startsWith('אשר ') ||
+    norm.startsWith('קומקס ') ||
+    norm.startsWith('שייך ') ||
+    norm.startsWith('פנייה ') ||
     norm.includes('השתקה') ||
     norm.includes('ביטול השתקה') ||
     norm.includes('חזרי לענות') ||
@@ -5688,6 +6325,76 @@ async function handleRamiControlCommand(msg) {
       await replyTarget(simReply);
       return true;
     }
+  }
+
+  if (textNorm === 'ממתינים' || textNorm === 'ניטור הזמנות' || textNorm === 'הזמנות קומקס') {
+    const items = listOrderMonitors(30).filter((m) => m.status !== 'comax_recorded');
+    if (!items.length) {
+      await replyTarget('📦 *ניטור הזמנות וקומקס:* אין כרגע הזמנות פתוחות או ממתינות לאישור רמי ✅');
+      return true;
+    }
+    const bullets = items.slice(0, 8).map((m, idx) => {
+      const unrec = (m.unrecognizedItems || []).length;
+      return \`\${idx + 1}. *\${m.customerName}* (\${m.phoneKey}) — \${getOrderMonitorStatusLabelServer(m.status)} | מזוהים: \${(m.verifiedItems || []).length} | לבדיקה: \${unrec} | \${m.localTimestamp}\`;
+    });
+    await replyTarget(
+      formatNoaWhatsAppReply({
+        emoji: '📦',
+        headline: \`הזמנות ממתינות לטיפול ואישור רמי (\${items.length})\`,
+        bullets,
+        footer: 'פקודות: "אשר <טלפון>" | "קומקס <טלפון> <מס׳>" | "שייך <טלפון> <אינדקס> <מק״ט>" | "פנייה <טלפון>"'
+      })
+    );
+    return true;
+  }
+
+  const approveCmd = textTrimmed.match(/^אשר\\s+(\\S+)/i);
+  if (approveCmd && approveCmd[1]) {
+    const updated = approveOrderMonitorServer(approveCmd[1], 'רמי (ווטסאפ)');
+    if (!updated) {
+      await replyTarget(\`⚠️ לא נמצאה רשומת ניטור עבור "\${approveCmd[1]}". שלח "ממתינים" לרשימה.\`);
+      return true;
+    }
+    await replyTarget(formatOrderMonitorWhatsAppAlert(updated, { headline: 'אושר על ידי רמי — מוכן להזנה בקומקס ✅' }));
+    return true;
+  }
+
+  const comaxCmd = textTrimmed.match(/^קומקס\\s+(\\S+)\\s+(\\S+)(?:\\s+(.+))?$/i);
+  if (comaxCmd && comaxCmd[1] && comaxCmd[2]) {
+    const updated = recordComaxOrderServer(comaxCmd[1], comaxCmd[2], comaxCmd[3] || '');
+    if (!updated) {
+      await replyTarget(\`⚠️ לא נמצאה רשומת ניטור עבור "\${comaxCmd[1]}" או מספר קומקס חסר.\`);
+      return true;
+    }
+    await replyTarget(formatOrderMonitorWhatsAppAlert(updated));
+    return true;
+  }
+
+  const matchCmd = textTrimmed.match(/^שייך\\s+(\\S+)\\s+(?:(\\d+)\\s+)?(\\S+)(?:\\s+(.+))?$/i);
+  if (matchCmd && matchCmd[1] && matchCmd[3]) {
+    const idx = matchCmd[2] ? Number(matchCmd[2]) - 1 : -1;
+    const out = matchOrderUnrecognizedItemServer(matchCmd[1], {
+      itemIndex: idx,
+      sku: matchCmd[3],
+      matchedName: matchCmd[4] || ''
+    });
+    if (!out.ok) {
+      await replyTarget(\`⚠️ שיוך מק״ט נכשל (\${out.error}). דוגמה: שייך 0524404222 1 AD700\`);
+      return true;
+    }
+    await replyTarget(formatOrderMonitorWhatsAppAlert(out.monitor, { headline: \`מק״ט \${matchCmd[3].toUpperCase()} שויך בהצלחה ✅\` }));
+    return true;
+  }
+
+  const inquiryCmd = textTrimmed.match(/^פנייה\\s+(\\S+)(?:\\s+(.+))?$/i);
+  if (inquiryCmd && inquiryCmd[1]) {
+    const updated = openOrderMonitorInquiryServer(inquiryCmd[1], inquiryCmd[2] || 'פנייה דחופה לרמי');
+    if (!updated) {
+      await replyTarget(\`⚠️ לא נמצאה רשומת ניטור עבור "\${inquiryCmd[1]}".\`);
+      return true;
+    }
+    await replyTarget(\`🤝 נפתחה פנייה לרמי עבור *\${updated.customerName}* (\${updated.phoneKey}) ב-\${formatIsraelTimestampFull(Date.now())}.\`);
+    return true;
   }
 
   if (
@@ -5769,7 +6476,7 @@ async function handleRamiControlCommand(msg) {
 
   if (textNorm === 'מצב' || textNorm === 'סטטוס' || textNorm === 'נועה מצב' || textNorm === 'בדיקת בעלים') {
     const { tools, toolsets } = getBrainToolsRegistry();
-    await replyTarget(\`🫡 *סטטוס נועה AI (v\${LIVE_CONFIG.version}):*\\n• ערוץ בעלים פעיל: \${getOwnerPhone()} / \${onlyDigits(getOwnerLidJid())}\\n• מצב פיקוד: \${agentState.commandMode} (\${LIVE_CONFIG.agentHours})\\n• מודל פעיל: \${activeBrainProvider()} / \${LIVE_CONFIG.brainModel}\\n• כלים פתוחים לבעלים (\${toolsets.owner.length}): \${toolsets.owner.join(', ')}\\n• סימולציה: שלח "זיקית קבלן" / "דוח יומי"\`);
+    await replyTarget(\`🫡 *סטטוס נועה AI (v\${LIVE_CONFIG.version}):*\\n• ערוץ בעלים פעיל: \${getOwnerPhone()} / \${onlyDigits(getOwnerLidJid())}\\n• מצב פיקוד: \${agentState.commandMode} (\${LIVE_CONFIG.agentHours})\\n• מודל פעיל: \${activeBrainProvider()} / \${LIVE_CONFIG.brainModel}\\n• כלים פתוחים לבעלים (\${toolsets.owner.length}): \${toolsets.owner.join(', ')}\\n• סימולציה: שלח "זיקית קבלן" / "ממתינים" / "דוח יומי"\`);
     return true;
   }
 
@@ -5974,8 +6681,80 @@ app.get('/api/live-snapshot', (req, res) => {
     inquiries,
     chatSummaries,
     recentMessages,
-    tasks: Array.isArray(noaTasks) ? noaTasks : []
+    tasks: Array.isArray(noaTasks) ? noaTasks : [],
+    orderMonitors: listOrderMonitors(80)
   });
+});
+
+app.get('/api/order-monitors', (req, res) => {
+  const limit = Math.min(250, Math.max(1, Number(req.query?.limit || 80)));
+  const monitors = listOrderMonitors(limit);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  return res.json({
+    ok: true,
+    count: monitors.length,
+    stats: getOrderMonitorStatsServer(),
+    monitors
+  });
+});
+
+app.post('/api/order-monitors/ingest', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawPhone = String(body.rawPhone || body.phone || body.contactPhoneKey || body.phoneKey || body.chatId || '').trim();
+    const rawRequestText = String(body.rawRequestText || body.itemsText || body.text || '').trim();
+    if (!rawPhone || !rawRequestText) {
+      return res.status(400).json({ ok: false, error: 'missing_phone_or_request_text' });
+    }
+    const monitor = await upsertOrderMonitorFromInput({
+      rawPhone,
+      rawChatId: String(body.rawChatId || body.chatId || rawPhone).trim(),
+      customerName: String(body.customerName || body.contactName || '').trim(),
+      customerNo: String(body.customerNo || '').trim(),
+      rawRequestText,
+      address: String(body.address || body.targetSite || '').trim(),
+      unloadingType: String(body.unloadingType || '').trim(),
+      requestedTime: String(body.requestedTime || '').trim(),
+      triggerSource: String(body.triggerSource || body.sourceChannel || 'ui_ingest').trim(),
+      notifyRamiFlag: body.notifyRami !== false
+    });
+    if (!monitor) {
+      return res.status(403).json({ ok: false, error: 'blocked_or_invalid_target' });
+    }
+    return res.json({ ok: true, monitor, tasks: noaTasks });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'order_monitor_ingest_failed' });
+  }
+});
+
+app.post('/api/order-monitors/:id/approve', (req, res) => {
+  const updated = approveOrderMonitorServer(req.params.id, String(req.body?.actor || 'רמי'));
+  if (!updated) return res.status(404).json({ ok: false, error: 'monitor_not_found' });
+  return res.json({ ok: true, monitor: updated, tasks: noaTasks });
+});
+
+app.post('/api/order-monitors/:id/match-item', (req, res) => {
+  const b = req.body || {};
+  const out = matchOrderUnrecognizedItemServer(req.params.id, {
+    ...b,
+    matchedName: b.matchedName || b.assignedName || ''
+  });
+  if (!out.ok) return res.status(400).json(out);
+  return res.json({ ok: true, monitor: out.monitor, tasks: noaTasks });
+});
+
+app.post('/api/order-monitors/:id/comax', (req, res) => {
+  const comaxOrderNumber = String(req.body?.comaxOrderNumber || '').trim();
+  if (!comaxOrderNumber) return res.status(400).json({ ok: false, error: 'missing_comax_order_number' });
+  const updated = recordComaxOrderServer(req.params.id, comaxOrderNumber, String(req.body?.notes || ''));
+  if (!updated) return res.status(404).json({ ok: false, error: 'monitor_not_found' });
+  return res.json({ ok: true, monitor: updated, tasks: noaTasks });
+});
+
+app.post('/api/order-monitors/:id/inquiry', (req, res) => {
+  const updated = openOrderMonitorInquiryServer(req.params.id, String(req.body?.reason || ''));
+  if (!updated) return res.status(404).json({ ok: false, error: 'monitor_not_found' });
+  return res.json({ ok: true, monitor: updated });
 });
 
 app.get('/api/messages/history', (req, res) => {

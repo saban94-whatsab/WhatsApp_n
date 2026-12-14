@@ -32,8 +32,11 @@ import {
   InquiryCategory,
   InquiryStatus,
   NoaInquiryDoc,
+  OrderMonitorDoc,
   UnifiedChatSummary,
+  WhatsappContactMemory,
 } from '../types/noaWorkspace';
+import {OrderMonitorIngestInput, OrderMonitoringPanel} from './OrderMonitoringPanel';
 
 export interface SyncedTaskFeedback {
   ok: boolean;
@@ -45,6 +48,8 @@ interface LiveInquiriesTasksViewProps {
   inquiries: NoaInquiryDoc[];
   tasks: NoaTaskItem[];
   chats: UnifiedChatSummary[];
+  orderMonitors: OrderMonitorDoc[];
+  contacts?: WhatsappContactMemory[];
   bridgeSnapshot: BridgeLiveSnapshot;
   bridgeUrl: string;
   isRefreshingBridge: boolean;
@@ -52,6 +57,16 @@ interface LiveInquiriesTasksViewProps {
   taskChannelMode: TaskChannelMode;
   onTaskChannelModeChange: (mode: TaskChannelMode) => void;
   onRefreshBridge: () => Promise<void>;
+  onIngestOrderMonitor: (input: OrderMonitorIngestInput) => Promise<OrderMonitorDoc | null>;
+  onApproveOrderMonitor: (monitor: OrderMonitorDoc) => Promise<void>;
+  onMatchUnrecognizedItem: (
+    monitor: OrderMonitorDoc,
+    itemId: string,
+    sku: string,
+    assignedName: string,
+  ) => Promise<void>;
+  onRecordComaxOrder: (monitor: OrderMonitorDoc, comaxOrderNumber: string) => Promise<void>;
+  onOpenOrderInquiry: (monitor: OrderMonitorDoc) => Promise<void>;
   onCreateInquiry: (payload: {
     contactPhoneKey: string;
     conversationId?: string;
@@ -144,6 +159,8 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
   inquiries,
   tasks,
   chats,
+  orderMonitors,
+  contacts = [],
   bridgeSnapshot,
   bridgeUrl,
   isRefreshingBridge,
@@ -151,6 +168,11 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
   taskChannelMode,
   onTaskChannelModeChange,
   onRefreshBridge,
+  onIngestOrderMonitor,
+  onApproveOrderMonitor,
+  onMatchUnrecognizedItem,
+  onRecordComaxOrder,
+  onOpenOrderInquiry,
   onCreateInquiry,
   onUpdateInquiryStatus,
   onToggleTaskDone,
@@ -576,6 +598,18 @@ export const LiveInquiriesTasksView: React.FC<LiveInquiriesTasksViewProps> = ({
             </div>
           </form>
         )}
+
+        {/* Order Monitoring & Comax Protocol Panel */}
+        <OrderMonitoringPanel
+          orderMonitors={orderMonitors}
+          contacts={contacts}
+          onIngestOrderMonitor={onIngestOrderMonitor}
+          onApproveOrderMonitor={onApproveOrderMonitor}
+          onMatchUnrecognizedItem={onMatchUnrecognizedItem}
+          onRecordComaxOrder={onRecordComaxOrder}
+          onOpenOrderInquiry={onOpenOrderInquiry}
+          onOpenChatByPhoneKey={(pk) => onOpenChatByPhoneKey(pk)}
+        />
 
         {/* Filter Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3">

@@ -152,6 +152,72 @@ export interface BridgeChatSummary {
   messageCount: number;
 }
 
+export type OrderMonitorStatus =
+  | 'pending_rami_approval'
+  | 'approved_for_comax'
+  | 'comax_recorded'
+  | 'rejected';
+
+export type OrderExceptionType =
+  | 'none'
+  | 'container_swap'
+  | 'unrecognized_items'
+  | 'deposit_check'
+  | 'special_logistics';
+
+export interface OrderVerifiedItem {
+  id: string;
+  sku: string;
+  name: string;
+  quantity: number;
+  unit: string;
+  rawText: string;
+  source: 'catalog' | 'logistics_dictionary' | 'delivery_sheet' | 'manual_match';
+  depositNote?: string;
+}
+
+export interface OrderUnrecognizedItem {
+  id: string;
+  rawText: string;
+  requestedQty: number;
+  requestedUnit: string;
+  status: 'unrecognized' | 'matched';
+  statusLabel: string;
+  assignedSku: string;
+  assignedName: string;
+  matchedAtIL?: string;
+}
+
+export interface OrderMonitorDoc {
+  id: string;
+  ownerId: string;
+  contactPhoneKey: string;
+  rawPhone: string;
+  customerNo: string;
+  contactName: string;
+  exceptionType: OrderExceptionType;
+  exceptionReason: string;
+  status: OrderMonitorStatus;
+  comaxOrderNumber: string;
+  rawRequestText: string;
+  verifiedItems: OrderVerifiedItem[];
+  unrecognizedItems: OrderUnrecognizedItem[];
+  openDepositsSummary: string;
+  targetSite: string;
+  unloadingType: string;
+  requestedTime: string;
+  localTimeIL: string;
+  approvedAtIL: string;
+  comaxRecordedAtIL: string;
+  inHistory: boolean;
+  inquiryOpened: boolean;
+  sourceChannel: 'whatsapp' | 'simulator' | 'manual' | 'bridge';
+  notes: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  source?: 'firestore' | 'bridge';
+}
+
 export interface BridgeLiveSnapshot {
   reachable: boolean;
   checkedAt: string;
@@ -164,6 +230,7 @@ export interface BridgeLiveSnapshot {
   chatMutes: Record<string, boolean>;
   chatSummaries?: BridgeChatSummary[];
   recentMessages?: BridgeChatMessage[];
+  orderMonitors?: OrderMonitorDoc[];
 }
 
 export interface UnifiedChatSummary {
