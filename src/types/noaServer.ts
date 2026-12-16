@@ -98,6 +98,7 @@ export interface NoaRoutingConfig {
   botMenuMarkers: string[];
   customerOrdersGroupId?: string;
   customerOrdersGroupName?: string;
+  watchedOrderGroups?: Array<{id: string; name: string}>;
   autoNormalizeCustomerInquiries?: boolean;
 }
 

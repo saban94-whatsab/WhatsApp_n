@@ -1,4 +1,6 @@
+import {findWatchedOrderGroup} from '../data/watchedOrderGroups';
 import {
+  IntakeClassification,
   OrderExceptionType,
   OrderMonitorDoc,
   OrderMonitorStatus,
@@ -1040,6 +1042,94 @@ export function parseAndCrossReferenceOrderLines(
   };
 }
 
+export function classifyOrderOrInquiry(params: {
+  rawText: string;
+  verifiedItems: OrderVerifiedItem[];
+  unrecognizedItems: OrderUnrecognizedItem[];
+  exceptionType: OrderExceptionType;
+  sourceGroupId?: string;
+}): {
+  intakeType: IntakeClassification;
+  label: 'הזמנה' | 'פניה';
+  reason: string;
+} {
+  const norm = normalizeHebrewAndText(params.rawText || '');
+  const groupId = String(params.sourceGroupId || '').trim();
+  const nonContainerVerified = params.verifiedItems.filter(
+    (v) => v.sku !== 'CONT-SWAP' && !/החלפת\s*מכולה/i.test(v.name || ''),
+  );
+
+  // Delivery / trip / certificate sharing group defaults toward inquiry unless explicit product order lines exist
+  const isDeliveryShareSignal =
+    groupId === '120363029681391313@g.us' ||
+    /(?:צילום\s*תעודה|תעודת\s*משלוח|שיתוף\s*(?:מיקום|נסיעה)|יצאתי\s*לנסיעה|waze|maps\.google|הוכחת\s*מסירה)/i.test(
+      norm,
+    );
+
+  const hasExplicitOrderVerbsAndQty =
+    /(?:\[\d{3,6}\]|מק"?ט\s*\d{3,6}|\b(?:מלט|בטון|איטונג|בלוק|בלוקים|חול|שומשום|חצץ|סומסום|מצע|טיט|דבק|סופר\s*7|ad\s*700|פח|פלטה|משטח|משטחים|שק|שקים|בלה|בלות|גליל|גלילים|קרטון)\b)/i.test(
+      norm,
+    ) && /\d+/.test(norm);
+
+  if (isDeliveryShareSignal && nonContainerVerified.length === 0) {
+    return {
+      intakeType: 'inquiry',
+      label: 'פניה',
+      reason: 'תיעוד נסיעה / צילום תעודת משלוח / שיתוף מיקום מהשטח',
+    };
+  }
+
+  if (nonContainerVerified.length > 0) {
+    return {
+      intakeType: 'order',
+      label: 'הזמנה',
+      reason: `זוהו ${nonContainerVerified.length} שורות מוצר/מק״ט מאומתות להזמנה (${nonContainerVerified
+        .slice(0, 2)
+        .map((i) => i.name)
+        .join(', ')})`,
+    };
+  }
+
+  const isQuestionOrLogisticsCoordination =
+    params.exceptionType === 'container_swap' ||
+    /\?|מתי\s*(?:מגיע|יוצא|נכנס)|האם\s*(?:יש|אפשר|להוסיף|זמין)|בדיקת\s*(?:זמינות|יתרה|מלאי|מחיר)|תמחור|הצעת\s*מחיר|עדכון\s*(?:סידור|סטטוס)|מנוף\s*זמין|החלפת\s*מכולה|פינוי\s*מכולה|שעה\s*לאספקה/i.test(
+      norm,
+    );
+
+  if (hasExplicitOrderVerbsAndQty && !isQuestionOrLogisticsCoordination) {
+    return {
+      intakeType: 'order',
+      label: 'הזמנה',
+      reason: 'זוהו כמויות ומוצרי בנייה בבקשה — ממתין לאימות מק״ט ואישור רמי',
+    };
+  }
+
+  if (isQuestionOrLogisticsCoordination) {
+    return {
+      intakeType: 'inquiry',
+      label: 'פניה',
+      reason:
+        params.exceptionType === 'container_swap'
+          ? 'פנייה לוגיסטית לתיאום מכולה / סידור עבודה'
+          : 'פנייה תפעולית / שאלת סטטוס, מלאי או תיאום אספקה לטיפול רמי',
+    };
+  }
+
+  if (params.unrecognizedItems.length > 0 && /\d/.test(norm) && !isDeliveryShareSignal) {
+    return {
+      intakeType: 'order',
+      label: 'הזמנה',
+      reason: `בקשה עם ${params.unrecognizedItems.length} שורות/פריטים הדורשים בדיקת מק״ט של ראמי`,
+    };
+  }
+
+  return {
+    intakeType: 'inquiry',
+    label: 'פניה',
+    reason: 'הודעת קבוצה ללא שורות מק״ט מפורשות — סווג כפנייה לעיון ראמי',
+  };
+}
+
 export function buildOrderMonitorDraft(params: {
   uid: string;
   rawPhone: string;
@@ -1051,6 +1141,8 @@ export function buildOrderMonitorDraft(params: {
   unloadingType?: string;
   requestedTime?: string;
   sourceChannel?: OrderMonitorDoc['sourceChannel'];
+  sourceGroupId?: string;
+  sourceGroupName?: string;
   notes?: string;
 }): OrderMonitorDoc {
   const nowMs = Date.now();
@@ -1061,9 +1153,14 @@ export function buildOrderMonitorDraft(params: {
   );
   const meta = parsed.metadata;
 
+  const matchedGroup = findWatchedOrderGroup(params.sourceGroupId, params.sourceGroupName);
+  const resolvedGroupId = String(params.sourceGroupId || matchedGroup?.id || '').trim();
+  const resolvedGroupName = String(params.sourceGroupName || matchedGroup?.name || '').trim();
+
+  const groupDigits = resolvedGroupId.replace(/\D+/g, '').slice(-14);
   const normalizedPhone =
     normalizePhoneKey(params.rawPhone || meta.normalizedPhone || params.contact?.phoneKey || '') ||
-    `manual_${nowMs}`;
+    (groupDigits ? `grp_${groupDigits}` : `manual_${nowMs}`);
   const contactName =
     meta.accountName ||
     meta.companyName ||
@@ -1071,10 +1168,18 @@ export function buildOrderMonitorDraft(params: {
     params.contact?.identity.displayName ||
     params.fallbackName?.trim() ||
     meta.senderName ||
+    (resolvedGroupName ? `פנייה מ-${resolvedGroupName}` : '') ||
     formatDisplayPhone(normalizedPhone) ||
     'לקוח חדש';
 
   const exc = detectOrderLogisticsException(meta.productLines.join('\n'), contactName);
+  const intakeInfo = classifyOrderOrInquiry({
+    rawText: params.rawRequestText,
+    verifiedItems: parsed.verifiedItems,
+    unrecognizedItems: parsed.unrecognizedItems,
+    exceptionType: exc.exceptionType,
+    sourceGroupId: resolvedGroupId,
+  });
 
   let exceptionType: OrderExceptionType = exc.exceptionType;
   let exceptionReason = exc.reason;
@@ -1093,7 +1198,8 @@ export function buildOrderMonitorDraft(params: {
     ? `מזהה שולח / נייד מנורמל: ${meta.senderName} | ${normalizedPhone} (${formatDisplayPhone(normalizedPhone)})`
     : '';
   const comaxRefNote = meta.orderNumber ? `הזמנת מקור בקומקס: #${meta.orderNumber}` : '';
-  const combinedNotes = [senderNote, comaxRefNote, (params.notes || '').trim()]
+  const groupRefNote = resolvedGroupName ? `קבוצת מקור: ${resolvedGroupName}` : '';
+  const combinedNotes = [groupRefNote, senderNote, comaxRefNote, (params.notes || '').trim()]
     .filter(Boolean)
     .join(' · ');
 
@@ -1101,12 +1207,17 @@ export function buildOrderMonitorDraft(params: {
     id: `om_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     ownerId: params.uid,
     contactPhoneKey: normalizedPhone,
-    rawPhone: params.rawPhone.trim() || meta.normalizedPhone || formatDisplayPhone(normalizedPhone),
+    rawPhone:
+      params.rawPhone.trim() || meta.normalizedPhone || formatDisplayPhone(normalizedPhone),
     customerNo: meta.customerId || params.contact?.business_context.customerNo || '',
     accountName: meta.accountName || meta.companyName || contactName,
     comaxCustomerId: meta.customerId || params.contact?.business_context.customerNo || '',
     senderName: meta.senderName || '',
     contactName,
+    sourceGroupId: resolvedGroupId || undefined,
+    sourceGroupName: resolvedGroupName || undefined,
+    intakeType: intakeInfo.intakeType,
+    intakeTypeReason: intakeInfo.reason,
     exceptionType,
     exceptionReason,
     status,
@@ -1127,7 +1238,7 @@ export function buildOrderMonitorDraft(params: {
     approvedAtIL: '',
     comaxRecordedAtIL: '',
     inHistory: false,
-    inquiryOpened: exc.isException || parsed.unrecognizedItems.length > 0,
+    inquiryOpened: Boolean(resolvedGroupId) || exc.isException || parsed.unrecognizedItems.length > 0,
     sourceChannel: params.sourceChannel || 'manual',
     notes: combinedNotes,
     createdAtMs: nowMs,
@@ -1168,10 +1279,17 @@ export function buildOrderMonitorWhatsAppAlert(monitor: OrderMonitorDoc): string
 
   const displayCustomerId = monitor.comaxCustomerId || monitor.customerNo;
   const displayAccount = monitor.accountName || monitor.contactName;
+  const resolvedIntakeType =
+    monitor.intakeType || (monitor.verifiedItems.length > 0 ? 'order' : 'inquiry');
+  const intakeLabel = resolvedIntakeType === 'order' ? '📦 הזמנה' : '💬 פניה';
 
   return [
-    `🚨 *ניטור הזמנה — ${getOrderMonitorStatusLabel(monitor.status)}*`,
+    `🚨 *קליטה ונרמול — ${intakeLabel} (${getOrderMonitorStatusLabel(monitor.status)})*`,
     '━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
+    monitor.sourceGroupName
+      ? `• 👥 *קבוצת מקור:* ${monitor.sourceGroupName}${monitor.sourceGroupId ? ` (${monitor.sourceGroupId})` : ''}`
+      : '',
+    `• 🧭 *ניתוח סוג פנייה:* ${intakeLabel}${monitor.intakeTypeReason ? ` — ${monitor.intakeTypeReason}` : ''}`,
     `• 👤 *לקוח / חשבון:* ${displayAccount}${displayCustomerId ? ` (מס׳ קומקס #${displayCustomerId})` : ''}`,
     monitor.notes
       ? `• 📱 *${monitor.notes}*`
@@ -1243,6 +1361,10 @@ export async function ingestOrderMonitorOnBridge(
       contactPhoneKey: monitor.contactPhoneKey,
       contactName: monitor.contactName,
       customerNo: monitor.customerNo,
+      sourceGroupId: monitor.sourceGroupId || '',
+      sourceGroupName: monitor.sourceGroupName || '',
+      intakeType: monitor.intakeType || '',
+      intakeTypeReason: monitor.intakeTypeReason || '',
       rawRequestText: monitor.rawRequestText,
       targetSite: monitor.targetSite,
       unloadingType: monitor.unloadingType,

@@ -192,6 +192,8 @@ export interface OrderUnrecognizedItem {
   matchedAtIL?: string;
 }
 
+export type IntakeClassification = 'order' | 'inquiry';
+
 export interface OrderMonitorDoc {
   id: string;
   ownerId: string;
@@ -202,6 +204,10 @@ export interface OrderMonitorDoc {
   comaxCustomerId?: string;
   senderName?: string;
   contactName: string;
+  sourceGroupId?: string;
+  sourceGroupName?: string;
+  intakeType?: IntakeClassification;
+  intakeTypeReason?: string;
   exceptionType: OrderExceptionType;
   exceptionReason: string;
   status: OrderMonitorStatus;

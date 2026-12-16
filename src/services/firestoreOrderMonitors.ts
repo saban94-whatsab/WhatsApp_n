@@ -112,6 +112,10 @@ export function subscribeOrderMonitors(
         const notesStr = String(data.notes || '');
         const senderMatch = notesStr.match(/מזהה שולח \/ נייד מנורמל:\s*([^|·\n]+)/);
 
+        const intakeRaw = String(data.intakeType || '').trim();
+        const intakeType: OrderMonitorDoc['intakeType'] =
+          intakeRaw === 'order' || intakeRaw === 'inquiry' ? intakeRaw : undefined;
+
         return {
           id: d.id,
           ownerId: String(data.ownerId || ''),
@@ -122,6 +126,10 @@ export function subscribeOrderMonitors(
           comaxCustomerId: String(data.comaxCustomerId || data.customerNo || ''),
           senderName: String(data.senderName || (senderMatch ? senderMatch[1].trim() : '')),
           contactName: String(data.contactName || formatDisplayPhone(phoneKey) || 'לקוח'),
+          sourceGroupId: data.sourceGroupId ? String(data.sourceGroupId) : undefined,
+          sourceGroupName: data.sourceGroupName ? String(data.sourceGroupName) : undefined,
+          intakeType,
+          intakeTypeReason: data.intakeTypeReason ? String(data.intakeTypeReason) : undefined,
           exceptionType,
           exceptionReason: String(data.exceptionReason || ''),
           status,
@@ -186,8 +194,24 @@ export async function createOrderMonitorInFirestore(params: {
     contactPhoneKey: cleanPhoneKey.slice(0, 128),
     rawPhone: (params.monitor.rawPhone || formatDisplayPhone(cleanPhoneKey)).slice(0, 48),
     customerNo: (params.monitor.customerNo || '').slice(0, 64),
+    accountName: (params.monitor.accountName || '').slice(0, 160) || undefined,
+    comaxCustomerId: (params.monitor.comaxCustomerId || '').slice(0, 64) || undefined,
+    senderName: (params.monitor.senderName || '').slice(0, 120) || undefined,
     contactName:
       (params.monitor.contactName || formatDisplayPhone(cleanPhoneKey) || 'לקוח').slice(0, 120),
+    sourceGroupId: params.monitor.sourceGroupId
+      ? params.monitor.sourceGroupId.slice(0, 128)
+      : undefined,
+    sourceGroupName: params.monitor.sourceGroupName
+      ? params.monitor.sourceGroupName.slice(0, 160)
+      : undefined,
+    intakeType:
+      params.monitor.intakeType === 'order' || params.monitor.intakeType === 'inquiry'
+        ? params.monitor.intakeType
+        : undefined,
+    intakeTypeReason: params.monitor.intakeTypeReason
+      ? params.monitor.intakeTypeReason.slice(0, 240)
+      : undefined,
     exceptionType: params.monitor.exceptionType || 'none',
     exceptionReason: (params.monitor.exceptionReason || '').slice(0, 400),
     status: params.monitor.status || 'pending_rami_approval',

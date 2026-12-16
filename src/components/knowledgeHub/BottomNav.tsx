@@ -2,6 +2,7 @@ import {
   Activity,
   Bot,
   ContactRound,
+  Layers,
   MessageSquare,
   RefreshCw,
   Users,
@@ -22,10 +23,11 @@ const NAV_ITEMS: Array<{
   Icon: React.ComponentType<{className?: string; 'aria-hidden'?: boolean}>;
 }> = [
   {id: 'contacts', label: 'אנשי קשר', Icon: Users},
-  {id: 'rami_room', label: 'חדר ראמי', Icon: MessageSquare},
+  {id: 'rami_room', label: 'ראמי', Icon: MessageSquare},
   {id: 'card', label: 'כרטיס', Icon: ContactRound},
   {id: 'simulator', label: 'סימולטור', Icon: Bot},
-  {id: 'knowledge', label: 'מרכז ידע', Icon: Activity},
+  {id: 'group_intake', label: 'קבוצות', Icon: Layers},
+  {id: 'knowledge', label: 'ידע', Icon: Activity},
   {id: 'sync', label: 'סנכרון', Icon: RefreshCw},
 ];
 
@@ -40,7 +42,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
       aria-label="ניווט ראשי במובייל"
       className="fixed inset-x-0 bottom-0 z-40 border-t border-[#CBD5E1] bg-white pb-[env(safe-area-inset-bottom)]"
     >
-      <div className="mx-auto grid max-w-xl grid-cols-6">
+      <div className="mx-auto grid max-w-xl grid-cols-7">
         {NAV_ITEMS.map(({id, label, Icon}) => {
           const active = activeScreen === id;
           const showPendingDot = id === 'sync' && (pendingCount > 0 || !isOnline);

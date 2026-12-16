@@ -61,6 +61,7 @@ import {KnowledgeCenterScreen} from './KnowledgeCenterScreen';
 import {SimulatorScreen} from './SimulatorScreen';
 import {SyncStatusScreen} from './SyncStatusScreen';
 import {UnsavedGuardSheet} from './UnsavedGuardSheet';
+import {GroupOrdersIntakeView} from '../GroupOrdersIntakeView';
 import {RamiWorkspaceChatView} from '../RamiWorkspaceChatView';
 
 interface NoaKnowledgeHubAppProps {
@@ -83,6 +84,7 @@ interface NoaKnowledgeHubAppProps {
   ) => Promise<void>;
   onRecordComaxOrder: (monitor: OrderMonitorDoc, comaxOrderNumber: string) => Promise<void>;
   onOpenOrderInquiry: (monitor: OrderMonitorDoc) => Promise<void>;
+  onNotifyRamiMonitor?: (monitor: OrderMonitorDoc) => Promise<void>;
   onCreateRamiTask?: (input: {
     title: string;
     kind: 'work' | 'private';
@@ -105,6 +107,7 @@ function readInitialScreen(): KnowledgeHubScreenId {
     param === 'rami_room' ||
     param === 'card' ||
     param === 'simulator' ||
+    param === 'group_intake' ||
     param === 'knowledge' ||
     param === 'sync'
   ) {
@@ -128,6 +131,7 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
   onMatchUnrecognizedItem,
   onRecordComaxOrder,
   onOpenOrderInquiry,
+  onNotifyRamiMonitor,
   onCreateRamiTask,
   onRefreshBridge,
   onOpenLegacyWorkspace,
@@ -1079,6 +1083,26 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
             onSaveRunAsKnowledge={handleSaveRunAsKnowledge}
             onUnlockNextQuestion={() => setSimStatusMsg(null)}
             onSaveStateChange={setSimHasPendingSave}
+          />
+        )}
+
+        {activeScreen === 'group_intake' && (
+          <GroupOrdersIntakeView
+            compact
+            orderMonitors={orderMonitors}
+            contacts={mergedContacts}
+            bridgeReachable={bridgeReachable}
+            onIngestOrderMonitor={onIngestOrderMonitor}
+            onApproveOrderMonitor={onApproveOrderMonitor}
+            onMatchUnrecognizedItem={onMatchUnrecognizedItem}
+            onRecordComaxOrder={onRecordComaxOrder}
+            onOpenOrderInquiry={onOpenOrderInquiry}
+            onNotifyRamiMonitor={onNotifyRamiMonitor}
+            onOpenChatByPhoneKey={(pk) => {
+              if (!pk.startsWith('grp_')) {
+                requestGuardedAction({type: 'select_contact', phoneKey: pk});
+              }
+            }}
           />
         )}
 

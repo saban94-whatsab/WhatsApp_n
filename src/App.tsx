@@ -5,6 +5,7 @@ import {AuthGate} from './components/AuthGate';
 import {CloudApiSettingsView} from './components/CloudApiSettingsView';
 import {ContactDetailsPanel} from './components/ContactDetailsPanel';
 import {ConversationList} from './components/ConversationList';
+import {GroupOrdersIntakeView} from './components/GroupOrdersIntakeView';
 import {LiveInquiriesTasksView} from './components/LiveInquiriesTasksView';
 import {MessageThread, UnifiedTimelineMessage} from './components/MessageThread';
 import {NewConversationModal} from './components/NewConversationModal';
@@ -18,6 +19,7 @@ import {TemplatesView} from './components/TemplatesView';
 import {NoaKnowledgeHubApp} from './components/knowledgeHub/NoaKnowledgeHubApp';
 import {APPROVED_TEMPLATES} from './data/initialData';
 import {DEFAULT_NOA_SERVER_CONFIG} from './data/noaServerDefaults';
+import {findWatchedOrderGroup} from './data/watchedOrderGroups';
 import {auth} from './firebase';
 import {upsertContactKnowledgeItemInFirestore} from './services/firestoreKnowledgeHub';
 import {playNoaAlertSound} from './services/noaAudioService';
@@ -126,7 +128,14 @@ import {
   WhatsAppTemplate,
 } from './types/whatsapp';
 
-type ActiveTab = 'inbox' | 'rami_room' | 'inquiries' | 'calendar' | 'studio' | 'settings';
+type ActiveTab =
+  | 'inbox'
+  | 'rami_room'
+  | 'group_intake'
+  | 'inquiries'
+  | 'calendar'
+  | 'studio'
+  | 'settings';
 
 function formatNowTime(): string {
   const now = new Date();
@@ -1289,18 +1298,38 @@ export default function App() {
   ): Promise<OrderMonitorDoc | null> => {
     if (!uid) return null;
     const extractedMeta = extractOrderMetadataFromText(input.rawRequestText);
+    const matchedGroup = findWatchedOrderGroup(input.sourceGroupId, input.sourceGroupName);
+    const resolvedGroupId = matchedGroup?.id || String(input.sourceGroupId || '').trim();
+    const resolvedGroupName = matchedGroup?.name || String(input.sourceGroupName || '').trim();
+
+    if (
+      (input.rawPhone && isHarelContactKey(input.rawPhone, noaConfig.routingConfig)) ||
+      (extractedMeta.normalizedPhone &&
+        isHarelContactKey(extractedMeta.normalizedPhone, noaConfig.routingConfig))
+    ) {
+      setSyncWarning('מספר חסום לניטור הזמנה.');
+      return null;
+    }
+
     const resolvedRawPhone = input.rawPhone.trim() || extractedMeta.normalizedPhone;
-    const phoneKey = normalizePhoneKey(resolvedRawPhone);
-    if (!phoneKey || isGroupIdentifier(resolvedRawPhone) || isHarelContactKey(phoneKey, noaConfig.routingConfig)) {
-      setSyncWarning('מספר חסום או לא תקין לניטור הזמנה.');
+    const groupDigits = resolvedGroupId.replace(/\D+/g, '').slice(-14);
+    const groupFallbackKey = groupDigits ? `grp_${groupDigits}` : '';
+    const phoneKey =
+      (!isGroupIdentifier(resolvedRawPhone) ? normalizePhoneKey(resolvedRawPhone) : '') ||
+      groupFallbackKey;
+
+    if (!phoneKey) {
+      setSyncWarning('יש להזין מספר טלפון או לבחור קבוצת מקור תקינה.');
       return null;
     }
 
     const catalogRes = await getLiveSabanCatalog(false).catch(() => ({items: []}));
-    const existingContact = contactMemoryByPhoneKey.get(phoneKey) || null;
+    const existingContact = phoneKey.startsWith('grp_')
+      ? null
+      : contactMemoryByPhoneKey.get(phoneKey) || null;
     const draft = buildOrderMonitorDraft({
       uid,
-      rawPhone: resolvedRawPhone,
+      rawPhone: isGroupIdentifier(resolvedRawPhone) ? '' : resolvedRawPhone,
       contact: existingContact,
       fallbackName: input.customerName || extractedMeta.senderName || extractedMeta.companyName,
       rawRequestText: input.rawRequestText,
@@ -1309,16 +1338,21 @@ export default function App() {
       unloadingType: input.unloadingType,
       requestedTime: input.requestedTime,
       sourceChannel: 'manual',
+      sourceGroupId: resolvedGroupId || undefined,
+      sourceGroupName: resolvedGroupName || undefined,
     });
 
     const created = await createOrderMonitorInFirestore({uid, monitor: draft});
+    const intakeLabel = created.intakeType === 'inquiry' ? 'פניה' : 'הזמנה';
 
-    // Save linked task for Rami (Comax & deposit balance verification)
+    // Save linked task for Rami (Comax & deposit balance verification / group intake action)
     const todayDate = new Date().toISOString().slice(0, 10);
     const linkedTask: NoaTaskItem = {
       id: `om_task_${created.id.slice(-8)}`,
       kind: 'work',
-      title: `ניטור קומקס: ${created.contactName} (${formatDisplayPhone(created.contactPhoneKey)})`,
+      title: created.sourceGroupName
+        ? `[${intakeLabel}] ${created.sourceGroupName} · ${created.contactName}`
+        : `ניטור קומקס: ${created.contactName} (${formatDisplayPhone(created.contactPhoneKey)})`,
       dueDate: todayDate,
       dueTime: formatNowTime(),
       place: created.targetSite || created.openDepositsSummary || 'בדיקת קומקס ופיקדונות',
@@ -1333,10 +1367,12 @@ export default function App() {
       void createNoaInquiryInFirestore({
         uid,
         contactPhoneKey: created.contactPhoneKey,
-        contactName: created.contactName,
+        contactName: created.sourceGroupName
+          ? `${created.contactName} · ${created.sourceGroupName}`
+          : created.contactName,
         scope: 'business',
-        category: 'order',
-        summary: `${getOrderMonitorStatusLabel(created.status)}: ${created.exceptionReason || created.rawRequestText.slice(0, 160)}`,
+        category: created.intakeType === 'inquiry' ? 'handoff' : 'order',
+        summary: `[${intakeLabel}] ${created.intakeTypeReason || created.exceptionReason || created.rawRequestText.slice(0, 160)}`,
         status: 'handed_off',
         assignee: 'ראמי',
       }).catch(() => {});
@@ -1362,17 +1398,25 @@ export default function App() {
           bridgeReachable: bridgeSnapshot.reachable,
         }),
         triggerOneSignalPushViaServer({
-          title: `📦 ממתין לאישור רמי: ${created.contactName}`,
+          title: created.sourceGroupName
+            ? `${created.intakeType === 'inquiry' ? '💬 פניה' : '📦 הזמנה'} מקבוצת ${created.sourceGroupName} · ${created.contactName}`
+            : `📦 ממתין לאישור רמי: ${created.contactName}`,
           message:
+            created.intakeTypeReason ||
             created.exceptionReason ||
             `${created.verifiedItems.length} מאומתים · ${created.unrecognizedItems.length} לבדיקה`,
           category: 'handoff',
           dedupKey: `om_ingest_${created.id}`,
-          url: '/?screen=knowledge',
+          url: created.sourceGroupId ? '/?screen=group_intake' : '/?screen=knowledge',
           ignoreMute: true,
           bridgeUrl: resolvedBridgeUrl,
           bridgeReachable: bridgeSnapshot.reachable,
-          data: {monitorId: created.id, phoneKey: created.contactPhoneKey},
+          data: {
+            monitorId: created.id,
+            phoneKey: created.contactPhoneKey,
+            sourceGroupId: created.sourceGroupId || '',
+            intakeType: created.intakeType || '',
+          },
         }),
       ]);
     }
@@ -1676,6 +1720,35 @@ export default function App() {
     }
   };
 
+  const handleNotifyRamiGroupMonitor = async (monitor: OrderMonitorDoc): Promise<void> => {
+    const alertText = buildOrderMonitorWhatsAppAlert(monitor);
+    const intakeLabel = monitor.intakeType === 'inquiry' ? 'פניה' : 'הזמנה';
+    await Promise.all([
+      dispatchOwnerTextToRamiWhatsApp({
+        text: alertText,
+        ownerPhone: noaConfig.ownerPhone || '972508861080',
+        bridgeUrl: resolvedBridgeUrl,
+        bridgeReachable: bridgeSnapshot.reachable,
+      }),
+      triggerOneSignalPushViaServer({
+        title: monitor.sourceGroupName
+          ? `${monitor.intakeType === 'inquiry' ? '💬 פניה' : '📦 הזמנה'} מקבוצת ${monitor.sourceGroupName}`
+          : `[${intakeLabel}] עדכון לראמי: ${monitor.contactName}`,
+        message:
+          monitor.intakeTypeReason ||
+          monitor.exceptionReason ||
+          monitor.rawRequestText.slice(0, 140),
+        category: 'handoff',
+        dedupKey: `om_notify_${monitor.id}_${Math.floor(Date.now() / 10000)}`,
+        url: '/?screen=group_intake',
+        ignoreMute: true,
+        bridgeUrl: resolvedBridgeUrl,
+        bridgeReachable: bridgeSnapshot.reachable,
+        data: {monitorId: monitor.id, phoneKey: monitor.contactPhoneKey},
+      }),
+    ]);
+  };
+
   if (workspaceMode === 'knowledge_hub') {
     return (
       <NoaKnowledgeHubApp
@@ -1693,6 +1766,7 @@ export default function App() {
         onMatchUnrecognizedItem={handleMatchOrderUnrecognizedItem}
         onRecordComaxOrder={handleRecordComaxOrderNumber}
         onOpenOrderInquiry={handleOpenOrderMonitorInquiry}
+        onNotifyRamiMonitor={handleNotifyRamiGroupMonitor}
         onCreateRamiTask={async (input) => {
           const res = await handleCreateSyncedTask(input);
           return {
@@ -2429,6 +2503,7 @@ export default function App() {
             [
               {id: 'inbox', label: 'ווטסאפ נועה'},
               {id: 'rami_room', label: 'חדר ראמי'},
+              {id: 'group_intake', label: 'קליטת קבוצות'},
               {
                 id: 'inquiries',
                 label: openInquiriesBadge > 0 ? `פניות ומשימות (${openInquiriesBadge})` : 'פניות ומשימות',
@@ -2494,6 +2569,7 @@ export default function App() {
           [
             {id: 'inbox', label: 'ווטסאפ'},
             {id: 'rami_room', label: 'חדר ראמי'},
+            {id: 'group_intake', label: 'קבוצות'},
             {id: 'inquiries', label: 'פניות'},
             {id: 'calendar', label: 'יומן ראמי'},
             {id: 'studio', label: 'שרת נועה'},
@@ -2696,6 +2772,23 @@ export default function App() {
             ]);
           }}
           onRefreshBridge={() => void refreshBridge(resolvedBridgeUrl)}
+        />
+      ) : activeTab === 'group_intake' ? (
+        <GroupOrdersIntakeView
+          orderMonitors={mergedOrderMonitors}
+          contacts={Array.from(contactMemoryByPhoneKey.values())}
+          bridgeReachable={bridgeSnapshot.reachable}
+          onIngestOrderMonitor={handleIngestOrderMonitor}
+          onApproveOrderMonitor={handleApproveOrderMonitor}
+          onMatchUnrecognizedItem={handleMatchOrderUnrecognizedItem}
+          onRecordComaxOrder={handleRecordComaxOrderNumber}
+          onOpenOrderInquiry={handleOpenOrderMonitorInquiry}
+          onNotifyRamiMonitor={handleNotifyRamiGroupMonitor}
+          onOpenChatByPhoneKey={(pk) => {
+            if (!pk.startsWith('grp_')) {
+              void openChatByPhoneKey(pk);
+            }
+          }}
         />
       ) : activeTab === 'inquiries' ? (
         <LiveInquiriesTasksView

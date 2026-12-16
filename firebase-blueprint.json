@@ -923,6 +923,41 @@
           "description": "Dispatcher or Rami notes.",
           "maxLength": 1500
         },
+        "sourceGroupId": {
+          "type": "string",
+          "description": "Origin WhatsApp group JID (e.g. 120363134593065960@g.us) when ingested from a watched group.",
+          "maxLength": 128
+        },
+        "sourceGroupName": {
+          "type": "string",
+          "description": "Display name of the origin WhatsApp group.",
+          "maxLength": 160
+        },
+        "intakeType": {
+          "type": "string",
+          "description": "Normalized intake classification: order or inquiry.",
+          "enum": ["order", "inquiry"]
+        },
+        "intakeTypeReason": {
+          "type": "string",
+          "description": "Explanation of why the message was classified as an order or inquiry.",
+          "maxLength": 240
+        },
+        "accountName": {
+          "type": "string",
+          "description": "Comax account name.",
+          "maxLength": 160
+        },
+        "comaxCustomerId": {
+          "type": "string",
+          "description": "Comax customer ID.",
+          "maxLength": 64
+        },
+        "senderName": {
+          "type": "string",
+          "description": "Original sender display name inside the WhatsApp group or chat.",
+          "maxLength": 120
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

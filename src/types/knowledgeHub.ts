@@ -3,6 +3,7 @@ export type KnowledgeHubScreenId =
   | 'rami_room'
   | 'card'
   | 'simulator'
+  | 'group_intake'
   | 'knowledge'
   | 'sync';
 

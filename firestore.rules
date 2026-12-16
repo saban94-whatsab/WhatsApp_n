@@ -920,6 +920,13 @@ service cloud.firestore {
         'inquiryOpened',
         'sourceChannel',
         'notes',
+        'sourceGroupId',
+        'sourceGroupName',
+        'intakeType',
+        'intakeTypeReason',
+        'accountName',
+        'comaxCustomerId',
+        'senderName',
         'createdAt',
         'updatedAt'
       ])
@@ -946,6 +953,13 @@ service cloud.firestore {
       && data.inquiryOpened is bool
       && data.sourceChannel is string && data.sourceChannel in ['whatsapp', 'simulator', 'manual', 'bridge']
       && data.notes is string && data.notes.size() <= 1500
+      && (!('sourceGroupId' in data) || (data.sourceGroupId is string && data.sourceGroupId.size() <= 128))
+      && (!('sourceGroupName' in data) || (data.sourceGroupName is string && data.sourceGroupName.size() <= 160))
+      && (!('intakeType' in data) || (data.intakeType is string && data.intakeType in ['order', 'inquiry']))
+      && (!('intakeTypeReason' in data) || (data.intakeTypeReason is string && data.intakeTypeReason.size() <= 240))
+      && (!('accountName' in data) || (data.accountName is string && data.accountName.size() <= 160))
+      && (!('comaxCustomerId' in data) || (data.comaxCustomerId is string && data.comaxCustomerId.size() <= 64))
+      && (!('senderName' in data) || (data.senderName is string && data.senderName.size() <= 120))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -986,6 +1000,8 @@ service cloud.firestore {
               'targetSite',
               'unloadingType',
               'requestedTime',
+              'intakeType',
+              'intakeTypeReason',
               'updatedAt'
             ])
           )

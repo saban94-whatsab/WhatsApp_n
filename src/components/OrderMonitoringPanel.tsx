@@ -33,6 +33,8 @@ export interface OrderMonitorIngestInput {
   targetSite?: string;
   unloadingType?: string;
   requestedTime?: string;
+  sourceGroupId?: string;
+  sourceGroupName?: string;
 }
 
 interface OrderMonitoringPanelProps {

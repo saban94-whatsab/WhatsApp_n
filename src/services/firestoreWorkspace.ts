@@ -82,6 +82,10 @@ export function normalizePhoneKey(raw: string): string {
   const value = String(raw || '').trim();
   if (!value) return '';
   if (value.includes('@g.us')) return '';
+  if (value.startsWith('grp_')) {
+    const cleaned = value.replace(/[^a-zA-Z0-9_-]/g, '_');
+    return cleaned.slice(0, 64);
+  }
   if (value.startsWith('lid_') || value.includes('@lid')) {
     const cleaned = value.replace(/@lid$/i, '').replace(/^lid_/i, '').replace(/[^a-zA-Z0-9_-]/g, '');
     return cleaned ? `lid_${cleaned.slice(0, 96)}` : '';
@@ -98,6 +102,7 @@ export function normalizePhoneKey(raw: string): string {
 export function formatDisplayPhone(phoneKeyOrRaw: string): string {
   const raw = String(phoneKeyOrRaw || '').trim();
   if (!raw) return '';
+  if (raw.startsWith('grp_') || raw.includes('@g.us')) return 'קבוצת וואטסאפ';
   if (raw.toLowerCase().endsWith('@lid')) return raw;
   if (raw.toLowerCase().startsWith('lid_')) return `${raw.slice(4)}@lid`;
   const digits = normalizePhoneKey(raw);
@@ -109,7 +114,7 @@ export function formatDisplayPhone(phoneKeyOrRaw: string): string {
 
 export function toWhatsAppChatJid(keyOrJid: string): string {
   const raw = String(keyOrJid || '').trim();
-  if (!raw) return '';
+  if (!raw || raw.startsWith('grp_')) return '';
   if (raw.includes('@g.us') || raw.toLowerCase().endsWith('@lid') || raw.toLowerCase().endsWith('@c.us')) {
     return raw;
   }
@@ -118,7 +123,7 @@ export function toWhatsAppChatJid(keyOrJid: string): string {
     return cleaned ? `${cleaned}@lid` : '';
   }
   const pk = normalizePhoneKey(raw);
-  if (!pk) return raw;
+  if (!pk || pk.startsWith('grp_')) return '';
   if (pk.startsWith('lid_')) return `${pk.slice(4)}@lid`;
   return `${pk}@c.us`;
 }
@@ -158,7 +163,9 @@ export function isHarelContactKey(
   raw: string,
   routingConfig?: NoaRoutingConfig,
 ): boolean {
-  const rawDigits = String(raw || '').replace(/[^\d]/g, '');
+  const s = String(raw || '').trim();
+  if (!s || s.startsWith('grp_') || isGroupIdentifier(s)) return false;
+  const rawDigits = s.replace(/[^\d]/g, '');
   if (!rawDigits) return false;
   if (LOCKED_BLOCKED_EXACT_IDS.some((id) => rawDigits === id)) return true;
   const digits = normalizePhoneKey(raw);
@@ -1304,13 +1311,24 @@ export function normalizeBridgeOrderMonitor(
           matchedAtIL: u.matchedAtIL ? String(u.matchedAtIL) : undefined,
         }))
     : [];
+  const intakeTypeVal = String(o.intakeType || '').trim();
+  const intakeType =
+    intakeTypeVal === 'order' || intakeTypeVal === 'inquiry' ? intakeTypeVal : undefined;
+
   return {
     id: String(o.id || `bridge_om_${idx}`),
     ownerId: 'bridge',
     contactPhoneKey: phoneKey,
     rawPhone: String(o.rawPhone || formatDisplayPhone(phoneKey)),
     customerNo: String(o.customerNo || ''),
+    accountName: o.accountName ? String(o.accountName) : undefined,
+    comaxCustomerId: o.comaxCustomerId ? String(o.comaxCustomerId) : undefined,
+    senderName: o.senderName ? String(o.senderName) : undefined,
     contactName: String(o.contactName || formatDisplayPhone(phoneKey) || 'לקוח'),
+    sourceGroupId: o.sourceGroupId ? String(o.sourceGroupId) : undefined,
+    sourceGroupName: o.sourceGroupName ? String(o.sourceGroupName) : undefined,
+    intakeType,
+    intakeTypeReason: o.intakeTypeReason ? String(o.intakeTypeReason) : undefined,
     exceptionType,
     exceptionReason: String(o.exceptionReason || ''),
     status,
