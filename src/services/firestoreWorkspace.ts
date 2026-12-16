@@ -601,6 +601,7 @@ export async function upsertWhatsappContactState(params: {
   isHarel?: boolean;
   isMuted?: boolean;
   avatarUrl?: string;
+  rawIdentifiers?: string[];
   appendTurn?: ContactMemoryTurn;
   businessPatch?: Partial<WhatsappContactMemory['business_context']>;
   personalPatch?: Partial<WhatsappContactMemory['personal_context']>;
@@ -623,7 +624,12 @@ export async function upsertWhatsappContactState(params: {
           : 'business';
 
   const nextRawIds = Array.from(
-    new Set([...(base?.rawIdentifiers || []), params.phoneKey, safePhoneKey].filter(Boolean)),
+    new Set([
+      ...(base?.rawIdentifiers || []),
+      ...(params.rawIdentifiers || []),
+      params.phoneKey,
+      safePhoneKey,
+    ].filter(Boolean)),
   ).slice(0, 25);
 
   const nextTurns = [...(base?.recent_turns || [])];

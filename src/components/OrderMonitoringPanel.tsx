@@ -23,6 +23,7 @@ import {
   formatIsraelClock,
   formatNormalizedOrderForDisplay,
   getOrderMonitorStatusLabel,
+  isNormalizedOutputSelfLoop,
 } from '../services/orderMonitoringService';
 import {OrderMonitorDoc, WhatsappContactMemory} from '../types/noaWorkspace';
 
@@ -91,6 +92,10 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
 
   const extractedMeta = useMemo(
     () => extractOrderMetadataFromText(rawRequestText),
+    [rawRequestText],
+  );
+  const isSelfLoopPreview = useMemo(
+    () => isNormalizedOutputSelfLoop(rawRequestText, {allowComaxRawIngest: true}),
     [rawRequestText],
   );
   const normalizedPhonePreview = useMemo(
@@ -193,7 +198,12 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
 
   const handleIngestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!normalizedPhonePreview || !rawRequestText.trim() || submittingIngest) return;
+    if (!normalizedPhonePreview || !rawRequestText.trim() || submittingIngest || isSelfLoopPreview) {
+      if (isSelfLoopPreview) {
+        setFeedback({ok: false, text: 'זוהתה הודעת פלט מנורמלת (מניעת לולאת ניתוח עצמי).'});
+      }
+      return;
+    }
     setSubmittingIngest(true);
     setFeedback(null);
     try {
@@ -482,7 +492,12 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
               placeholder={'דוגמה:\n👤 איתן\n📱 +972526596565\n[56030]אקווה פריימר 16 ליטר - 7 דלי'}
               className="w-full rounded-xl border border-[#CBD5E1] bg-white p-3 text-sm text-[#0F172A] focus:border-[#075E54] focus:outline-none"
             />
-            {(extractedMeta.senderName || extractedMeta.filteredMetaLines.length > 0) && (
+            {isSelfLoopPreview && (
+              <p className="mt-1 text-[11px] font-bold text-[#B91C1C]">
+                זוהתה הודעת פלט מנורמלת (מניעת לולאת ניתוח עצמי) — לא תנותח כהזמנה חוזרת.
+              </p>
+            )}
+            {!isSelfLoopPreview && (extractedMeta.senderName || extractedMeta.filteredMetaLines.length > 0) && (
               <p className="mt-1 text-[11px] font-medium text-[#075E54]">
                 זוהו וסוננו למטא-דאטה: {extractedMeta.senderName || 'שולח'}{' '}
                 {extractedMeta.normalizedPhone
@@ -495,7 +510,7 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
 
           <button
             type="submit"
-            disabled={submittingIngest || !normalizedPhonePreview || !rawRequestText.trim()}
+            disabled={submittingIngest || !normalizedPhonePreview || !rawRequestText.trim() || isSelfLoopPreview}
             className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#075E54] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#064e46] disabled:opacity-50"
           >
             <Send className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -651,28 +666,37 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
                       פריטים מאומתים ({m.verifiedItems.length})
                     </p>
                     <div className="divide-y divide-slate-100 rounded-xl border border-emerald-200 bg-emerald-50/40">
-                      {m.verifiedItems.map((v, vIdx) => (
-                        <div
-                          key={v.id}
-                          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <span className="ml-1.5 text-[11px] font-mono text-[#475569] tabular-nums">
-                              #{v.lineNumber || vIdx + 1}
-                            </span>
-                            <span className="ml-1.5 font-mono font-bold text-[#075E54] tabular-nums" dir="ltr">
-                              מק״ט {v.sku}
-                            </span>
-                            <span className="font-semibold text-[#0F172A]">— {v.name}</span>
-                            <span className="mr-1.5 text-[11px] text-[#475569]">
-                              | פיקדון: {v.depositNote || 'ללא'}
+                      {m.verifiedItems.map((v, vIdx) => {
+                        const rowDisplayUnit =
+                          v.unitOrDeposit ||
+                          (v.depositNote && !/^ללא/i.test(v.depositNote)
+                            ? `${v.unit} (${v.depositNote})`
+                            : v.unit);
+                        return (
+                          <div
+                            key={v.id}
+                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <span className="ml-1.5 text-[11px] font-mono text-[#475569] tabular-nums">
+                                #{v.lineNumber || vIdx + 1}
+                              </span>
+                              <span className="ml-1.5 font-mono font-bold text-[#075E54] tabular-nums" dir="ltr">
+                                [מק״ט {v.sku}]
+                              </span>
+                              <span className="font-semibold text-[#0F172A]">
+                                {v.productName || v.name}
+                              </span>
+                              <span className="mr-1.5 text-[11px] text-[#475569]">
+                                | יחידה/פיקדון: {rowDisplayUnit}
+                              </span>
+                            </div>
+                            <span className="font-mono font-bold text-[#0F172A] tabular-nums shrink-0">
+                              כמות: {v.quantity}
                             </span>
                           </div>
-                          <span className="font-mono font-bold text-[#0F172A] tabular-nums shrink-0">
-                            כמות: {v.quantity} {v.unit}
-                          </span>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -869,10 +893,12 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
                           items: m.verifiedItems.map((v, idx) => ({
                             lineNumber: v.lineNumber || idx + 1,
                             sku: v.sku,
-                            productName: v.name,
+                            productName: v.productName || v.name,
                             quantity: v.quantity,
                             unit: v.unit,
-                            unitOrDeposit: v.unitOrDeposit,
+                            unitOrDeposit:
+                              v.unitOrDeposit ||
+                              (v.depositNote && !/^ללא/i.test(v.depositNote) ? v.depositNote : v.unit),
                           })),
                         });
                         void navigator.clipboard?.writeText(formatted).then(() => {

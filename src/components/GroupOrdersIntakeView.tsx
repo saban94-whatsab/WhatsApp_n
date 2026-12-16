@@ -852,7 +852,7 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
                         )}
                         <span className="text-slate-300">·</span>
                         <span className="tabular-nums">
-                          {monitor.localTimeIL || formatIsraelClock(monitor.createdAtMs)}
+                          {monitor.localTimeIL || formatIsraelClock(monitor.createdAtMs)} (Asia/Jerusalem)
                         </span>
                       </div>
                     </div>
@@ -930,16 +930,19 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
                                 {item.lineNumber || idx + 1}
                               </td>
                               <td className="px-2.5 py-2 font-mono font-semibold text-slate-800 tabular-nums">
-                                {item.sku || '—'}
+                                [מק״ט {item.sku || '—'}]
                               </td>
-                              <td className="px-2.5 py-2 font-medium text-slate-900">{item.name}</td>
+                              <td className="px-2.5 py-2 font-medium text-slate-900">
+                                {item.productName || item.name}
+                              </td>
                               <td className="px-2.5 py-2 font-bold text-slate-900 tabular-nums">
                                 {item.quantity} {item.unit}
                               </td>
                               <td className="px-2.5 py-2 text-slate-600">
-                                {item.depositNote && item.depositNote !== 'ללא'
-                                  ? item.depositNote
-                                  : item.unitOrDeposit || item.unit}
+                                {item.unitOrDeposit ||
+                                  (item.depositNote && item.depositNote !== 'ללא'
+                                    ? `${item.unit} (${item.depositNote})`
+                                    : item.unit)}
                               </td>
                             </tr>
                           ))}

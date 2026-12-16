@@ -18,7 +18,7 @@ import {
 import {getLiveSabanCatalog} from './noaSimulatorEngine';
 import {putLocalContact, putLocalKnowledgeItem} from './offlineSyncEngine';
 import {triggerOneSignalPushViaServer} from './oneSignalClient';
-import {formatIsraelClock} from './orderMonitoringService';
+import {formatIsraelClock, isStickerOrMediaOnlyText} from './orderMonitoringService';
 import {ContactKnowledgeItemDoc, KnowledgeCategory} from '../types/knowledgeHub';
 import {NoaServerConfig, NoaTaskItem} from '../types/noaServer';
 import {
@@ -357,6 +357,13 @@ export function computeConversationFlowAudits(params: {
 
     const turns = contact.recent_turns || [];
     const lastTurn = turns[turns.length - 1] || null;
+    const isStickerOrMediaOnlyTurn = (turn: {text?: string; mediaSummary?: string} | null): boolean => {
+      if (!turn) return false;
+      if (isStickerOrMediaOnlyText(turn.text || '')) return true;
+      const ms = String(turn.mediaSummary || '').trim();
+      return Boolean(ms && /sticker|סטיקר|מדבקה/i.test(ms));
+    };
+
     const contactInquiries = params.inquiries.filter((i) => {
       if (i.status === 'done') return false;
       const inqKey = normalizePhoneKey(i.contactPhoneKey) || i.contactPhoneKey;
@@ -385,6 +392,19 @@ export function computeConversationFlowAudits(params: {
         (isJulie && k.contactPhoneKey === JULIE_CANONICAL_PHONE)
       );
     });
+
+    const isMediaOnlyContact =
+      !isPersonal &&
+      (contact.conversation_state.stage === 'MEDIA_ONLY' ||
+        String(contact.identity.tier || '').toUpperCase() === 'MEDIA_ONLY' ||
+        (turns.length > 0 &&
+          turns.every((t) => isStickerOrMediaOnlyTurn(t)) &&
+          !contact.business_context.customerNo &&
+          contactMonitors.length === 0) ||
+        (Boolean(lastTurn && isStickerOrMediaOnlyTurn(lastTurn)) &&
+          !contact.business_context.customerNo &&
+          pendingMonitors.length === 0 &&
+          unrecognizedCount === 0));
 
     let score = 100;
     const reasons: string[] = [];
@@ -421,17 +441,22 @@ export function computeConversationFlowAudits(params: {
         reasons.push('מזהה @lid ממתין לאיחוד לנייד מנורמל');
       }
       if (
-        !contact.personal_context.toneRules ||
         contact.conversation_state.stage !== 'PERSONAL' ||
         Boolean(contact.business_context.customerNo) ||
-        (contact.business_context.sites || []).length > 0
+        (contact.business_context.sites || []).length > 0 ||
+        Boolean(contact.business_context.defaultUnloading)
       ) {
         score -= 5;
-        reasons.push('נדרשת נעילת מצב אישי בלבד והגדרת כללי טון');
+        reasons.push('נדרשת נעילת מצב אישי בלבד בכרטיס (ללא דרישת קומקס או פריקה)');
       }
-      if (contactRules.length === 0 && !contact.personal_context.preferences) {
+    } else if (isMediaOnlyContact) {
+      if (contactInquiries.length > 0) {
+        score -= 15;
+        reasons.push(`פנייה פתוחה להמתנת ראמי (${contactInquiries[0].summary.slice(0, 48)})`);
+      }
+      if (contact.phoneKey.startsWith('lid_')) {
         score -= 6;
-        reasons.push('אין עדיין כללי ידע צבורים בכרטיס');
+        reasons.push('מזהה @lid ממתין לאיחוד לנייד מנורמל');
       }
     } else {
       if (contactInquiries.length > 0) {
@@ -481,6 +506,8 @@ export function computeConversationFlowAudits(params: {
     if (isJulie) {
       suggestedTrainingRule =
         'עבור Julie 🌸 (ג׳ולי): אישי בלבד / משפחה — חסימה עסקית מוחלטת, זמני שהות שני 15:00 וסופ״ש עד שבת 19:00, רגישות בימי שישי וכספים/משפטי לראמי.';
+    } else if (isMediaOnlyContact) {
+      suggestedTrainingRule = `עבור ${displayName}: הודעת מדיה/סטיקר בלבד (MEDIA_ONLY) — מוחרגת מדרישת קומקס ופריקה אלא אם יש טקסט הזמנה.`;
     } else if (unrecognizedCount > 0) {
       suggestedTrainingRule = `עבור ${displayName}: למפות כינויי שטח של חומרים ישירות למק״ט קומקס מאומת לפני אישור.`;
     } else if (contactInquiries.length > 0) {

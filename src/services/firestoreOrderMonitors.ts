@@ -37,25 +37,29 @@ function toMillis(ts: unknown): number {
 }
 
 function clampVerifiedItems(items: OrderVerifiedItem[]): OrderVerifiedItem[] {
-  return (items || []).slice(0, 50).map((item, idx) => ({
-    id: String(item.id || `vi_${idx}`).slice(0, 80),
-    sku: String(item.sku || '').slice(0, 48),
-    name: String(item.name || '').slice(0, 160),
-    quantity: Math.max(0, Number(item.quantity || 1)),
-    unit: String(item.unit || 'יחידה').slice(0, 32),
-    rawText: String(item.rawText || '').slice(0, 300),
-    source:
-      item.source === 'logistics_dictionary' ||
-      item.source === 'delivery_sheet' ||
-      item.source === 'manual_match'
-        ? item.source
-        : 'catalog',
-    ...(typeof item.lineNumber === 'number' && Number.isFinite(item.lineNumber) && item.lineNumber > 0
-      ? {lineNumber: Math.trunc(item.lineNumber)}
-      : {}),
-    ...(item.unitOrDeposit ? {unitOrDeposit: String(item.unitOrDeposit).slice(0, 160)} : {}),
-    ...(item.depositNote ? {depositNote: String(item.depositNote).slice(0, 160)} : {}),
-  }));
+  return (items || []).slice(0, 50).map((item, idx) => {
+    const prodName = String(item.productName || item.name || '').slice(0, 160);
+    return {
+      id: String(item.id || `vi_${idx}`).slice(0, 80),
+      sku: String(item.sku || '').slice(0, 48),
+      name: prodName,
+      productName: prodName,
+      quantity: Math.max(0, Number(item.quantity || 1)),
+      unit: String(item.unit || 'יחידה').slice(0, 32),
+      rawText: String(item.rawText || '').slice(0, 300),
+      source:
+        item.source === 'logistics_dictionary' ||
+        item.source === 'delivery_sheet' ||
+        item.source === 'manual_match'
+          ? item.source
+          : 'catalog',
+      ...(typeof item.lineNumber === 'number' && Number.isFinite(item.lineNumber) && item.lineNumber > 0
+        ? {lineNumber: Math.trunc(item.lineNumber)}
+        : {lineNumber: idx + 1}),
+      ...(item.unitOrDeposit ? {unitOrDeposit: String(item.unitOrDeposit).slice(0, 160)} : {}),
+      ...(item.depositNote ? {depositNote: String(item.depositNote).slice(0, 160)} : {}),
+    };
+  });
 }
 
 function clampUnrecognizedItems(items: OrderUnrecognizedItem[]): OrderUnrecognizedItem[] {
@@ -342,11 +346,29 @@ export async function matchUnrecognizedItemInFirestore(params: {
 export async function recordComaxOrderInFirestore(params: {
   monitor: OrderMonitorDoc;
   comaxOrderNumber: string;
+  targetSite?: string;
+  unloadingType?: string;
 }): Promise<string> {
   const safeId = sanitizeId(params.monitor.id);
   const path = `order_monitors/${safeId}`;
   const nowIL = formatIsraelClock(Date.now()).slice(0, 40);
   const cleanOrderNo = params.comaxOrderNumber.trim().slice(0, 32);
+
+  // Close all open unrecognized items associated with this order monitor upon Comax entry
+  const closedUnrecognized = clampUnrecognizedItems(
+    (params.monitor.unrecognizedItems || []).map((u) =>
+      u.status === 'matched'
+        ? u
+        : {
+            ...u,
+            status: 'matched' as const,
+            statusLabel: `נסגר עם קומקס #${cleanOrderNo}`,
+            assignedSku: u.assignedSku || `COMAX-${cleanOrderNo}`,
+            assignedName: u.assignedName || u.rawText,
+            matchedAtIL: nowIL,
+          },
+    ),
+  );
 
   try {
     await updateDoc(
@@ -356,7 +378,15 @@ export async function recordComaxOrderInFirestore(params: {
         comaxOrderNumber: cleanOrderNo,
         approvedAtIL: (params.monitor.approvedAtIL || nowIL).slice(0, 40),
         comaxRecordedAtIL: nowIL,
+        unrecognizedItems: closedUnrecognized,
+        inquiryOpened: false,
         inHistory: true,
+        ...(params.targetSite && !params.monitor.targetSite
+          ? {targetSite: params.targetSite.slice(0, 240)}
+          : {}),
+        ...(params.unloadingType && !params.monitor.unloadingType
+          ? {unloadingType: params.unloadingType.slice(0, 64)}
+          : {}),
         updatedAt: serverTimestamp(),
       }),
     );

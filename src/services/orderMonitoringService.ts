@@ -42,21 +42,89 @@ export function formatIsraelTimeOnly(ms: number = Date.now()): string {
   }).format(new Date(ms));
 }
 
+export function stripInvisibleDirectionMarks(raw = ''): string {
+  return String(raw || '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '');
+}
+
 export function normalizePhoneIL(raw = ''): string {
-  const digits = String(raw || '').replace(/\D+/g, '');
+  const cleaned = stripInvisibleDirectionMarks(raw).trim();
+  if (!cleaned || /@g\.us/i.test(cleaned)) return '';
+  let digits = cleaned.replace(/@.*/, '').replace(/\D+/g, '');
   if (!digits) return '';
-  if (digits.startsWith('972')) return digits;
-  if (digits.startsWith('0') && digits.length >= 9) return `972${digits.slice(1)}`;
+  if (digits.startsWith('9720') && digits.length >= 12) digits = `972${digits.slice(4)}`;
+  else if (digits.startsWith('972')) digits = digits;
+  else if (digits.startsWith('0') && digits.length >= 9) digits = `972${digits.slice(1)}`;
+  else if (digits.length === 9 && digits.startsWith('5')) digits = `972${digits}`;
   return digits;
 }
 
-export function isSenderOrMetadataLine(line = ''): boolean {
-  const clean = String(line || '').trim();
+export function isStickerOrMediaOnlyText(rawText = ''): boolean {
+  const clean = stripInvisibleDirectionMarks(rawText).trim();
+  if (!clean) return false;
+  if (isLikelyProductLine(clean)) return false;
+  const lower = clean.toLowerCase();
+  if (
+    /^(?:\[(?:הודעת\s*)?(?:sticker|סטיקר|מדבקה|מדיה|image|audio|ptt|video|document|קובץ|תמונה|הקלטה)(?:[^\]]*)\]|(?:הודעת\s*)?(?:sticker|סטיקר|מדבקה|מדיה בלבד))$/i.test(
+      lower,
+    )
+  ) {
+    return true;
+  }
+  return /^\[(?:מדיה|sticker)\s*:[^\]]*\]$/i.test(lower);
+}
+
+export function isNormalizedOutputSelfLoop(
+  rawText = '',
+  opts: {allowComaxRawIngest?: boolean} = {},
+): boolean {
+  const clean = stripInvisibleDirectionMarks(rawText).trim();
+  if (!clean) return false;
+  const hasVerifiedSection = /פריטים\s*מאומתים\s*(?:\(\d+\s*שורות\))?\s*:/.test(clean);
+  const hasComaxCustHeader = /מס[׳']?\s*לקוח\s*קומקס\s*:/.test(clean);
+  const hasNormalizedPhoneHeader = /נייד\s*מנורמל\s*:/.test(clean);
+  const hasIsraelTsHeader = /חותמת\s*זמן(?:\s*\([^)]+\))?\s*:/.test(clean);
+  const hasBotCardMarkers =
+    /קליטה ונרמול —|ניטור הזמנה ח\.\s*סבן|כרטיס הזמנה חדש לסידור|פריטים לא מזוהים\s*\/\s*לבדיקה\s*:|פקודות מהירות בווטסאפ\s*:|אושר ותועד בקומקס|תועדה להיסטוריה/.test(
+      clean,
+    );
+
+  if (hasBotCardMarkers || (hasVerifiedSection && (hasComaxCustHeader || hasNormalizedPhoneHeader || hasIsraelTsHeader))) {
+    return true;
+  }
+  if (!opts.allowComaxRawIngest && (hasVerifiedSection || (hasComaxCustHeader && hasIsraelTsHeader))) {
+    return true;
+  }
+  return false;
+}
+
+const KNOWN_HEADER_SENDER_NAMES = new Set(['איתן']);
+
+export function isSenderOrMetadataLine(
+  line = '',
+  extraSenderNames: string[] = [],
+): boolean {
+  const clean = stripInvisibleDirectionMarks(line)
+    .replace(/^[•*\-–—]+\s*/, '')
+    .trim();
   if (!clean) return true;
-  if (/^[👤📱📞☎️🪪]/.test(clean)) return true;
-  if (/@(lid|s\.whatsapp\.net|c\.us|g\.us)\b/i.test(clean)) return true;
-  if (/^\+?972\d{8,10}$/.test(clean.replace(/[\s-]/g, ''))) return true;
+  if (/^[👤📱📞☎️🪪🏢🕒📌💬🧾👥🧭📍⚠️🟠🟢🪵✅📦🚚]/.test(clean)) return true;
+  if (/@(?:lid|s\.whatsapp\.net|c\.us|g\.us)\b/i.test(clean)) return true;
+  const compactPhone = clean.replace(/[\s\-()]/g, '');
+  if (/^\+?972\d{8,10}$/.test(compactPhone)) return true;
   if (/^05\d[\s-]?\d{3}[\s-]?\d{4}$/.test(clean)) return true;
+  if (/^0\d{1,2}[\s-]?\d{7}$/.test(clean)) return true;
+  if (isStickerOrMediaOnlyText(clean)) return true;
+  if (/^(?:שולח|איש\s*קשר|מזמין|מזהה\s*שולח)\s*[:\-]/i.test(clean) && !isLikelyProductLine(clean)) {
+    return true;
+  }
+  const normalizedClean = normalizeHebrewAndText(clean);
+  if (KNOWN_HEADER_SENDER_NAMES.has(normalizedClean)) return true;
+  for (const sName of extraSenderNames) {
+    const sNorm = normalizeHebrewAndText(sName);
+    if (sNorm && normalizedClean === sNorm && !isLikelyProductLine(clean)) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -81,6 +149,7 @@ export interface NormalizedOrderDisplayInput {
 
 export function formatNormalizedOrderForDisplay(order: NormalizedOrderDisplayInput = {}): string {
   const normPhone = order.phone ? normalizePhoneIL(order.phone) : '';
+  const tsIL = order.timestampIL || formatIsraelClock(Date.now());
   const accountDisplay = order.accountName
     ? `${order.accountName}${
         order.senderName || normPhone
@@ -98,7 +167,7 @@ export function formatNormalizedOrderForDisplay(order: NormalizedOrderDisplayInp
     order.customerId ? `מס׳ לקוח קומקס: ${order.customerId}` : null,
     order.orderNumber ? `מס׳ הזמנה קומקס: ${order.orderNumber}` : null,
     !accountDisplay && normPhone ? `נייד מנורמל: ${normPhone}` : null,
-    order.timestampIL ? `חותמת זמן (שעון ישראל): ${order.timestampIL}` : null,
+    `חותמת זמן (שעון ישראל): ${tsIL} (Asia/Jerusalem)`,
   ].filter(Boolean);
 
   const items = order.items || [];
@@ -107,16 +176,14 @@ export function formatNormalizedOrderForDisplay(order: NormalizedOrderDisplayInp
     const skuPart = item.sku ? `[מק"ט ${item.sku}]` : '[ללא מק"ט]';
     const prodName = item.productName || item.name || 'מוצר';
     const qtyPart = item.quantity !== undefined ? `כמות: ${item.quantity}` : '';
-    const unitPart = item.unit || item.unitOrDeposit || '';
-    const depositCandidate =
-      item.depositNote && !/^ללא/i.test(item.depositNote)
-        ? item.depositNote
-        : item.unitOrDeposit && item.unitOrDeposit !== item.unit && !/^ללא/i.test(item.unitOrDeposit)
-          ? item.unitOrDeposit
-          : '';
+    const unitOrDeposit =
+      item.unitOrDeposit ||
+      (item.depositNote && !/^ללא/i.test(item.depositNote)
+        ? `${item.unit || ''} (${item.depositNote})`.trim()
+        : item.unit || '');
     return `${lineNum}. ${skuPart} ${prodName}${qtyPart ? ` | ${qtyPart}` : ''}${
-      unitPart ? ` ${unitPart}` : ''
-    }${depositCandidate ? ` | פיקדון: ${depositCandidate}` : ''}`.trim();
+      unitOrDeposit ? ` | יחידה/פיקדון: ${unitOrDeposit}` : ''
+    }`.trim();
   });
 
   return [...headerLines, '', `פריטים מאומתים (${items.length} שורות):`, ...itemLines].join('\n');
@@ -156,14 +223,24 @@ export const LOGISTICS_SLANG_DICTIONARY: LogisticsDictionaryItem[] = [
     sku: '60060',
     name: 'משטח סבן פקדון',
     unit: "יח'",
-    synonyms: ['משטח סבן', 'פיקדון משטח', 'פקדון משטח', 'משטח עץ תקני'],
+    synonyms: [
+      'משטח סבן פקדון',
+      'משטח סבן פיקדון',
+      'סבן פקדון',
+      'סבן פיקדון',
+      'משטח פקדון',
+      'משטח סבן',
+      'פיקדון משטח',
+      'פקדון משטח',
+      'משטח עץ תקני',
+    ],
     depositNote: 'משטח סבן (40 שקים) (מק"ט 60060)',
   },
   {
     sku: '60002',
     name: 'שק גדול פקדון',
     unit: "יח'",
-    synonyms: ['שק גדול פקדון', 'פיקדון בלה', 'פקדון בלה', 'בלה 1:1'],
+    synonyms: ['שק גדול פקדון', 'גדול פקדון', 'שק פקדון', 'פיקדון בלה', 'פקדון בלה', 'בלה 1:1'],
     depositNote: 'בלה (1:1 מק"ט 60002)',
   },
   {
@@ -247,7 +324,7 @@ export const LOGISTICS_SLANG_DICTIONARY: LogisticsDictionaryItem[] = [
     sku: '11500',
     name: 'חול שק',
     unit: 'שק',
-    synonyms: ['חול שק', 'שק חול', 'שקי חול'],
+    synonyms: ['חול שק', 'שק חול', 'שקי חול', 'חול בשק'],
     depositNote: 'משטח סבן (40 שקים) (מק"ט 60060)',
   },
   {
@@ -282,8 +359,14 @@ export const LOGISTICS_SLANG_DICTIONARY: LogisticsDictionaryItem[] = [
     sku: '18075',
     name: 'הובלת מנוף רמת גן-גבעתיים',
     unit: "יח'",
-    synonyms: ['הובלת מנוף רמת גן גבעתיים', 'הובלת מנוף רמת גן', 'הובלת מנוף'],
-    depositNote: 'ללא',
+    synonyms: [
+      'הובלת מנוף רמת גן-גבעתיים',
+      'הובלת מנוף רמת גן גבעתיים',
+      'הובלת מנוף רמת גן',
+      'הובלת מנוף',
+      'מנוף רמת גן גבעתיים',
+    ],
+    depositNote: 'הובלת מנוף',
   },
   {
     sku: 'MESH-8',
@@ -304,6 +387,7 @@ export interface ExtractedOrderMetadata {
   orderNumber: string;
   timestampIL: string;
   targetSite: string;
+  unloadingType: string;
   whatsappIds: string[];
   filteredMetaLines: string[];
   productLines: string[];
@@ -352,22 +436,22 @@ function normalizePhoneFromLine(raw: string): string {
 }
 
 function isLikelyProductLine(line: string): boolean {
-  if (/\[\s*[A-Za-z0-9-]{3,14}\s*\]/.test(line)) return true;
+  if (/\[\s*(?:מק[״"']?ט\s*[:#\-]?\s*)?[A-Za-z0-9-]{3,14}\s*\]/i.test(line)) return true;
   if (/(?:מק[״"']?ט|sku)\s*[:#\-]?\s*[A-Za-z0-9-]{3,14}/i.test(line)) return true;
   if (
-    /\d+\s*(?:דלי|דליים|ג'ריקן|ג׳ריקן|גריקן|ג'ריקנים|שק\s*גד|שקית|שקיות|שקים|שק|בלות|בלה|באלות|באלה|משטחים|משטח|פלטות|פלטה|יחידות|יחידה|יח׳|יח'|יח|פח|פחים|מכולה|מכולות|גליל|גלון|חבית|קרטון|חבילה|סט|ערכה)\b/i.test(
+    /\d+\s*(?:דלי|דליים|דליי|ג'ריקן|ג׳ריקן|גריקן|ג'ריקנים|שק\s*גד|שקית|שקיות|שקים|שקי|שק|בלות|בלה|באלות|באלה|משטחים|משטחי|משטח|פלטות|פלטה|יחידות|יחידה|יח׳|יח'|יח|פח|פחים|מכולה|מכולות|גליל|גלון|חבית|קרטון|חבילה|סט|ערכה)\b/i.test(
       line,
     )
   ) {
     return true;
   }
-  return /מלט|חול|סומסום|שומשום|טיט|דבק|פריימר|סיקה|sika|ad700|פלסטומר|תרמוקיר|בלוק|גבס|רשת\s*ברזל|מכולה|אקווה/i.test(
+  return /מלט|חול|סומסום|שומשום|טיט|דבק|פריימר|סיקה|sika|ad700|פלסטומר|תרמוקיר|בלוק|גבס|רשת\s*ברזל|מכולה|אקווה|רוקבונד|קלסימו|ריצופית|אלסטוסיל|משתלבת|הובלת\s*מנוף|משטח\s*סבן/i.test(
     line,
   );
 }
 
 export function extractOrderMetadataFromText(rawText: string): ExtractedOrderMetadata {
-  const rawLines = String(rawText || '')
+  const rawLines = stripInvisibleDirectionMarks(rawText)
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map((l) => l.trim())
@@ -388,40 +472,49 @@ export function extractOrderMetadataFromText(rawText: string): ExtractedOrderMet
   let orderNumber = '';
   let timestampIL = '';
   let targetSite = '';
+  let unloadingType = '';
   const whatsappIds: string[] = [];
   const filteredMetaLines: string[] = [];
   const intermediateLines: string[] = [];
 
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i];
-    const hasAtJid = /@(?:lid|s\.whatsapp\.net|c\.us|g\.us)/i.test(line);
+    const cleanNoBullet = line.replace(/^[•*\-–—]+\s*/, '').trim();
+
+    const hasAtJid = /@(?:lid|s\.whatsapp\.net|c\.us|g\.us)/i.test(cleanNoBullet);
     if (hasAtJid) {
-      const jidHits = line.match(/[A-Za-z0-9._-]+@(?:lid|s\.whatsapp\.net|c\.us|g\.us)/gi) || [];
+      const jidHits =
+        cleanNoBullet.match(/[A-Za-z0-9._+-]+@(?:lid|s\.whatsapp\.net|c\.us|g\.us)/gi) || [];
       for (const j of jidHits) {
-        whatsappIds.push(j);
-        if (!j.includes('@g.us')) {
-          setPreferredPhone(normalizePhoneKey(j));
+        const cleanJ = j.replace(/^\+/, '');
+        whatsappIds.push(cleanJ);
+        if (!cleanJ.includes('@g.us')) {
+          setPreferredPhone(normalizePhoneKey(cleanJ));
         }
       }
       filteredMetaLines.push(line);
       continue;
     }
 
-    // Sender / contact icon lines: 👤 איתן / 📱 +972526596565 / 📞 052-659-6565 / 🪪
-    if (/[👤📱📞☎️🪪🏢🕒📌💬🧾]/.test(line) && !/\[\s*(?:מק[״"']?ט\s*)?\d{3,8}\s*\]/.test(line)) {
-      const pHit = normalizePhoneFromLine(line);
+    // Sender / contact icon lines: 👤 איתן / 📱 +972526596565 / 📞 052-659-6565 / ☎️ / 🪪
+    if (
+      /[👤📱📞☎️🪪🏢🕒📌💬🧾👥🧭📍⚠️🟠🟢🪵✅📦🚚]/.test(cleanNoBullet) &&
+      !/\[\s*(?:מק[״"']?ט\s*)?\d{3,8}\s*\]/.test(cleanNoBullet) &&
+      !isLikelyProductLine(cleanNoBullet)
+    ) {
+      const pHit = normalizePhoneFromLine(cleanNoBullet);
       if (pHit) setPreferredPhone(pHit);
-      const stripped = line
-        .replace(/[👤📱📞☎️🪪🏢🕒📌💬🧾]/g, ' ')
+      const stripped = cleanNoBullet
+        .replace(/[👤📱📞☎️🪪🏢🕒📌💬🧾👥🧭📍⚠️🟠🟢🪵✅📦🚚]/g, ' ')
         .replace(/(?:מזהה\s*שולח|נייד\s*מנורמל|טלפון|נייד|שולח|לקוח)\s*[:\-/|]*/gi, ' ')
         .replace(/(?:\+?972[-\s]?|0)5\d[-\s]?\d{3}[-\s]?\d{4}/g, ' ')
         .replace(/972\d{8,10}/g, ' ')
         .replace(/[|•()]+/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
-      if (/[👤🪪]/.test(line) && stripped) {
+      if (/[👤🪪]/.test(cleanNoBullet) && stripped && !senderName) {
         senderName = stripped.slice(0, 80);
-      } else if (/🏢/.test(line) && stripped && !companyName) {
+      } else if (/🏢/.test(cleanNoBullet) && stripped && !companyName) {
         companyName = stripped.slice(0, 120);
         if (!accountName) accountName = companyName;
       }
@@ -429,20 +522,27 @@ export function extractOrderMetadataFromText(rawText: string): ExtractedOrderMet
       continue;
     }
 
-    // Standalone phone line (+972526596565 / 052-659-6565 / 972526596565)
-    if (isSenderOrMetadataLine(line)) {
-      const pHit = normalizePhoneFromLine(line);
+    // Standalone phone line, icon line, sticker/media-only line, or known sender header
+    if (isSenderOrMetadataLine(cleanNoBullet, senderName ? [senderName] : [])) {
+      const pHit = normalizePhoneFromLine(cleanNoBullet);
       if (pHit) setPreferredPhone(pHit);
+      if (KNOWN_HEADER_SENDER_NAMES.has(normalizeHebrewAndText(cleanNoBullet)) && !senderName) {
+        senderName = cleanNoBullet;
+      }
       filteredMetaLines.push(line);
       continue;
     }
 
     // Comax composite header line e.g. "מס׳ לקוח קומקס: 6217037 | מס׳ הזמנה קומקס: 6217037 | חותמת זמן: Asia/Jerusalem"
     if (
-      /(?:מס[׳']?\s*(?:לקוח|הזמנה)\s*(?:קומקס)?|לקוח\s*\/\s*חשבון|חותמת\s*זמן)\s*[:\-]/i.test(line) &&
-      !isLikelyProductLine(line)
+      /(?:מס[׳']?\s*(?:לקוח|הזמנה)\s*(?:קומקס)?|לקוח\s*\/\s*חשבון|חותמת\s*זמן)\s*[:\-]/i.test(
+        cleanNoBullet,
+      ) &&
+      !isLikelyProductLine(cleanNoBullet)
     ) {
-      const acctMatch = line.match(/לקוח\s*(?:\/\s*חשבון)?\s*[:\-]\s*([^(\n]+?)(?:\(([^)]+)\)|$)/i);
+      const acctMatch = cleanNoBullet.match(
+        /לקוח\s*(?:\/\s*חשבון)?\s*[:\-]\s*([^(\n]+?)(?:\(([^)]+)\)|$)/i,
+      );
       if (acctMatch) {
         const cleanAcct = acctMatch[1].trim();
         if (cleanAcct && !accountName) accountName = cleanAcct;
@@ -454,21 +554,21 @@ export function extractOrderMetadataFromText(rawText: string): ExtractedOrderMet
           if (parenPhone) setPreferredPhone(parenPhone);
         }
       }
-      const custIdMatch = line.match(/מס[׳']?\s*לקוח(?:\s*קומקס)?\s*[:\-]\s*(\d{4,10})/i);
+      const custIdMatch = cleanNoBullet.match(/מס[׳']?\s*לקוח(?:\s*קומקס)?\s*[:\-]\s*(\d{4,10})/i);
       if (custIdMatch && !customerId) customerId = custIdMatch[1].trim();
-      const ordNoMatch = line.match(/מס[׳']?\s*הזמנה(?:\s*קומקס)?\s*[:\-]\s*(\d{4,10})/i);
+      const ordNoMatch = cleanNoBullet.match(/מס[׳']?\s*הזמנה(?:\s*קומקס)?\s*[:\-]\s*(\d{4,10})/i);
       if (ordNoMatch && !orderNumber) orderNumber = ordNoMatch[1].trim();
-      const tsMatch = line.match(/חותמת\s*זמן(?:\s*\([^)]+\))?\s*[:\-]\s*([^|\n]+)/i);
+      const tsMatch = cleanNoBullet.match(/חותמת\s*זמן(?:\s*\([^)]+\))?\s*[:\-]\s*([^|\n]+)/i);
       if (tsMatch && !timestampIL) timestampIL = tsMatch[1].trim();
-      const phoneHit = normalizePhoneFromLine(line);
+      const phoneHit = normalizePhoneFromLine(cleanNoBullet);
       if (phoneHit) setPreferredPhone(phoneHit);
       filteredMetaLines.push(line);
       continue;
     }
 
     // Explicit header/metadata prefix lines
-    const metaHeaderMatch = line.match(
-      /^(לקוח(?:\s*\/\s*חשבון)?|שם\s*לקוח|שולח|איש\s*קשר|מזמין|מזהה\s*שולח(?:\s*\/\s*נייד\s*מנורמל)?|נייד(?:\s*מנורמל)?|טלפון|חברה|כתובת|אתר(?:\s*יעד)?|יעד|מועד|פריקה|חותמת\s*זמן(?:\s*\([^)]+\))?|סטטוס(?:\s*עיבוד)?)\s*[:\-]\s*(.+)$/i,
+    const metaHeaderMatch = cleanNoBullet.match(
+      /^(לקוח(?:\s*\/\s*חשבון)?|שם\s*לקוח|שולח|איש\s*קשר|מזמין|מזהה\s*שולח(?:\s*\/\s*נייד\s*מנורמל)?|נייד(?:\s*מנורמל)?|טלפון|חברה|כתובת|אתר(?:\s*יעד)?|יעד|מועד|פריקה|אופן\s*פריקה|חותמת\s*זמן(?:\s*\([^)]+\))?|סטטוס(?:\s*עיבוד)?)\s*[:\-]\s*(.+)$/i,
     );
     if (metaHeaderMatch && !isLikelyProductLine(metaHeaderMatch[2])) {
       const key = metaHeaderMatch[1].trim();
@@ -491,15 +591,19 @@ export function extractOrderMetadataFromText(rawText: string): ExtractedOrderMet
         if (cleanSender && !senderName) senderName = cleanSender;
       } else if (/כתובת|אתר|יעד/i.test(key) && !targetSite) {
         targetSite = val;
+      } else if (/פריקה/i.test(key) && !unloadingType) {
+        if (/מנוף/i.test(val)) unloadingType = 'מנוף';
+        else if (/רמפה|עצמי/i.test(val)) unloadingType = 'רמפה';
+        else unloadingType = val;
       }
       filteredMetaLines.push(line);
       continue;
     }
 
-    // Section heading lines (e.g. "פריטים בהזמנה (9 שורות):" / "פריטים מאומתים (9 שורות):")
+    // Section heading lines
     if (
       /^(?:פריטים(?:\s*בהזמנה|\s*מאומתים|\s*לא\s*מזוהים(?:\s*\/\s*לבדיקה)?)?|פיקדונות\s*\/\s*יתרות\s*קומקס\s*לבדיקה)(?:\s*\(\d+\s*שורות\))?\s*:?\s*$/i.test(
-        line,
+        cleanNoBullet,
       )
     ) {
       filteredMetaLines.push(line);
@@ -509,42 +613,48 @@ export function extractOrderMetadataFromText(rawText: string): ExtractedOrderMet
     // Standalone company / account / greeting / single-name sender header lines without any product clues
     const isAccountOrCompanyLine =
       /בע["״']?מ|ח\.?\s*סבן\s*חומרי\s*בנ|הולדינג|אחזקות|ייזום|קבלנות|פרויקטים|\/\s*כללי/i.test(
-        line,
-      ) || /^[^\d/]{2,32}\/[^\d/]{2,24}$/.test(line);
+        cleanNoBullet,
+      ) || /^[^\d/]{2,32}\/[^\d/]{2,24}$/.test(cleanNoBullet);
+    const hasMetaContext =
+      Boolean(normalizedPhone || customerId || accountName || senderName) ||
+      rawLines.some(
+        (other) =>
+          Boolean(normalizePhoneFromLine(other)) ||
+          /[👤📱📞☎️🪪@]/.test(other) ||
+          /מס[׳']?\s*(?:לקוח|הזמנה)/i.test(other),
+      );
+
     if (
-      !isLikelyProductLine(line) &&
+      !isLikelyProductLine(cleanNoBullet) &&
       (isAccountOrCompanyLine ||
-        (i <= 2 &&
-          line.split(/\s+/).length <= 3 &&
-          !/\d/.test(line) &&
-          rawLines.some((other) => Boolean(normalizePhoneFromLine(other)) || /[👤📱]/.test(other))))
+        (i <= 2 && cleanNoBullet.split(/\s+/).length <= 3 && !/\d/.test(cleanNoBullet) && hasMetaContext))
     ) {
       if (isAccountOrCompanyLine) {
-        if (!companyName) companyName = line;
-        if (!accountName) accountName = line;
+        if (!companyName) companyName = cleanNoBullet;
+        if (!accountName) accountName = cleanNoBullet;
       } else if (
         !senderName &&
         !/^(היי|שלום|בוקר\s*טוב|צהריים\s*טובים|ערב\s*טוב|תודה|בבקשה)$/i.test(
-          normalizeHebrewAndText(line),
+          normalizeHebrewAndText(cleanNoBullet),
         )
       ) {
-        senderName = line;
+        senderName = cleanNoBullet;
       }
       filteredMetaLines.push(line);
       continue;
     }
 
-    intermediateLines.push(line);
+    intermediateLines.push(cleanNoBullet);
   }
 
-  // Expand inline '+' or ';•|' separators ONLY on unstructured lines (preserve '|' inside structured Comax rows!)
+  // Expand inline '+' or ';•|' separators ONLY on unstructured lines (preserve '|' inside structured Comax rows and '+972' phones!)
   const productLines: string[] = [];
   for (const rawLine of intermediateLines) {
     const isStructuredRow =
       /(?:כמות\s*[:\-]|מק[״"']?ט\s*[:#\-]?|\(\s*שורה\s*\d+\s*\))/i.test(rawLine);
     const expanded = isStructuredRow
       ? rawLine
-      : rawLine.replace(/\s*\+\s*/g, '\n').replace(/\s*[;•|]\s*/g, '\n');
+      : rawLine.replace(/\s+\+\s+(?!972)/g, '\n').replace(/\s*[;•|]\s*/g, '\n');
     const subParts = expanded
       .split('\n')
       .map((s) => s.replace(/^(?:[-*•]+\s*|\d{1,2}[.)]\s+)/, '').trim())
@@ -559,13 +669,24 @@ export function extractOrderMetadataFromText(rawText: string): ExtractedOrderMet
       ) {
         continue;
       }
-      if (/^(?:\+?972[-\s]?|0)5\d[-\s]?\d{3}[-\s]?\d{4}$/.test(sub)) {
-        setPreferredPhone(normalizePhoneKey(sub));
+      if (isSenderOrMetadataLine(sub, senderName ? [senderName] : [])) {
+        const pHit = normalizePhoneFromLine(sub);
+        if (pHit) setPreferredPhone(pHit);
+        filteredMetaLines.push(sub);
         continue;
+      }
+      if (!unloadingType && /הובלת\s*מנוף|מנוף/.test(sub)) unloadingType = 'מנוף';
+      if (!targetSite && /רמת\s*גן\s*[-–]?\s*גבעתיים/.test(sub)) {
+        targetSite = 'רמת גן-גבעתיים';
       }
       productLines.push(sub);
     }
   }
+
+  const effectiveTimestampIL =
+    timestampIL && !/^Asia\/Jerusalem$/i.test(timestampIL)
+      ? timestampIL
+      : formatIsraelClock(Date.now());
 
   return {
     normalizedPhone,
@@ -575,8 +696,9 @@ export function extractOrderMetadataFromText(rawText: string): ExtractedOrderMet
     accountName: accountName || companyName,
     customerId,
     orderNumber,
-    timestampIL,
+    timestampIL: effectiveTimestampIL,
     targetSite,
+    unloadingType,
     whatsappIds: Array.from(new Set(whatsappIds)),
     filteredMetaLines,
     productLines,
@@ -999,27 +1121,52 @@ export function parseAndCrossReferenceOrderLines(
     const parts = line.includes('—') ? line.split('—').map((s) => s.trim()).filter(Boolean) : [line];
     const targetLine = parts.length > 1 && parts[parts.length - 1].length >= 3 ? parts[parts.length - 1] : line;
 
+    if (isSenderOrMetadataLine(targetLine, metadata.senderName ? [metadata.senderName] : [])) {
+      return;
+    }
+
     const {explicitSku, lineNumber, qty, unit, cleanText} = parseLineSkuQtyAndUnit(targetLine);
-    const match = matchAgainstDictionaryAndCatalog(cleanText, catalog, contact, explicitSku);
+    let match = matchAgainstDictionaryAndCatalog(cleanText, catalog, contact, explicitSku);
+    if (!match.matched) {
+      // Fallback match keeping unit words (e.g. "2 משטח סבן פקדון" -> keep "משטח סבן פקדון" intact!)
+      const withoutSkuAndNum = targetLine
+        .replace(/\[\s*(?:מק[״"']?ט\s*[:#\-]?\s*)?[A-Za-z0-9-]{3,14}\s*\]/gi, ' ')
+        .replace(/(?:מק[״"']?ט|sku)\s*[:#\-]?\s*[A-Za-z0-9-]{3,14}/gi, ' ')
+        .replace(/^(?:\d+(?:\.\d+)?)\s+(?:של\s+)?/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (withoutSkuAndNum && withoutSkuAndNum !== cleanText) {
+        match = matchAgainstDictionaryAndCatalog(withoutSkuAndNum, catalog, contact, explicitSku);
+      }
+    }
 
     if (match.matched && Number.isFinite(qty) && qty > 0) {
       const resolvedUnit = unit && unit !== "יח'" ? unit : match.unit || unit;
       const resolvedDeposit = match.depositNote || 'ללא';
+      const resolvedUnitOrDeposit =
+        resolvedDeposit && !/^ללא$/i.test(resolvedDeposit)
+          ? resolvedDeposit === resolvedUnit
+            ? resolvedUnit
+            : `${resolvedUnit} | ${resolvedDeposit}`
+          : resolvedUnit;
       // Never merge duplicate SKUs across distinct lines: preserve every line's order, qty & unit separately
       verifiedItems.push({
         id: `vi_${Date.now().toString(36)}_${idx}`,
-        lineNumber: lineNumber || idx + 1,
+        lineNumber: lineNumber || verifiedItems.length + 1,
         sku: match.sku,
         name: match.name,
+        productName: match.name,
         quantity: qty,
         unit: resolvedUnit,
-        unitOrDeposit:
-          resolvedDeposit && resolvedDeposit !== 'ללא' ? resolvedDeposit : resolvedUnit,
+        unitOrDeposit: resolvedUnitOrDeposit,
         rawText: line,
         source: match.source,
         depositNote: resolvedDeposit,
       });
-    } else {
+    } else if (
+      !isSenderOrMetadataLine(line, metadata.senderName ? [metadata.senderName] : []) &&
+      !isStickerOrMediaOnlyText(line)
+    ) {
       unrecognizedItems.push({
         id: `ui_${Date.now().toString(36)}_${idx}`,
         rawText: line,
@@ -1058,6 +1205,14 @@ export function classifyOrderOrInquiry(params: {
   const nonContainerVerified = params.verifiedItems.filter(
     (v) => v.sku !== 'CONT-SWAP' && !/החלפת\s*מכולה/i.test(v.name || ''),
   );
+
+  if (isStickerOrMediaOnlyText(params.rawText || '') && nonContainerVerified.length === 0) {
+    return {
+      intakeType: 'inquiry',
+      label: 'פניה',
+      reason: 'הודעת מדיה / סטיקר בלבד (מוחרג מדרישת קומקס ופריקה)',
+    };
+  }
 
   // Delivery / trip / certificate sharing group defaults toward inquiry unless explicit product order lines exist
   const isDeliveryShareSignal =
@@ -1127,6 +1282,91 @@ export function classifyOrderOrInquiry(params: {
     intakeType: 'inquiry',
     label: 'פניה',
     reason: 'הודעת קבוצה ללא שורות מק״ט מפורשות — סווג כפנייה לעיון ראמי',
+  };
+}
+
+export function inferSiteAndUnloadingFromOrder(params: {
+  targetSite?: string;
+  unloadingType?: string;
+  verifiedItems?: OrderVerifiedItem[];
+  rawRequestText?: string;
+  existingContact?: WhatsappContactMemory | null;
+}): {inferredSite: string; inferredUnloading: string} {
+  const {targetSite, unloadingType, verifiedItems = [], rawRequestText = '', existingContact} = params;
+  const combinedText = [
+    targetSite || '',
+    rawRequestText || '',
+    ...verifiedItems.map((v) => `${v.sku} ${v.productName || v.name} ${v.unitOrDeposit || ''}`),
+  ].join(' ');
+
+  let inferredUnloading =
+    String(unloadingType || '').trim() ||
+    String(existingContact?.business_context.defaultUnloading || '').trim();
+  if (!inferredUnloading) {
+    if (/18075|הובלת\s*מנוף|מנוף/i.test(combinedText)) {
+      inferredUnloading = 'מנוף';
+    } else if (/רמפה|איסוף\s*עצמי|פרוק\s*רמפה|משטח/i.test(combinedText)) {
+      inferredUnloading = /רמפה|איסוף\s*עצמי/.test(combinedText) ? 'רמפה' : 'מנוף';
+    } else if (
+      verifiedItems.some(
+        (v) =>
+          v.sku === '60060' ||
+          v.sku === '60002' ||
+          v.unit === 'משטח' ||
+          v.unit === 'בלה' ||
+          /60060|60002/.test(v.unitOrDeposit || v.depositNote || ''),
+      )
+    ) {
+      inferredUnloading = 'מנוף';
+    }
+  }
+
+  let inferredSite = String(targetSite || '').trim();
+  if (!inferredSite) {
+    if (/רמת\s*גן\s*[-–]?\s*גבעתיים/.test(combinedText)) {
+      inferredSite = 'רמת גן-גבעתיים';
+    } else {
+      const existingSite = existingContact?.business_context.sites?.[0] || '';
+      inferredSite = existingSite;
+    }
+  }
+
+  return {inferredSite, inferredUnloading};
+}
+
+export function resolveComaxClosingDetails(params: {
+  monitor: OrderMonitorDoc;
+  comaxOrderNumber: string;
+  existingContact?: WhatsappContactMemory | null;
+}): {
+  inferredSite: string;
+  inferredUnloading: string;
+  resolvedCustomerNo: string;
+  resolvedAccountName: string;
+} {
+  const {monitor, comaxOrderNumber, existingContact} = params;
+  const {inferredSite, inferredUnloading} = inferSiteAndUnloadingFromOrder({
+    targetSite: monitor.targetSite,
+    unloadingType: monitor.unloadingType,
+    verifiedItems: monitor.verifiedItems,
+    rawRequestText: monitor.rawRequestText,
+    existingContact,
+  });
+
+  return {
+    inferredSite: inferredSite || 'אספקה מתואמת מול קומקס',
+    inferredUnloading: inferredUnloading || 'מנוף',
+    resolvedCustomerNo:
+      monitor.comaxCustomerId ||
+      monitor.customerNo ||
+      existingContact?.business_context.customerNo ||
+      comaxOrderNumber.trim(),
+    resolvedAccountName:
+      monitor.accountName ||
+      monitor.contactName ||
+      existingContact?.business_context.companyName ||
+      existingContact?.identity.displayName ||
+      '',
   };
 }
 
@@ -1203,6 +1443,14 @@ export function buildOrderMonitorDraft(params: {
     .filter(Boolean)
     .join(' · ');
 
+  const {inferredSite, inferredUnloading} = inferSiteAndUnloadingFromOrder({
+    targetSite: params.targetSite?.trim() || meta.targetSite,
+    unloadingType: params.unloadingType?.trim() || meta.unloadingType,
+    verifiedItems: parsed.verifiedItems,
+    rawRequestText: params.rawRequestText,
+    existingContact: params.contact,
+  });
+
   return {
     id: `om_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     ownerId: params.uid,
@@ -1226,15 +1474,10 @@ export function buildOrderMonitorDraft(params: {
     verifiedItems: parsed.verifiedItems,
     unrecognizedItems: parsed.unrecognizedItems,
     openDepositsSummary: parsed.openDepositsSummary,
-    targetSite:
-      params.targetSite?.trim() ||
-      meta.targetSite ||
-      params.contact?.business_context.sites?.[0] ||
-      '',
-    unloadingType:
-      params.unloadingType?.trim() || params.contact?.business_context.defaultUnloading || '',
+    targetSite: inferredSite,
+    unloadingType: inferredUnloading,
     requestedTime: params.requestedTime?.trim() || '',
-    localTimeIL: formatIsraelClock(nowMs),
+    localTimeIL: meta.timestampIL || formatIsraelClock(nowMs),
     approvedAtIL: '',
     comaxRecordedAtIL: '',
     inHistory: false,
@@ -1265,7 +1508,7 @@ export function buildOrderMonitorWhatsAppAlert(monitor: OrderMonitorDoc): string
     monitor.verifiedItems.length > 0
       ? monitor.verifiedItems.map(
           (v, idx) =>
-            `  ${v.lineNumber || idx + 1}. מק״ט ${v.sku || 'מאומת'} — ${v.name} | כמות: ${v.quantity} ${v.unit} | פיקדון: ${v.depositNote || 'ללא'}`,
+            `  ${v.lineNumber || idx + 1}. [מק״ט ${v.sku || 'מאומת'}] ${v.productName || v.name} | כמות: ${v.quantity} | יחידה/פיקדון: ${v.unitOrDeposit || v.depositNote || v.unit}`,
         )
       : ['  • אין עדיין שורות מק״ט מאומתות'];
 

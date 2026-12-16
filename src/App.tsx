@@ -53,6 +53,7 @@ import {
   collectChatIdentifierKeys,
   createCalendarEventInFirestore,
   createNoaInquiryInFirestore,
+  deleteWhatsappContactInFirestore,
   fetchAllBridgeMessages,
   fetchBridgeChatHistory,
   fetchLocalBridgeSnapshot,
@@ -93,9 +94,11 @@ import {
   formatIsraelClock,
   getOrderMonitorStatusLabel,
   ingestOrderMonitorOnBridge,
+  isNormalizedOutputSelfLoop,
   matchOrderUnrecognizedItemOnBridge,
   openOrderMonitorInquiryOnBridge,
   recordComaxOrderNumberOnBridge,
+  resolveComaxClosingDetails,
 } from './services/orderMonitoringService';
 import {
   TaskChannelMode,
@@ -1300,6 +1303,11 @@ export default function App() {
     input: OrderMonitorIngestInput,
   ): Promise<OrderMonitorDoc | null> => {
     if (!uid) return null;
+    if (isNormalizedOutputSelfLoop(input.rawRequestText, {allowComaxRawIngest: true})) {
+      setSyncWarning('זוהתה הודעת פלט מנורמלת (מניעת לולאת ניתוח עצמי).');
+      return null;
+    }
+
     const extractedMeta = extractOrderMetadataFromText(input.rawRequestText);
     const matchedGroup = findWatchedOrderGroup(input.sourceGroupId, input.sourceGroupName);
     const resolvedGroupId = matchedGroup?.id || String(input.sourceGroupId || '').trim();
@@ -1327,9 +1335,58 @@ export default function App() {
     }
 
     const catalogRes = await getLiveSabanCatalog(false).catch(() => ({items: []}));
-    const existingContact = phoneKey.startsWith('grp_')
+    let existingContact = phoneKey.startsWith('grp_')
       ? null
       : contactMemoryByPhoneKey.get(phoneKey) || null;
+
+    // Unify any @lid / alias contacts referenced in metadata into the canonical phoneKey card
+    if (!phoneKey.startsWith('grp_') && !phoneKey.startsWith('lid_')) {
+      const lidCandidateKeys = new Set(
+        collectChatIdentifierKeys([
+          ...extractedMeta.whatsappIds,
+          input.rawPhone,
+          phoneKey,
+        ]).map((k) => normalizePhoneKey(k) || k),
+      );
+      const orphanLidDocs = whatsappContacts.filter(
+        (c) =>
+          c.phoneKey !== phoneKey &&
+          c.phoneKey.startsWith('lid_') &&
+          (lidCandidateKeys.has(c.phoneKey) ||
+            (c.rawIdentifiers || []).some((id) => lidCandidateKeys.has(normalizePhoneKey(id) || id))),
+      );
+      for (const orphan of orphanLidDocs) {
+        existingContact = existingContact
+          ? mergeWhatsappContactMemory(existingContact, orphan)
+          : mergeWhatsappContactMemory(
+              {...orphan, phoneKey},
+              orphan,
+            );
+        void deleteWhatsappContactInFirestore(orphan.phoneKey).catch(() => {});
+      }
+      if (extractedMeta.whatsappIds.length > 0 || orphanLidDocs.length > 0) {
+        const mergedRawIds = Array.from(
+          new Set([
+            ...(existingContact?.rawIdentifiers || []),
+            phoneKey,
+            ...extractedMeta.whatsappIds,
+          ].filter(Boolean)),
+        );
+        void upsertWhatsappContactState({
+          uid,
+          phoneKey,
+          existing: existingContact,
+          rawIdentifiers: mergedRawIds,
+          displayName:
+            existingContact?.identity.displayName ||
+            input.customerName ||
+            extractedMeta.accountName ||
+            extractedMeta.senderName,
+          scope: 'business',
+        }).catch(() => {});
+      }
+    }
+
     const draft = buildOrderMonitorDraft({
       uid,
       rawPhone: isGroupIdentifier(resolvedRawPhone) ? '' : resolvedRawPhone,
@@ -1338,7 +1395,7 @@ export default function App() {
       rawRequestText: input.rawRequestText,
       catalog: catalogRes.items,
       targetSite: input.targetSite || extractedMeta.targetSite,
-      unloadingType: input.unloadingType,
+      unloadingType: input.unloadingType || extractedMeta.unloadingType,
       requestedTime: input.requestedTime,
       sourceChannel: 'manual',
       sourceGroupId: resolvedGroupId || undefined,
@@ -1568,10 +1625,37 @@ export default function App() {
     const cleanOrderNo = comaxOrderNumber.trim();
     if (!cleanOrderNo) return;
     const nowIL = formatIsraelClock(Date.now());
+    const targetAliasSet = new Set(
+      collectChatIdentifierKeys([monitor.contactPhoneKey, monitor.rawPhone]).map(
+        (k) => normalizePhoneKey(k) || k,
+      ),
+    );
+    targetAliasSet.add(monitor.contactPhoneKey);
+
+    const existingContact =
+      contactMemoryByPhoneKey.get(monitor.contactPhoneKey) ||
+      Array.from(contactMemoryByPhoneKey.values()).find(
+        (c) =>
+          targetAliasSet.has(c.phoneKey) ||
+          (c.rawIdentifiers || []).some((id) => targetAliasSet.has(normalizePhoneKey(id) || id)),
+      ) ||
+      null;
+
+    const closingDetails = resolveComaxClosingDetails({
+      monitor,
+      comaxOrderNumber: cleanOrderNo,
+      existingContact,
+    });
+
     const existsInFirestore = firestoreOrderMonitors.some((m) => m.id === monitor.id);
 
     if (existsInFirestore && monitor.status !== 'comax_recorded') {
-      await recordComaxOrderInFirestore({monitor, comaxOrderNumber: cleanOrderNo});
+      await recordComaxOrderInFirestore({
+        monitor,
+        comaxOrderNumber: cleanOrderNo,
+        targetSite: closingDetails.inferredSite,
+        unloadingType: closingDetails.inferredUnloading,
+      });
     } else if (!existsInFirestore && uid) {
       await createOrderMonitorInFirestore({
         uid,
@@ -1579,6 +1663,21 @@ export default function App() {
           ...monitor,
           status: 'comax_recorded',
           comaxOrderNumber: cleanOrderNo,
+          targetSite: monitor.targetSite || closingDetails.inferredSite || '',
+          unloadingType: monitor.unloadingType || closingDetails.inferredUnloading || '',
+          inquiryOpened: false,
+          unrecognizedItems: monitor.unrecognizedItems.map((u) =>
+            u.status === 'matched'
+              ? u
+              : {
+                  ...u,
+                  status: 'matched' as const,
+                  statusLabel: `נסגר עם קומקס #${cleanOrderNo}`,
+                  assignedSku: u.assignedSku || `COMAX-${cleanOrderNo}`,
+                  assignedName: u.assignedName || u.rawText,
+                  matchedAtIL: nowIL,
+                },
+          ),
           approvedAtIL: monitor.approvedAtIL || nowIL,
           comaxRecordedAtIL: nowIL,
           inHistory: true,
@@ -1586,35 +1685,98 @@ export default function App() {
       });
     }
 
-    // Complete any linked task for this order monitor
-    const linkedTaskId = `om_task_${monitor.id.slice(-8)}`;
-    if (noaConfig.tasks.some((t) => t.id === linkedTaskId && t.status !== 'done')) {
+    // Auto-close sibling pending/approved monitors belonging to the same inquiry/order/customer
+    const siblingMonitors = firestoreOrderMonitors.filter((m) => {
+      if (m.id === monitor.id) return false;
+      if (m.status !== 'pending_rami_approval' && m.status !== 'approved_for_comax') return false;
+      const mKey = normalizePhoneKey(m.contactPhoneKey) || m.contactPhoneKey;
+      if (!targetAliasSet.has(m.contactPhoneKey) && !targetAliasSet.has(mKey)) return false;
+      return (
+        (m.comaxCustomerId && m.comaxCustomerId === cleanOrderNo) ||
+        m.rawRequestText.includes(cleanOrderNo) ||
+        Boolean(m.inquiryOpened) ||
+        m.rawRequestText.trim() === monitor.rawRequestText.trim()
+      );
+    });
+    for (const sibling of siblingMonitors) {
+      void recordComaxOrderInFirestore({
+        monitor: sibling,
+        comaxOrderNumber: cleanOrderNo,
+        targetSite: closingDetails.inferredSite,
+        unloadingType: closingDetails.inferredUnloading,
+      }).catch(() => {});
+    }
+
+    // Auto-close matching open inquiries for this customer
+    const openMatchingInquiries = noaInquiries.filter((inq) => {
+      if (inq.status === 'done') return false;
+      const inqKey = normalizePhoneKey(inq.contactPhoneKey) || inq.contactPhoneKey;
+      return targetAliasSet.has(inq.contactPhoneKey) || targetAliasSet.has(inqKey);
+    });
+    for (const inq of openMatchingInquiries) {
+      void updateNoaInquiryStatusInFirestore(inq.id, 'done').catch(() => {});
+    }
+    if (bridgeSnapshot.reachable && resolvedBridgeUrl && monitor.contactPhoneKey) {
+      void resolveInquiriesOnLocalBridge(resolvedBridgeUrl, {
+        inquiryIds: openMatchingInquiries.map((inq) => inq.id),
+        phoneKeys: Array.from(targetAliasSet),
+        status: 'done',
+      }).catch(() => {});
+    }
+
+    // Complete any linked tasks for this monitor and its auto-closed siblings
+    const taskIdsToComplete = new Set([
+      `om_task_${monitor.id.slice(-8)}`,
+      ...siblingMonitors.map((s) => `om_task_${s.id.slice(-8)}`),
+    ]);
+    if (noaConfig.tasks.some((t) => taskIdsToComplete.has(t.id) && t.status !== 'done')) {
       const nextTasks: NoaTaskItem[] = noaConfig.tasks.map((t) =>
-        t.id === linkedTaskId ? {...t, status: 'done'} : t,
+        taskIdsToComplete.has(t.id) ? {...t, status: 'done'} : t,
       );
       setNoaConfig((prev) => ({...prev, tasks: nextTasks}));
       void handleSaveNoaConfigSafe({...noaConfig, tasks: nextTasks});
     }
 
-    // Promote Comax order record into contact memory & permanent knowledge archive for past-chat retrieval
+    // Promote Comax order record into contact memory & permanent knowledge archive + populate site/unloading
     if (uid && monitor.contactPhoneKey) {
-      const existingContact = contactMemoryByPhoneKey.get(monitor.contactPhoneKey) || null;
       const prevSummary = existingContact?.business_context.openOrdersSummary || '';
       const itemsLine = monitor.verifiedItems
         .slice(0, 4)
-        .map((v) => `${v.quantity} ${v.unit} ${v.name}`)
+        .map((v) => `${v.quantity} ${v.unit} ${v.productName || v.name}`)
         .join(', ');
       const newSummaryLine = `קומקס #${cleanOrderNo} (${nowIL}): ${itemsLine || monitor.rawRequestText.slice(0, 80)}`;
       const mergedSummary = [newSummaryLine, prevSummary].filter(Boolean).join(' | ').slice(0, 1400);
+      const nextSites = Array.from(
+        new Set(
+          [
+            closingDetails.inferredSite,
+            monitor.targetSite,
+            ...(existingContact?.business_context.sites || []),
+          ].filter(Boolean),
+        ),
+      ).slice(0, 30);
 
       void upsertWhatsappContactState({
         uid,
         phoneKey: monitor.contactPhoneKey,
         existing: existingContact,
-        displayName: monitor.contactName,
+        rawIdentifiers: Array.from(
+          new Set([
+            ...(existingContact?.rawIdentifiers || []),
+            monitor.contactPhoneKey,
+            monitor.rawPhone,
+          ].filter(Boolean)),
+        ),
+        displayName:
+          existingContact?.identity.displayName ||
+          monitor.accountName ||
+          monitor.contactName,
         scope: 'business',
         businessPatch: {
-          customerNo: monitor.customerNo || existingContact?.business_context.customerNo || '',
+          customerNo: closingDetails.resolvedCustomerNo,
+          companyName: closingDetails.resolvedAccountName,
+          sites: nextSites,
+          defaultUnloading: closingDetails.inferredUnloading,
           openOrdersSummary: mergedSummary,
           lastOrderAt: new Date().toISOString(),
         },
@@ -1634,7 +1796,7 @@ export default function App() {
               scope: 'business',
               category: 'general',
               title: `הזמנת קומקס #${cleanOrderNo}`,
-              content: `תועד בשעון ${nowIL}. אתר: ${monitor.targetSite || 'לא צוין'}. פריטים: ${itemsLine || monitor.rawRequestText.slice(0, 200)}`,
+              content: `תועד בשעון ${nowIL}. אתר: ${closingDetails.inferredSite || monitor.targetSite || 'לא צוין'} · פריקה: ${closingDetails.inferredUnloading || 'לפי סידור'}. פריטים: ${itemsLine || monitor.rawRequestText.slice(0, 200)}`,
               source: 'manual',
               pinned: true,
               createdAtMs: Date.now(),

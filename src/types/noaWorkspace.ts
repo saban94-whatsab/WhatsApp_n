@@ -172,6 +172,7 @@ export interface OrderVerifiedItem {
   lineNumber?: number;
   sku: string;
   name: string;
+  productName?: string;
   quantity: number;
   unit: string;
   unitOrDeposit?: string;
