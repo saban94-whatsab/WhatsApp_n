@@ -1,8 +1,8 @@
 import {
-  AlertTriangle,
   CheckCircle2,
   ClipboardCheck,
   Clock,
+  Copy,
   FileCheck2,
   Hash,
   History,
@@ -13,6 +13,7 @@ import {
   Send,
   ShieldAlert,
   Tag,
+  AlertTriangle,
 } from 'lucide-react';
 import React, {useMemo, useState} from 'react';
 import {formatDisplayPhone, normalizePhoneKey} from '../services/firestoreWorkspace';
@@ -20,6 +21,7 @@ import {
   LOGISTICS_SLANG_DICTIONARY,
   extractOrderMetadataFromText,
   formatIsraelClock,
+  formatNormalizedOrderForDisplay,
   getOrderMonitorStatusLabel,
 } from '../services/orderMonitoringService';
 import {OrderMonitorDoc, WhatsappContactMemory} from '../types/noaWorkspace';
@@ -138,8 +140,29 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
     });
   }, [orderMonitors, filterTab, searchTerm]);
 
-  const applyPreset = (preset: 'eitan_dict' | 'dudi_swap' | 'mixed_deposits') => {
+  const applyPreset = (preset: 'eitan_dict' | 'eitan_comax9' | 'dudi_swap' | 'mixed_deposits') => {
     setComposerOpen(true);
+    if (preset === 'eitan_comax9') {
+      setRawPhone('');
+      setCustomerName('פראנה הולדינג/כללי');
+      setTargetSite('רמת גן-גבעתיים (הובלת מנוף)');
+      setRawRequestText(
+        [
+          'לקוח / חשבון: פראנה הולדינג/כללי (שולח: איתן | נייד מנורמל: 972526596565)',
+          'מס׳ לקוח קומקס: 6217037 | מס׳ הזמנה קומקס: 6217037 | חותמת זמן: Asia/Jerusalem',
+          'כמות: 1 | רוקבונד 28 ק"ג | מק"ט: 15090 (שורה 1)',
+          'כמות: 25 | חול שק | מק"ט: 11500 (שורה 2)',
+          'כמות: 1 | קלסימו 5 ק"ג | מק"ט: 55122 (שורה 3)',
+          'כמות: 10 | מלט אפור 25 ק"ג | מק"ט: 10002 (שורה 4)',
+          'כמות: 20 | ריצופית אפור 181 25 ק"ג כרמית | מק"ט: 15181 (שורה 5)',
+          'כמות: 2 | אלסטוסיל לבן 25 ק"ג SE980 | מק"ט: 14980 (שורה 6)',
+          'כמות: 100 | אבן משתלבת אפור 20/20/6 יח\' | מק"ט: 49110 (שורה 7)',
+          'כמות: 1 | הובלת מנוף רמת גן-גבעתיים | מק"ט: 18075 (שורה 8)',
+          'כמות: 2 | משטח סבן פקדון | מק"ט: 60060 (שורה 9)',
+        ].join('\n'),
+      );
+      return;
+    }
     if (preset === 'eitan_dict') {
       setRawPhone('');
       setCustomerName('ח.סבן חומרי בנין 1994 בעמ');
@@ -359,6 +382,13 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
               קליטה, הצלבת מק״טים וזיהוי חריגים
             </span>
             <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => applyPreset('eitan_comax9')}
+                className="min-h-9 rounded-lg border border-[#075E54] bg-emerald-50 px-2.5 text-[11px] font-bold text-[#075E54] hover:bg-emerald-100 whitespace-nowrap"
+              >
+                הזמנת איתן קומקס (6217037 · 9 שורות)
+              </button>
               <button
                 type="button"
                 onClick={() => applyPreset('eitan_dict')}
@@ -619,12 +649,15 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
                       פריטים מאומתים ({m.verifiedItems.length})
                     </p>
                     <div className="divide-y divide-slate-100 rounded-xl border border-emerald-200 bg-emerald-50/40">
-                      {m.verifiedItems.map((v) => (
+                      {m.verifiedItems.map((v, vIdx) => (
                         <div
                           key={v.id}
                           className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
                         >
                           <div className="min-w-0 flex-1">
+                            <span className="ml-1.5 text-[11px] font-mono text-[#475569] tabular-nums">
+                              #{v.lineNumber || vIdx + 1}
+                            </span>
                             <span className="ml-1.5 font-mono font-bold text-[#075E54] tabular-nums" dir="ltr">
                               מק״ט {v.sku}
                             </span>
@@ -820,6 +853,35 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
                         <span>לשיחה</span>
                       </button>
                     )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const formatted = formatNormalizedOrderForDisplay({
+                          accountName: m.accountName || m.contactName,
+                          customerId: m.comaxCustomerId || m.customerNo,
+                          orderNumber: m.comaxOrderNumber,
+                          senderName: m.senderName,
+                          phone: m.contactPhoneKey,
+                          timestampIL: m.localTimeIL || formatIsraelClock(m.createdAtMs),
+                          items: m.verifiedItems.map((v, idx) => ({
+                            lineNumber: v.lineNumber || idx + 1,
+                            sku: v.sku,
+                            productName: v.name,
+                            quantity: v.quantity,
+                            unit: v.unit,
+                            unitOrDeposit: v.unitOrDeposit,
+                          })),
+                        });
+                        void navigator.clipboard?.writeText(formatted).then(() => {
+                          setFeedback({ok: true, text: 'ההזמנה המנורמלת הועתקה ללוח בתצורת קומקס.'});
+                        });
+                      }}
+                      className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-[#CBD5E1] bg-white px-3 text-xs font-semibold text-[#0F172A] hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      <Copy className="h-4 w-4 shrink-0 text-[#475569]" aria-hidden="true" />
+                      <span>העתק תצוגת קומקס</span>
+                    </button>
                   </div>
                 </div>
               </article>

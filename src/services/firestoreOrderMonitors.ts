@@ -50,6 +50,10 @@ function clampVerifiedItems(items: OrderVerifiedItem[]): OrderVerifiedItem[] {
       item.source === 'manual_match'
         ? item.source
         : 'catalog',
+    ...(typeof item.lineNumber === 'number' && Number.isFinite(item.lineNumber) && item.lineNumber > 0
+      ? {lineNumber: Math.trunc(item.lineNumber)}
+      : {}),
+    ...(item.unitOrDeposit ? {unitOrDeposit: String(item.unitOrDeposit).slice(0, 160)} : {}),
     ...(item.depositNote ? {depositNote: String(item.depositNote).slice(0, 160)} : {}),
   }));
 }
@@ -105,12 +109,18 @@ export function subscribeOrderMonitors(
             ? excRaw
             : 'none';
 
+        const notesStr = String(data.notes || '');
+        const senderMatch = notesStr.match(/מזהה שולח \/ נייד מנורמל:\s*([^|·\n]+)/);
+
         return {
           id: d.id,
           ownerId: String(data.ownerId || ''),
           contactPhoneKey: phoneKey,
           rawPhone: String(data.rawPhone || formatDisplayPhone(phoneKey)),
           customerNo: String(data.customerNo || ''),
+          accountName: String(data.accountName || data.contactName || ''),
+          comaxCustomerId: String(data.comaxCustomerId || data.customerNo || ''),
+          senderName: String(data.senderName || (senderMatch ? senderMatch[1].trim() : '')),
           contactName: String(data.contactName || formatDisplayPhone(phoneKey) || 'לקוח'),
           exceptionType,
           exceptionReason: String(data.exceptionReason || ''),

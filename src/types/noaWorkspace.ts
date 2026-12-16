@@ -168,10 +168,12 @@ export type OrderExceptionType =
 
 export interface OrderVerifiedItem {
   id: string;
+  lineNumber?: number;
   sku: string;
   name: string;
   quantity: number;
   unit: string;
+  unitOrDeposit?: string;
   rawText: string;
   source: 'catalog' | 'logistics_dictionary' | 'delivery_sheet' | 'manual_match';
   depositNote?: string;
@@ -195,6 +197,9 @@ export interface OrderMonitorDoc {
   contactPhoneKey: string;
   rawPhone: string;
   customerNo: string;
+  accountName?: string;
+  comaxCustomerId?: string;
+  senderName?: string;
   contactName: string;
   exceptionType: OrderExceptionType;
   exceptionReason: string;

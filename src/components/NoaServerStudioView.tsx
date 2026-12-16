@@ -22,6 +22,7 @@ import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   DEFAULT_NOA_SERVER_CONFIG,
   LOCKED_HAREL_BLOCKED_PHONES,
+  NOA_STUDIO_ORDER_NORMALIZATION_COMMAND,
   buildDynamicBridgeSnippet,
   createProductCardSubButton,
   toDirectMediaUrl,
@@ -1413,9 +1414,37 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
               />
 
               <div>
-                <h3 className="text-xs font-semibold text-slate-800">חוקי ריצה מחייבים (brainRuntimeBlock)</h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-slate-800">
+                    חוקי ריצה מחייבים (brainRuntimeBlock)
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateDraft((p) => {
+                        if (p.runtimeRules.includes('[פקודת סטודיו — נרמול הזמנות ושליפת מק"טים מדויקת]')) {
+                          return p;
+                        }
+                        return {
+                          ...p,
+                          runtimeRules: [p.runtimeRules.trim(), NOA_STUDIO_ORDER_NORMALIZATION_COMMAND]
+                            .filter(Boolean)
+                            .join('\n\n'),
+                        };
+                      })
+                    }
+                    className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {draft.runtimeRules.includes('[פקודת סטודיו — נרמול הזמנות ושליפת מק"טים מדויקת]')
+                        ? 'פקודת נרמול הזמנות ומק״טים פעילה'
+                        : 'הוסף פקודת נרמול הזמנות ומק״טים (איתן)'}
+                    </span>
+                  </button>
+                </div>
                 <textarea
-                  rows={5}
+                  rows={8}
                   value={draft.runtimeRules}
                   onChange={(e) => updateDraft((p) => ({...p, runtimeRules: e.target.value}))}
                   className="mt-1.5 w-full rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-relaxed text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
