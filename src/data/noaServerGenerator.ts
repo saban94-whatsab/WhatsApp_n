@@ -63,15 +63,8 @@ try {
 } catch (_) {}
 
 import { createRequire } from 'module';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import path from 'path';
-import {
-  TRUCK_SPECS,
-  callSabanBackend,
-  enrichLogisticsProductRow,
-  fetchLogisticsCatalogRows,
-  gasConnectorInfo
-} from './gas_connector.mjs';
 
 const require = createRequire(import.meta.url);
 const fs = require('fs');
@@ -84,6 +77,142 @@ const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// ==============================================================================
+// מחבר GAS / קטלוג לוגיסטי מובנה + טעינה אופציונלית של ./gas_connector.mjs אם קיים בתיקייה
+// (מונע קריסת ERR_MODULE_NOT_FOUND כאשר מריצים את השרת כקובץ בודד ב-C:\\noa)
+// ==============================================================================
+let TRUCK_SPECS = [
+  { id: 'truck_10t', label: 'משאית מנוף 10 טון', maxTon: 10, unloading: 'מנוף' },
+  { id: 'truck_18t', label: 'משאית מנוף 18 טון', maxTon: 18, unloading: 'מנוף ארוך' },
+  { id: 'trailer_container', label: 'רמסה / מכולה 8 קוב', maxTon: 12, unloading: 'החלפה / הורדה' },
+  { id: 'pickup_express', label: 'טנדר / איסוף אקספרס', maxTon: 1.5, unloading: 'ידני / עצמי' }
+];
+
+const __BUILTIN_GAS_EXEC_URL =
+  process.env.GAS_EXEC_URL ||
+  process.env.GAS_WEBAPP_URL ||
+  process.env.SABAN_CATALOG_URL ||
+  'https://script.google.com/macros/s/AKfycbwlPtsyadNCPUqgNlTWGMTObqiGWsrJZJpNv9kTLnX_ptL-FcwAuBxo89DS1A5yoRjq/exec';
+
+const __BUILTIN_WORKER_PROXY_URL =
+  process.env.GAS_WORKER_PROXY_URL ||
+  process.env.WORKER_PROXY_URL ||
+  '';
+
+let gasConnectorInfo = {
+  gasExecUrl: __BUILTIN_GAS_EXEC_URL,
+  workerProxyUrl: __BUILTIN_WORKER_PROXY_URL,
+  mode: 'builtin'
+};
+
+let enrichLogisticsProductRow = function builtinEnrichLogisticsProductRow(prod) {
+  if (!prod || typeof prod !== 'object') return {};
+  const rawKw = prod.keywords ?? prod.slangKeywords ?? prod.slang ?? prod['מילות מפתח'] ?? '';
+  const keywords = Array.isArray(rawKw)
+    ? rawKw.map((x) => String(x || '').trim()).filter(Boolean)
+    : String(rawKw || '')
+        .split(/[,;|]+/)
+        .map((x) => x.trim())
+        .filter(Boolean);
+  return {
+    ...prod,
+    sku: String(prod.sku || prod['מק"ט'] || prod['מקט'] || prod.SKU || '').trim(),
+    name: String(prod.name || prod['שם מוצר'] || prod['שם'] || prod.title || prod.productName || '').trim(),
+    unit: String(prod.unit || prod['יחידה'] || prod['יח"מ'] || prod.unitOfMeasure || 'יח׳').trim(),
+    pkg: String(prod.pkg || prod.packaging || prod['אריזה'] || '').trim(),
+    weightTon: prod.weightTon ?? prod['משקל טון'] ?? prod.weight ?? '',
+    weightKg: prod.weightKg ?? prod['משקל ק"ג'] ?? '',
+    keywords,
+    rules: String(prod.rules || prod.logisticsRules || prod['כללי לוגיסטיקה'] || prod.techSpec || '').trim(),
+    youtubeUrl: String(prod.youtubeUrl || prod.videoUrl || prod['יוטיוב'] || '').trim(),
+    imageUrl: String(prod.imageUrl || prod.image || prod['תמונה'] || prod['קישור לתמונה'] || '').trim(),
+    warehouse: String(prod.warehouse || prod['מחסן'] || '').trim(),
+    driver: String(prod.driver || prod['נהג'] || '').trim(),
+    deposit: String(prod.deposit || prod['פיקדון'] || '').trim(),
+    category: String(prod.category || prod['קטגוריה'] || '').trim()
+  };
+};
+
+let callSabanBackend = async function builtinCallSabanBackend(action, payload = {}) {
+  const endpoints = [gasConnectorInfo.workerProxyUrl, gasConnectorInfo.gasExecUrl].filter(Boolean);
+  let lastErr = '';
+  for (const endpoint of endpoints) {
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(12000),
+        body: JSON.stringify({ action, ...(payload && typeof payload === 'object' ? payload : {}) })
+      });
+      const text = await resp.text().catch(() => '');
+      let parsed = null;
+      try {
+        parsed = text ? JSON.parse(text) : {};
+      } catch (_) {
+        parsed = { ok: resp.ok, raw: text };
+      }
+      if (resp.ok && parsed && typeof parsed === 'object') {
+        return parsed;
+      }
+      lastErr = (parsed && parsed.error) || ('HTTP ' + resp.status);
+    } catch (err) {
+      lastErr = err?.message || 'network_error';
+    }
+  }
+  return { ok: false, found: false, error: lastErr || 'gas_unavailable' };
+};
+
+let fetchLogisticsCatalogRows = async function builtinFetchLogisticsCatalogRows(query = '') {
+  const cleanQ = String(query || '').trim().toLowerCase();
+  let rows = [];
+  const postRes = await callSabanBackend('getCatalog', { query: cleanQ, q: cleanQ }).catch(() => null);
+  if (postRes) {
+    if (Array.isArray(postRes.products)) rows = postRes.products;
+    else if (Array.isArray(postRes.rows)) rows = postRes.rows;
+    else if (Array.isArray(postRes.data)) rows = postRes.data;
+    else if (Array.isArray(postRes)) rows = postRes;
+  }
+  if (!rows.length && gasConnectorInfo.gasExecUrl) {
+    try {
+      const getUrl = gasConnectorInfo.gasExecUrl + (cleanQ ? (gasConnectorInfo.gasExecUrl.includes('?') ? '&' : '?') + 'q=' + encodeURIComponent(cleanQ) : '');
+      const resp = await fetch(getUrl, { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(10000) });
+      if (resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        rows = Array.isArray(data.products) ? data.products : Array.isArray(data.rows) ? data.rows : Array.isArray(data.data) ? data.data : Array.isArray(data) ? data : [];
+      }
+    } catch (_) {}
+  }
+  if (!cleanQ || !rows.length) return rows;
+  const tokens = cleanQ.split(/\\s+/).filter((t) => t.length >= 2);
+  if (!tokens.length) return rows;
+  const filtered = rows.filter((r) => {
+    const e = enrichLogisticsProductRow(r);
+    const hay = [e.sku, e.name, e.category, e.rules, ...(e.keywords || [])].join(' ').toLowerCase();
+    return tokens.some((tok) => hay.includes(tok));
+  });
+  return filtered.length ? filtered : rows.slice(0, 15);
+};
+
+try {
+  const __externalGasConnectorPath = path.join(__dirname, 'gas_connector.mjs');
+  if (fs.existsSync(__externalGasConnectorPath)) {
+    const __extGas = await import(pathToFileURL(__externalGasConnectorPath).href);
+    if (Array.isArray(__extGas.TRUCK_SPECS)) TRUCK_SPECS = __extGas.TRUCK_SPECS;
+    if (typeof __extGas.callSabanBackend === 'function') callSabanBackend = __extGas.callSabanBackend;
+    if (typeof __extGas.enrichLogisticsProductRow === 'function') enrichLogisticsProductRow = __extGas.enrichLogisticsProductRow;
+    if (typeof __extGas.fetchLogisticsCatalogRows === 'function') fetchLogisticsCatalogRows = __extGas.fetchLogisticsCatalogRows;
+    if (__extGas.gasConnectorInfo && typeof __extGas.gasConnectorInfo === 'object') {
+      gasConnectorInfo = { ...gasConnectorInfo, ...__extGas.gasConnectorInfo, mode: 'external_gas_connector' };
+    }
+    console.log('✅ נטען מודול ./gas_connector.mjs חיצוני מהתיקייה המקומית');
+  } else {
+    console.log('ℹ️ ./gas_connector.mjs אינו נדרש — מופעל עם מחבר GAS וקטלוג מובנה');
+  }
+} catch (gasErr) {
+  console.warn('⚠️ כשל בטעינת ./gas_connector.mjs חיצוני — ממשיך עם המחבר המובנה:', gasErr?.message || gasErr);
+}
 
 const onlyDigits = (v) => String(v || '').replace(/\\D/g, '');
 const csvEnv = (name, def = '') => String(process.env[name] || def).split(',').map((s) => s.trim()).filter(Boolean);
