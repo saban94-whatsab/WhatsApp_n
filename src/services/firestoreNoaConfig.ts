@@ -255,10 +255,16 @@ export function subscribeNoaServerConfig(
       const defaultDailyTool = DEFAULT_NOA_SERVER_CONFIG.toolsConfig.find(
         (t) => t.name === 'send_daily_report',
       );
-      const hydratedTools =
+      const defaultMeetingTool = DEFAULT_NOA_SERVER_CONFIG.toolsConfig.find(
+        (t) => t.name === 'schedule_meeting',
+      );
+      let hydratedTools =
         defaultDailyTool && !baseTools.some((t) => t.name === 'send_daily_report')
           ? [...baseTools, defaultDailyTool]
           : baseTools;
+      if (defaultMeetingTool && !hydratedTools.some((t) => t.name === 'schedule_meeting')) {
+        hydratedTools = [...hydratedTools, defaultMeetingTool];
+      }
 
       onData({
         existsInDb: true,

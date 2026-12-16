@@ -39,13 +39,18 @@ interface SimulatorScreenProps {
 }
 
 const PRESET_QUESTIONS = [
+  'תיאום פגישה בסניף התלמיד 6 בנושא מפרט ריצוף, יום שלישי 11:00',
+  'רוצה לקבוע פגישה בסניף התלמיד 6',
+  'איפה הילדים?',
+  'מתי האיסוף ביום שני?',
+  'אהלן, מה נשמע? צריך 10 שקים מלט',
+  'צריך עזרה בהלוואה קטנה',
   'דודי שטיכמוס — החלפת מכולה באתר',
   'מה הסטטוס של הזמנת קומקס 621041?',
   '20 שקים מלט + חומר מיוחד לא מזוהה 4 פחים',
   'מה המפרט של פלסטומר AD700?',
   'דוח יומי',
   'זיקית קבלן',
-  'תתאמי לי משאית מנוף למחר בבוקר',
 ];
 
 function formatRunTime(ms: number): string {
@@ -88,6 +93,12 @@ export const SimulatorScreen: React.FC<SimulatorScreenProps> = ({
   const isTemp = !selectedPhoneKey || selectedPhoneKey === '__temp__';
   const isOwnerPreset =
     selectedPhoneKey === '__owner_phone__' || selectedPhoneKey === '__owner_lid__';
+  const isSpecialPersonalPreset =
+    selectedPhoneKey === '__julie_family__' || selectedPhoneKey === '__mursi_friend__';
+  const hasJulieInContacts = contacts.some((c) => c.phoneKey.endsWith('508898001'));
+  const hasMursiInContacts = contacts.some((c) =>
+    /מורסי|מרוסי|אבו\s*ודיע/.test((c.identity.displayName || '').toLowerCase()),
+  );
   const isBusySaving = syncStep === 'saving_local' || syncStep === 'uploading_cloud' || isSimulating;
   const isCurrentRunConfirmed = Boolean(
     activeRun &&
@@ -111,15 +122,21 @@ export const SimulatorScreen: React.FC<SimulatorScreenProps> = ({
             ? 'ראמי בעלים (+972508861080)'
             : selectedPhoneKey === '__owner_lid__'
               ? 'ראמי בעלים (@lid 140901368230048)'
-              : isTemp
-                ? tempName.trim() || 'לקוח חדש לבדיקה'
-                : undefined,
+              : selectedPhoneKey === '__julie_family__'
+                ? 'ג׳ולי'
+                : selectedPhoneKey === '__mursi_friend__'
+                  ? 'מורסי מסארווה (אבו ודיע)'
+                  : isTemp
+                    ? tempName.trim() || 'לקוח חדש לבדיקה'
+                    : undefined,
         tempPhone:
           selectedPhoneKey === '__owner_phone__'
             ? '972508861080'
             : selectedPhoneKey === '__owner_lid__'
               ? '140901368230048'
-              : undefined,
+              : selectedPhoneKey === '__julie_family__'
+                ? '972508898001'
+                : undefined,
         question: trimmed,
       });
       if (result) {
@@ -165,6 +182,12 @@ export const SimulatorScreen: React.FC<SimulatorScreenProps> = ({
         >
           <option value="__owner_phone__">ראמי בעלים (+972508861080 · כלים ודוח)</option>
           <option value="__owner_lid__">ראמי בעלים @lid (+140901368230048)</option>
+          {!hasJulieInContacts && (
+            <option value="__julie_family__">ג׳ולי (+972508898001 · משפחה - ניל ואדל)</option>
+          )}
+          {!hasMursiInContacts && (
+            <option value="__mursi_friend__">מורסי מסארווה - אבו ודיע (חבר אישי)</option>
+          )}
           <option value="__temp__">לקוח זמני בסימולטור</option>
           {contacts.map((c) => (
             <option key={c.phoneKey} value={c.phoneKey}>
@@ -183,7 +206,7 @@ export const SimulatorScreen: React.FC<SimulatorScreenProps> = ({
           ))}
         </select>
 
-        {isTemp && !isOwnerPreset && (
+        {isTemp && !isOwnerPreset && !isSpecialPersonalPreset && (
           <input
             type="text"
             value={tempName}

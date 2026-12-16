@@ -49,7 +49,7 @@ export async function saveFullContactCardInFirestore(params: {
   const nowIso = new Date().toISOString();
 
   const role = params.contact.identity.role || 'business';
-  const isMom = Boolean(params.contact.identity.isMom || role === 'family');
+  const isMom = Boolean(params.contact.identity.isMom);
   const isFriend = Boolean(params.contact.identity.isFriend || role === 'friend');
   const isHarel = Boolean(params.contact.identity.isHarel || role === 'blocked');
   const isPersonal = isMom || isFriend || role === 'family' || role === 'friend';

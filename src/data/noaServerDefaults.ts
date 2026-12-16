@@ -634,6 +634,13 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
       ownerEnabled: true,
     },
     {
+      name: 'schedule_meeting',
+      description:
+        'מתאם פגישה בסניף התלמיד 6, הוד השרון (customerName, phone, subject, meetingDate, meetingTime) עם בדיקת שעות פעילות וזמינות.',
+      customerEnabled: true,
+      ownerEnabled: true,
+    },
+    {
       name: 'send_daily_report',
       description: 'מייצר ושולח דוח יומי מרוכז לראמי (פניות, משימות, איטוראן וסטטוס כלים).',
       customerEnabled: false,

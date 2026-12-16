@@ -611,9 +611,97 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
         const isSyntheticTarget =
           input.phoneKey === '__temp__' ||
           input.phoneKey === '__owner_phone__' ||
-          input.phoneKey === '__owner_lid__';
+          input.phoneKey === '__owner_lid__' ||
+          input.phoneKey === '__julie_family__' ||
+          input.phoneKey === '__mursi_friend__';
+
+        const syntheticContact =
+          input.phoneKey === '__julie_family__'
+            ? mergedContacts.find((c) => c.phoneKey.endsWith('508898001')) || {
+                phoneKey: '972508898001',
+                rawIdentifiers: ['972508898001', '0508898001'],
+                identity: {
+                  phoneKey: '972508898001',
+                  rawIdentifiers: ['972508898001'],
+                  displayName: 'ג׳ולי',
+                  role: 'family' as const,
+                  tier: 'FAMILY_CORE',
+                  isMom: false,
+                  isFriend: false,
+                  isHarel: false,
+                },
+                business_context: {
+                  customerNo: '',
+                  companyName: '',
+                  sites: [],
+                  defaultUnloading: '',
+                  preferredBranch: '',
+                  openOrdersSummary: '',
+                  lastOrderAt: '',
+                },
+                personal_context: {
+                  relationshipNotes: 'גרושתו של ראמי, אמא של התאומים ניל ואדל (27/01/2021)',
+                  preferences: 'טון חם, מכבד ומרגיע; ימי שישי רגישים בלי ויכוחים',
+                  toneRules: 'לשון נקבה; כספים/משפטי להעביר מיד לראמי; לא לחשוף מיקום',
+                  lastPersonalNoteAt: '',
+                },
+                conversation_state: {
+                  stage: 'PERSONAL',
+                  lastIntent: '',
+                  sharedLocation: null,
+                  lastSeenAt: '',
+                  messageCount: 0,
+                  isMuted: false,
+                },
+                recent_turns: [],
+                source: 'firestore' as const,
+              }
+            : input.phoneKey === '__mursi_friend__'
+              ? mergedContacts.find((c) =>
+                  /מורסי|מרוסי|אבו\s*ודיע/.test((c.identity.displayName || '').toLowerCase()),
+                ) || {
+                  phoneKey: 'mursi_abu_wadia',
+                  rawIdentifiers: ['mursi_abu_wadia'],
+                  identity: {
+                    phoneKey: 'mursi_abu_wadia',
+                    rawIdentifiers: ['mursi_abu_wadia'],
+                    displayName: 'מורסי מסארווה (אבו ודיע)',
+                    role: 'friend' as const,
+                    tier: 'PERSONAL_FRIENDS',
+                    isMom: false,
+                    isFriend: true,
+                    isHarel: false,
+                  },
+                  business_context: {
+                    customerNo: '',
+                    companyName: '',
+                    sites: [],
+                    defaultUnloading: '',
+                    preferredBranch: '',
+                    openOrdersSummary: '',
+                    lastOrderAt: '',
+                  },
+                  personal_context: {
+                    relationshipNotes: 'חבר קרוב של ראמי (אבו ודיע)',
+                    preferences: 'הומור, חיוך, שיחה בגובה העיניים בלי טון שירות',
+                    toneRules: 'בלי תפריט עסקי ובלי פתיחת הזמנה אוטומטית; כסף/חומרים להעביר לראמי',
+                    lastPersonalNoteAt: '',
+                  },
+                  conversation_state: {
+                    stage: 'PERSONAL',
+                    lastIntent: '',
+                    sharedLocation: null,
+                    lastSeenAt: '',
+                    messageCount: 0,
+                    isMuted: false,
+                  },
+                  recent_turns: [],
+                  source: 'firestore' as const,
+                }
+              : null;
+
         const contact = isSyntheticTarget
-          ? null
+          ? syntheticContact
           : mergedContacts.find((c) => c.phoneKey === input.phoneKey) || null;
         const contactRules = contact
           ? localKnowledge

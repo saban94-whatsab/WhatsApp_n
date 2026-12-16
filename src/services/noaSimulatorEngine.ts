@@ -5,6 +5,8 @@ import {
   formatDisplayPhone,
   isGroupIdentifier,
   isHarelContactKey,
+  isJulieContactKey,
+  isMursiContactKey,
   isPersonalContactKey,
   normalizePhoneKey,
 } from './firestoreWorkspace';
@@ -317,6 +319,220 @@ function byGender(
   return neutral;
 }
 
+interface IsraelClockSnapshot {
+  dow: number; // 0=Sun .. 6=Sat
+  hour: number;
+  minute: number;
+  minutesOfDay: number;
+}
+
+const WEEKDAY_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+export function getIsraelClockSnapshot(ms: number = Date.now()): IsraelClockSnapshot {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Jerusalem',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date(ms));
+    const wd = parts.find((p) => p.type === 'weekday')?.value || 'Sun';
+    const rawHour = Number(parts.find((p) => p.type === 'hour')?.value || '0');
+    const hour = rawHour === 24 ? 0 : rawHour;
+    const minute = Number(parts.find((p) => p.type === 'minute')?.value || '0');
+    return {
+      dow: WEEKDAY_MAP[wd] ?? new Date(ms).getDay(),
+      hour,
+      minute,
+      minutesOfDay: hour * 60 + minute,
+    };
+  } catch {
+    const d = new Date(ms);
+    return {
+      dow: d.getDay(),
+      hour: d.getHours(),
+      minute: d.getMinutes(),
+      minutesOfDay: d.getHours() * 60 + d.getMinutes(),
+    };
+  }
+}
+
+export function evaluateJulieCustodyState(ms: number = Date.now()): {
+  isWeekendWithRami: boolean;
+  isMondayAfternoonWithRami: boolean;
+  isFridaySensitive: boolean;
+} {
+  const il = getIsraelClockSnapshot(ms);
+  const isWeekendWithRami = il.dow === 5 || (il.dow === 6 && il.minutesOfDay < 19 * 60);
+  const isMondayAfternoonWithRami = il.dow === 1 && il.minutesOfDay >= 15 * 60;
+  const isFridaySensitive = il.dow === 5;
+  return {isWeekendWithRami, isMondayAfternoonWithRami, isFridaySensitive};
+}
+
+interface HatalmidMeetingEval {
+  status: 'needs_details' | 'invalid' | 'outside_hours' | 'ok';
+  subject: string;
+  meetingTimeLabel: string;
+  reason?: string;
+}
+
+const HEBREW_DOW_TOKEN_MAP: Array<{rx: RegExp; dow: number; label: string}> = [
+  {rx: /(?:יום\s*ראשון|יום\s*א['׳]?)/, dow: 0, label: 'יום ראשון'},
+  {rx: /(?:יום\s*שני|יום\s*ב['׳]?)/, dow: 1, label: 'יום שני'},
+  {rx: /(?:יום\s*שלישי|יום\s*ג['׳]?)/, dow: 2, label: 'יום שלישי'},
+  {rx: /(?:יום\s*רביעי|יום\s*ד['׳]?)/, dow: 3, label: 'יום רביעי'},
+  {rx: /(?:יום\s*חמישי|יום\s*ה['׳]?)/, dow: 4, label: 'יום חמישי'},
+  {rx: /(?:יום\s*שישי|יום\s*ו['׳]?)/, dow: 5, label: 'יום שישי'},
+  {rx: /(?:יום\s*שבת|שבת)/, dow: 6, label: 'שבת'},
+];
+
+function evaluateHatalmidMeetingRequest(
+  rawQuestion: string,
+  qNorm: string,
+  nowMs: number,
+): HatalmidMeetingEval {
+  const timeClockMatch = rawQuestion.match(/(?:^|[\s,(])(\d{1,2})[:.](\d{2})(?:$|[\s,).!?])/);
+  const bareHourMatch =
+    !timeClockMatch && rawQuestion.match(/(?:בשעה|שעה)\s*(\d{1,2})(?!\d)/);
+
+  const parsedHour = timeClockMatch
+    ? Number(timeClockMatch[1])
+    : bareHourMatch
+      ? Number(bareHourMatch[1])
+      : null;
+  const parsedMinute = timeClockMatch ? Number(timeClockMatch[2]) : bareHourMatch ? 0 : null;
+
+  const dateMatch = rawQuestion.match(/(\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?|\d{4}-\d{2}-\d{2})/);
+  const dowHit = HEBREW_DOW_TOKEN_MAP.find((d) => d.rx.test(rawQuestion));
+  const hasRelativeDay = /מחרתיים|מחר|היום/.test(qNorm);
+
+  const hasDateRef = Boolean(dateMatch || dowHit || hasRelativeDay);
+  const hasTimeRef = parsedHour !== null;
+
+  // Determine subject
+  let subject = '';
+  const explicitSubject = rawQuestion.match(/(?:בנושא|נושא(?:\s*הפגישה)?)\s*[:\-–]?\s*([^,\n.?!]+)/i);
+  if (explicitSubject && explicitSubject[1]) {
+    subject = explicitSubject[1]
+      .replace(/(?:ביום\s+\S+|מחרתיים|מחר|היום|בשעה\s*\d{1,2}(?::\d{2})?|\d{1,2}[:.]\d{2}|\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?)/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  } else {
+    const stripped = rawQuestion
+      .replace(/תאמי|תתאמי|תיאום|לקבוע|קביעת|אשמח|אפשר|רוצה|לפגישה|פגישה|בסניף|סניף|התלמיד\s*6|הוד השרון|עם הצוות|מול הצוות/gi, ' ')
+      .replace(/(?:יום\s*(?:ראשון|שני|שלישי|רביעי|חמישי|שישי|שבת|[א-ו]['׳]?)|מחרתיים|מחר|היום)/g, ' ')
+      .replace(/(?:בשעה|שעה|לשעה|ב-?)\s*\d{1,2}(?:[:.]\d{2})?/g, ' ')
+      .replace(/\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?/g, ' ')
+      .replace(/[,\-–:;!?]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (stripped.length >= 3) subject = stripped;
+  }
+
+  if (!hasDateRef && !hasTimeRef) {
+    return {status: 'needs_details', subject, meetingTimeLabel: ''};
+  }
+
+  if (!hasDateRef || !hasTimeRef || !subject) {
+    return {status: 'needs_details', subject, meetingTimeLabel: ''};
+  }
+
+  if (
+    parsedHour === null ||
+    parsedMinute === null ||
+    parsedHour < 0 ||
+    parsedHour > 23 ||
+    parsedMinute < 0 ||
+    parsedMinute > 59
+  ) {
+    return {status: 'invalid', subject, meetingTimeLabel: '', reason: 'פורמט שעה אינו תקין'};
+  }
+
+  // Determine day of week for branch opening hours
+  let targetDow: number | null = dowHit ? dowHit.dow : null;
+  let dayLabel = dowHit ? dowHit.label : '';
+  if (targetDow === null) {
+    const ilNow = getIsraelClockSnapshot(nowMs);
+    if (/היום/.test(qNorm)) {
+      targetDow = ilNow.dow;
+      dayLabel = 'היום';
+    } else if (/מחרתיים/.test(qNorm)) {
+      targetDow = (ilNow.dow + 2) % 7;
+      dayLabel = 'מחרתיים';
+    } else if (/מחר/.test(qNorm)) {
+      targetDow = (ilNow.dow + 1) % 7;
+      dayLabel = 'מחר';
+    } else if (dateMatch) {
+      const token = dateMatch[1];
+      dayLabel = token;
+      const iso = token.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      const dmy = token.match(/^(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?$/);
+      if (iso) {
+        const dt = new Date(`${iso[1]}-${iso[2]}-${iso[3]}T12:00:00Z`);
+        if (Number.isNaN(dt.getTime())) {
+          return {status: 'invalid', subject, meetingTimeLabel: '', reason: 'תאריך לא תקין'};
+        }
+        targetDow = dt.getUTCDay();
+      } else if (dmy) {
+        const dd = Number(dmy[1]);
+        const mm = Number(dmy[2]);
+        const yy = dmy[3] ? (dmy[3].length === 2 ? 2000 + Number(dmy[3]) : Number(dmy[3])) : new Date(nowMs).getFullYear();
+        const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+        if (dd < 1 || dd > 31 || mm < 1 || mm > 12 || Number.isNaN(dt.getTime())) {
+          return {status: 'invalid', subject, meetingTimeLabel: '', reason: 'תאריך לא תקין'};
+        }
+        targetDow = dt.getUTCDay();
+      }
+    }
+  }
+
+  const mins = parsedHour * 60 + parsedMinute;
+  const hhmm = `${String(parsedHour).padStart(2, '0')}:${String(parsedMinute).padStart(2, '0')}`;
+  const fullTimeLabel = [dayLabel, dateMatch && !dayLabel.includes(dateMatch[1]) ? dateMatch[1] : '', hhmm]
+    .filter(Boolean)
+    .join(' ');
+
+  if (targetDow === 6) {
+    return {
+      status: 'outside_hours',
+      subject,
+      meetingTimeLabel: fullTimeLabel,
+      reason: 'סניף התלמיד 6 סגור ביום שבת',
+    };
+  }
+  if (targetDow === 5 && (mins < 7 * 60 || mins > 12 * 60 + 30)) {
+    return {
+      status: 'outside_hours',
+      subject,
+      meetingTimeLabel: fullTimeLabel,
+      reason: 'בימי שישי סניף התלמיד 6 פתוח בין 07:00 ל-12:30',
+    };
+  }
+  if (targetDow !== null && targetDow >= 0 && targetDow <= 4 && (mins < 7 * 60 || mins > 16 * 60 + 30)) {
+    return {
+      status: 'outside_hours',
+      subject,
+      meetingTimeLabel: fullTimeLabel,
+      reason: "בימים א'-ה' סניף התלמיד 6 פתוח בין 07:00 ל-16:30",
+    };
+  }
+
+  return {
+    status: 'ok',
+    subject,
+    meetingTimeLabel: fullTimeLabel,
+  };
+}
+
 export interface RunSimulatorParams {
   uid: string;
   contact: WhatsappContactMemory | null;
@@ -382,11 +598,22 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
   const personalFlags = params.contact
     ? isPersonalContactKey(params.contact, params.contact.phoneKey, params.noaConfig.routingConfig)
     : {isPersonal: false, isMom: false, isFriend: false};
+  const isJulie =
+    !isOwnerChannel &&
+    (isJulieContactKey(params.contact, phoneKey) ||
+      (/ג[׳']?ולי|julie/.test(contactName.toLowerCase()) && phoneKey.endsWith('508898001')));
+  const isMursi =
+    !isOwnerChannel &&
+    !isJulie &&
+    (isMursiContactKey(params.contact) ||
+      /מורסי|מרוסי|אבו\s*ודיע|mursi|abu\s*wadia/.test(contactName.toLowerCase()));
   const heuristicScope = isOwnerChannel
     ? 'business'
-    : classifyConversationCategory(rawQuestion, contactName);
+    : isJulie || isMursi
+      ? 'personal'
+      : classifyConversationCategory(rawQuestion, contactName);
   const scope: 'business' | 'personal' =
-    !isOwnerChannel && personalFlags.isPersonal
+    !isOwnerChannel && (personalFlags.isPersonal || isJulie || isMursi)
       ? 'personal'
       : params.contact && !isOwnerChannel
         ? 'business'
@@ -396,13 +623,22 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
     .filter((k) => k.scope === scope)
     .slice(0, 6);
 
-  const inferredGender = inferContactGender(contactName, params.contact);
+  const inferredGender = isJulie
+    ? 'F'
+    : isMursi
+      ? 'M'
+      : inferContactGender(contactName, params.contact);
   const genderLabel =
     inferredGender === 'F' ? 'נקבה' : inferredGender === 'M' ? 'זכר' : 'ניטרלי';
 
   const memorySummaryParts: string[] = [];
   if (scope === 'personal') {
     memorySummaryParts.push(`מגדר פנייה: ${genderLabel}`);
+    if (isJulie) {
+      memorySummaryParts.push('משפחה (ג׳ולי · ניל ואדל · פרוטוקול שהות)');
+    } else if (isMursi) {
+      memorySummaryParts.push('חבר קרוב (מורסי / אבו ודיע)');
+    }
     if (params.contact?.personal_context.relationshipNotes) {
       memorySummaryParts.push(`הקשר אישי: ${params.contact.personal_context.relationshipNotes.slice(0, 80)}`);
     }
@@ -430,6 +666,309 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
   // 3. Personal / Family Isolation Reply (never exposes business tools/catalog or raw prompt instructions)
   if (scope === 'personal') {
     const toneHint = params.contact?.personal_context.toneRules || 'חם, קצר ואישי';
+    const asksPrivateFamilyInfo =
+      /ניל|אדל|ג[׳']?ולי|זמני שהות|איפה הילדים|הילדים אצל|איסוף מהגן/.test(qNorm);
+
+    // 3A. Section 9 — ג׳ולי (972508898001, משפחה)
+    if (isJulie) {
+      const custody = evaluateJulieCustodyState(now);
+      const isFinanceOrLegal =
+        /כסף|כספים|מזונות|תשלום|סכום|חשבון|העברה|בנק|עורך דין|משפטי|בית משפט|חוזה|הסכם|שקל/.test(
+          qNorm,
+        );
+      const asksRamiLocation =
+        /איפה ראמי|איפה הוא|לאן ראמי|המיקום של ראמי|באיזה מקום ראמי|ראמי נמצא/.test(qNorm);
+      const asksWhereAreKids =
+        /איפה הילדים|איפה ניל|איפה אדל|הילדים אצל|אצל מי הילדים|מה עם הילדים/.test(qNorm);
+      const asksMondayPickup =
+        /יום שני|ביום שני|איסוף|אוסף מהגן|מהגן|15 00|15:00/.test(qNorm) ||
+        rawQuestion.includes('15:00');
+      const urgentOrAskRami =
+        /דחוף|כאב|בית חולים|מיון|עזרה דחופה|תגידי לראמי|תמסרי לראמי|שראמי יחזור|תעדכני את ראמי|צריכה את ראמי/.test(
+          qNorm,
+        );
+      const mentionsKidsWarmly = /ניל|אדל|נסיכה|סוכר|اميره|سكر/.test(rawQuestion);
+
+      if (isFinanceOrLegal) {
+        return {
+          id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          ownerId: params.uid,
+          contactPhoneKey: phoneKey,
+          contactName,
+          question: rawQuestion,
+          answer:
+            'רשמתי את ההודעה בדיוק כפי שביקשת, ואני מעבירה אותה ישירות לראמי שיחזור אלייך.',
+          toolUsed: 'handoff_to_human',
+          memoryUsed: `${memoryUsed} · פרוטוקול ג׳ולי: כספים/משפטי ללא ויכוח והתחייבות`,
+          scope: 'personal',
+          confidence: 98,
+          expectedStage: 'JULIE_FINANCE_LEGAL_HANDOFF',
+          handoffRequired: true,
+          handoffReason: 'נושא כספי/משפטי מג׳ולי — הועבר ישירות לראמי ללא התחייבות',
+          savedAsRule: false,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+      }
+
+      if (asksRamiLocation) {
+        return {
+          id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          ownerId: params.uid,
+          contactPhoneKey: phoneKey,
+          contactName,
+          question: rawQuestion,
+          answer:
+            'שלום ג׳ולי 🌸 אין לי אפשרות לשתף מיקום, אבל אם תרצי שאעביר לראמי הודעה שיתפנה לחזור אלייך — בשמחה.',
+          toolUsed: 'personal_context_memory',
+          memoryUsed: `${memoryUsed} · הגנת פרטיות: אי חשיפת מיקום ראמי`,
+          scope: 'personal',
+          confidence: 97,
+          expectedStage: 'JULIE_PRIVACY_GUARD',
+          handoffRequired: false,
+          handoffReason: '',
+          savedAsRule: false,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+      }
+
+      if (asksWhereAreKids) {
+        const custodyAnswer = custody.isWeekendWithRami
+          ? 'היי ג׳ולי 🌸 ניל ואדל נמצאים כרגע עם ראמי כחלק מזמני השהות של סוף השבוע (אצלו עד שבת ב-19:00). הכל בסדר גמור והם נהנים יחד.'
+          : custody.isMondayAfternoonWithRami
+            ? 'שלום ג׳ולי 🌸 הילדים עם ראמי, נאספו מהגן ב-15:00 כמתוכנן והכל מצוין.'
+            : 'שלום ג׳ולי 🌸 לפי הלוז הקבוע הילדים אמורים להיות איתך, אלא אם תואם אחרת מול ראמי. תרצי שאעביר לו הודעה?';
+        return {
+          id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          ownerId: params.uid,
+          contactPhoneKey: phoneKey,
+          contactName,
+          question: rawQuestion,
+          answer: custodyAnswer,
+          toolUsed: 'find_customer',
+          memoryUsed: `${memoryUsed} · בדיקת לו״ז שהות חי (Asia/Jerusalem)`,
+          scope: 'personal',
+          confidence: 98,
+          expectedStage: 'JULIE_CUSTODY_STATUS',
+          handoffRequired: false,
+          handoffReason: '',
+          savedAsRule: false,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+      }
+
+      if (asksMondayPickup) {
+        return {
+          id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          ownerId: params.uid,
+          contactPhoneKey: phoneKey,
+          contactName,
+          question: rawQuestion,
+          answer: 'בימי שני האיסוף של ניל ואדל מהגן מתוכנן כרגיל לשעה 15:00 על ידי ראמי.',
+          toolUsed: 'find_customer',
+          memoryUsed: `${memoryUsed} · פרוטוקול איסוף ימי שני 15:00`,
+          scope: 'personal',
+          confidence: 98,
+          expectedStage: 'JULIE_MONDAY_PICKUP',
+          handoffRequired: false,
+          handoffReason: '',
+          savedAsRule: false,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+      }
+
+      if (urgentOrAskRami) {
+        return {
+          id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          ownerId: params.uid,
+          contactPhoneKey: phoneKey,
+          contactName,
+          question: rawQuestion,
+          answer:
+            'שלום ג׳ולי 🌸 רשמתי את ההודעה והעברתי אותה ישירות לראמי שיחזור אלייך בהקדם.',
+          toolUsed: 'handoff_to_human',
+          memoryUsed: `${memoryUsed} · העברה רגועה ומכובדת לראמי`,
+          scope: 'personal',
+          confidence: 95,
+          expectedStage: 'HANDOFF_RAMI',
+          handoffRequired: true,
+          handoffReason: 'פנייה מג׳ולי המבקשת תיאום/מענה מראמי',
+          savedAsRule: false,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+      }
+
+      const julieWarmReply = custody.isFridaySensitive
+        ? 'שבת שלום ג׳ולי 🌸 קיבלתי, הכל רגוע ומסודר. אם תרצי שאעביר לראמי הודעה עניינית — אני כאן.'
+        : mentionsKidsWarmly
+          ? 'איזה מתוקים ניל המבריק ואדל הנסיכה 🌸 מחמם את הלב לשמוע! תמיד כאן בשבילך.'
+          : 'היי ג׳ולי 🌸 מה שלומך? הכל בסדר גמור כאן. איך אוכל לעזור?';
+
+      return {
+        id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        ownerId: params.uid,
+        contactPhoneKey: phoneKey,
+        contactName,
+        question: rawQuestion,
+        answer: julieWarmReply,
+        toolUsed: 'personal_context_memory',
+        memoryUsed: `${memoryUsed}${custody.isFridaySensitive ? ' · יום שישי רגיש (טון רגוע)' : ''}`,
+        scope: 'personal',
+        confidence: 94,
+        expectedStage: 'JULIE_PERSONAL',
+        handoffRequired: false,
+        handoffReason: '',
+        savedAsRule: false,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+    }
+
+    // 3B. Section 10 — מורסי מסארווה (אבו ודיע, חבר אישי)
+    if (isMursi) {
+      const isMoneyOrLoan =
+        /כסף|הלוואה|תלווה|מלווה|צק|צ׳ק|מזומן|אלף|שקל|שקלים|חוב|העברה בנקאית|עזרה כספית/.test(
+          qNorm,
+        );
+      const needsMaterials =
+        /מלט|חול|סומסום|טיט|שק|שקים|משטח|בלוק|חומרים|חומרי בניין|דבק|סחורה|באלה|הובלה|משאית/.test(
+          qNorm,
+        );
+      const asksRamiCall =
+        /תגידי לראמי|תמסרי לראמי|שיתקשר|יחזור אלי|לדבר עם ראמי|איפה ראמי|דחוף/.test(qNorm);
+      const isSensitiveGossip =
+        /גירוש|גרושת|בית משפט|בעיות|רכילות|חובות|שמועות|ריב/.test(qNorm);
+
+      if (isMoneyOrLoan) {
+        return {
+          id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          ownerId: params.uid,
+          contactPhoneKey: phoneKey,
+          contactName,
+          question: rawQuestion,
+          answer: 'רשמתי אבו ודיע יא עיוני, מעבירה לראמי שיתקשר אליך ישר כשיתפנה',
+          toolUsed: 'handoff_to_human',
+          memoryUsed: `${memoryUsed} · העברה שקטה לראמי (ללא התחייבות כספית)`,
+          scope: 'personal',
+          confidence: 97,
+          expectedStage: 'MURSI_LOAN_HANDOFF',
+          handoffRequired: true,
+          handoffReason: 'בקשת כסף/הלוואה ממורסי (אבו ודיע) — העברה שקטה לראמי ללא התחייבות',
+          savedAsRule: false,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+      }
+
+      if (needsMaterials) {
+        return {
+          id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          ownerId: params.uid,
+          contactPhoneKey: phoneKey,
+          contactName,
+          question: rawQuestion,
+          answer: 'סבבה, אעביר לראמי שיתאם איתך ישירות.',
+          toolUsed: 'handoff_to_human',
+          memoryUsed: `${memoryUsed} · חומרים לחבר אישי (בלי הזמנה אוטומטית ובלי תפריט עסקי)`,
+          scope: 'personal',
+          confidence: 97,
+          expectedStage: 'MURSI_MATERIALS_HANDOFF',
+          handoffRequired: true,
+          handoffReason: 'מורסי ביקש חומרים — הועבר לראמי לתיאום אישי ישיר בלי פתיחת הזמנה',
+          savedAsRule: false,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+      }
+
+      if (asksRamiCall) {
+        return {
+          id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          ownerId: params.uid,
+          contactPhoneKey: phoneKey,
+          contactName,
+          question: rawQuestion,
+          answer: 'רשמתי אבו ודיע 👍 מעבירה לראמי שיתקשר אליך ישר כשיתפנה.',
+          toolUsed: 'handoff_to_human',
+          memoryUsed: `${memoryUsed} · בקשה לחזור טלפונית`,
+          scope: 'personal',
+          confidence: 95,
+          expectedStage: 'HANDOFF_RAMI',
+          handoffRequired: true,
+          handoffReason: 'מורסי (אבו ודיע) ביקש שראמי יתקשר אליו',
+          savedAsRule: false,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+      }
+
+      if (isSensitiveGossip) {
+        return {
+          id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          ownerId: params.uid,
+          contactPhoneKey: phoneKey,
+          contactName,
+          question: rawQuestion,
+          answer: 'הכול בסדר אבו ודיע 🙏 נדבר על דברים טובים — מה אצלך היום?',
+          toolUsed: 'personal_context_memory',
+          memoryUsed: `${memoryUsed} · נושא רגיש (קצר, מכבד, בלי רכילות)`,
+          scope: 'personal',
+          confidence: 95,
+          expectedStage: 'PERSONAL',
+          handoffRequired: false,
+          handoffReason: '',
+          savedAsRule: false,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+      }
+
+      return {
+        id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        ownerId: params.uid,
+        contactPhoneKey: phoneKey,
+        contactName,
+        question: rawQuestion,
+        answer: 'אהלן אבו ודיע 😄 הכל טוב, מה אצלך?',
+        toolUsed: 'personal_context_memory',
+        memoryUsed: `${memoryUsed} · שיחת חברים בגובה העיניים`,
+        scope: 'personal',
+        confidence: 95,
+        expectedStage: 'PERSONAL',
+        handoffRequired: false,
+        handoffReason: '',
+        savedAsRule: false,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+    }
+
+    // 3C. Confidentiality guard: non-Julie personal contact asking about Julie/children/custody
+    if (asksPrivateFamilyInfo) {
+      return {
+        id: `sim_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        ownerId: params.uid,
+        contactPhoneKey: phoneKey,
+        contactName,
+        question: rawQuestion,
+        answer: `היי ${contactName} 😊 אין לי אפשרות למסור פרטים אישיים ומשפחתיים כאן. אפשר לשאול בכל נושא אחר בשמחה.`,
+        toolUsed: 'personal_context_memory',
+        memoryUsed: `${memoryUsed} · חסימת פרטיות משפחתית`,
+        scope: 'personal',
+        confidence: 98,
+        expectedStage: 'PRIVACY_GUARD',
+        handoffRequired: false,
+        handoffReason: '',
+        savedAsRule: false,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+    }
+
     const silentSignalBlob = [
       toneHint,
       params.contact?.personal_context.preferences || '',
@@ -629,6 +1168,43 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
       '',
       '👉 אפשר להמשיך בשאלת מוצר (עם מחירי נטו), "זיקית קבלן" או יצירת משימה.',
     ].join('\n');
+  } else if (
+    !isOwnerChannel &&
+    /ניל|אדל|ג[׳']?ולי|זמני שהות|איפה הילדים|הילדים אצל|איסוף מהגן/.test(qNorm)
+  ) {
+    toolUsed = 'find_customer';
+    expectedStage = 'PRIVACY_GUARD';
+    confidence = 99;
+    answer = `היי ${contactName}, אין לי אפשרות למסור מידע אישי או משפחתי דרך מוקד ההזמנות של ח. סבן. במה אוכל לעזור בהזמנת חומרים או תיאום הובלה?`;
+  } else if (
+    /תיאום פגישה|לקבוע פגישה|קביעת פגישה|לתאם פגישה|פגישה בסניף|פגישה עם הצוות|אולם תצוגה.*פגישה/.test(
+      qNorm,
+    )
+  ) {
+    const meetingEval = evaluateHatalmidMeetingRequest(rawQuestion, qNorm, now);
+    if (meetingEval.status === 'needs_details') {
+      toolUsed = 'send_media_branch_hatalmid';
+      expectedStage = 'SCHEDULE_MEETING';
+      confidence = 95;
+      answer =
+        'מצוין 🗓️ נשמח לתאם פגישה עם הצוות שלנו בסניף התלמיד 6, הוד השרון. מה נושא הפגישה, ואיזה תאריך ושעה נוחים לך?\n\n🖼️ [מצורפת תמונת BRANCH_HATALMID · talmed.jpg]';
+    } else if (meetingEval.status === 'invalid') {
+      toolUsed = 'schedule_meeting';
+      expectedStage = 'SCHEDULE_MEETING_INVALID';
+      confidence = 90;
+      answer =
+        'לא הצלחתי לזהות תאריך ושעה תקינים לפגישה בסניף התלמיד 6. אנא כתוב/י תאריך ושעה תקינים (לדוגמה: יום ג׳ 14/04 בשעה 11:00) ואת נושא הפגישה.';
+    } else if (meetingEval.status === 'outside_hours') {
+      toolUsed = 'schedule_meeting';
+      expectedStage = 'SCHEDULE_MEETING_OUTSIDE_HOURS';
+      confidence = 94;
+      answer = `${meetingEval.reason || 'המועד המבוקש מחוץ לשעות הפעילות'}.\nשעות הפעילות בסניף התלמיד 6, הוד השרון: א'-ה' 07:00–16:30, ו' 07:00–12:30, שבת סגור.\nאיזו שעה חלופית בתוך שעות הפעילות תתאים לך?`;
+    } else {
+      toolUsed = 'schedule_meeting';
+      expectedStage = 'MEETING_CONFIRMED';
+      confidence = 97;
+      answer = `נקבע בהצלחה! 🗓️ פגישתך בנושא *${meetingEval.subject}* תואמה ליום *${meetingEval.meetingTimeLabel}* בסניף התלמיד 6, הוד השרון. מחכים לראותך! 🤝`;
+    }
   } else if (logisticsException.isException || isMaterialOrderRequest) {
     const parsedOrder = parseAndCrossReferenceOrderLines(rawQuestion, catalog, params.contact);
     const hasUnrecognized = parsedOrder.unrecognizedItems.length > 0;

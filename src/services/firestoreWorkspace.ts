@@ -153,6 +153,35 @@ export function isHarelContactKey(
   });
 }
 
+const JULIE_FAMILY_SUFFIX = '508898001';
+
+export function isJulieContactKey(
+  contact: Partial<WhatsappContactMemory> | null | undefined,
+  phoneKey: string,
+): boolean {
+  const digits = normalizePhoneKey(phoneKey || contact?.phoneKey || '');
+  if (digits && !digits.startsWith('lid_') && digits.endsWith(JULIE_FAMILY_SUFFIX)) {
+    return true;
+  }
+  const name = String(contact?.identity?.displayName || '').toLowerCase();
+  const isFamilyOrPersonal =
+    contact?.identity?.role === 'family' ||
+    String(contact?.identity?.tier || '').toUpperCase() === 'FAMILY_CORE';
+  return Boolean(isFamilyOrPersonal && /ג[׳']?ולי|julie/.test(name));
+}
+
+export function isMursiContactKey(
+  contact: Partial<WhatsappContactMemory> | null | undefined,
+): boolean {
+  const hay = [
+    contact?.identity?.displayName || '',
+    contact?.personal_context?.relationshipNotes || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+  return /מורסי|מרוסי|אבו\s*ודיע|mursi|abu\s*wadia/.test(hay);
+}
+
 export function isPersonalContactKey(
   contact: Partial<WhatsappContactMemory> | null | undefined,
   phoneKey: string,
@@ -172,12 +201,15 @@ export function isPersonalContactKey(
         }),
     );
 
-  const isMom = Boolean(contact?.identity?.isMom || matchList(momPhones));
-  const isFriend = Boolean(contact?.identity?.isFriend || matchList(friendPhones));
+  const isJulie = isJulieContactKey(contact, phoneKey);
+  const isMursi = isMursiContactKey(contact);
+  const isMom = !isJulie && Boolean(contact?.identity?.isMom || matchList(momPhones));
+  const isFriend = Boolean(contact?.identity?.isFriend || matchList(friendPhones) || isMursi);
   const role = contact?.identity?.role;
   const tier = String(contact?.identity?.tier || '').toUpperCase();
   const isPersonal =
     isMom ||
+    isJulie ||
     isFriend ||
     role === 'family' ||
     role === 'friend' ||
