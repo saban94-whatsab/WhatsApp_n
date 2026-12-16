@@ -1,6 +1,7 @@
 import {
   Timestamp,
   collection,
+  deleteDoc,
   doc,
   limit,
   onSnapshot,
@@ -10,6 +11,12 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
+import {
+  JULIE_ALL_IDENTIFIERS,
+  JULIE_CANONICAL_PHONE,
+  JULIE_LID_DIGITS,
+  isJulieRawIdentifier,
+} from '../data/julieContactProfile';
 import {OperationType, db, handleFirestoreError} from '../firebase';
 import {sanitizeFirestorePayload} from './firestoreSanitizer';
 import {toDirectMediaUrl} from '../data/noaServerDefaults';
@@ -78,6 +85,13 @@ function toMillis(ts: unknown): number {
   return 0;
 }
 
+const KNOWN_CANONICAL_ALIAS_DIGITS: Record<string, string> = {
+  [JULIE_LID_DIGITS]: JULIE_CANONICAL_PHONE,
+  '508898001': JULIE_CANONICAL_PHONE,
+  '0508898001': JULIE_CANONICAL_PHONE,
+  [JULIE_CANONICAL_PHONE]: JULIE_CANONICAL_PHONE,
+};
+
 export function normalizePhoneKey(raw: string): string {
   const value = String(raw || '').trim();
   if (!value) return '';
@@ -88,10 +102,18 @@ export function normalizePhoneKey(raw: string): string {
   }
   if (value.startsWith('lid_') || value.includes('@lid')) {
     const cleaned = value.replace(/@lid$/i, '').replace(/^lid_/i, '').replace(/[^a-zA-Z0-9_-]/g, '');
-    return cleaned ? `lid_${cleaned.slice(0, 96)}` : '';
+    if (!cleaned) return '';
+    const digitsOnly = cleaned.replace(/[^\d]/g, '');
+    if (digitsOnly && KNOWN_CANONICAL_ALIAS_DIGITS[digitsOnly]) {
+      return KNOWN_CANONICAL_ALIAS_DIGITS[digitsOnly];
+    }
+    return `lid_${cleaned.slice(0, 96)}`;
   }
   let digits = value.replace(/[^\d]/g, '');
   if (!digits) return '';
+  if (KNOWN_CANONICAL_ALIAS_DIGITS[digits]) {
+    return KNOWN_CANONICAL_ALIAS_DIGITS[digits];
+  }
   if (digits.startsWith('9720')) digits = `972${digits.slice(4)}`;
   else if (digits.length === 10 && digits.startsWith('05')) digits = `972${digits.slice(1)}`;
   else if (digits.length === 9 && digits.startsWith('5')) digits = `972${digits}`;
@@ -193,6 +215,15 @@ export function isJulieContactKey(
   contact: Partial<WhatsappContactMemory> | null | undefined,
   phoneKey: string,
 ): boolean {
+  const candidates = [
+    phoneKey,
+    contact?.phoneKey,
+    ...(contact?.rawIdentifiers || []),
+    ...(contact?.identity?.rawIdentifiers || []),
+  ];
+  if (candidates.some((c) => isJulieRawIdentifier(String(c || '')))) {
+    return true;
+  }
   const digits = normalizePhoneKey(phoneKey || contact?.phoneKey || '');
   if (digits && !digits.startsWith('lid_') && digits.endsWith(JULIE_FAMILY_SUFFIX)) {
     return true;
@@ -202,6 +233,177 @@ export function isJulieContactKey(
     contact?.identity?.role === 'family' ||
     String(contact?.identity?.tier || '').toUpperCase() === 'FAMILY_CORE';
   return Boolean(isFamilyOrPersonal && /ג[׳']?ולי|julie/.test(name));
+}
+
+export function mergeWhatsappContactMemory(
+  base: WhatsappContactMemory,
+  incoming: WhatsappContactMemory,
+): WhatsappContactMemory {
+  const isJulie =
+    isJulieContactKey(base, base.phoneKey) || isJulieContactKey(incoming, incoming.phoneKey);
+  const canonicalKey = isJulie
+    ? JULIE_CANONICAL_PHONE
+    : !base.phoneKey.startsWith('lid_')
+      ? normalizePhoneKey(base.phoneKey) || base.phoneKey
+      : normalizePhoneKey(incoming.phoneKey) || incoming.phoneKey || base.phoneKey;
+
+  const baseNewer = (base.updatedAtMs || 0) >= (incoming.updatedAtMs || 0);
+  const newer = baseNewer ? base : incoming;
+  const older = baseNewer ? incoming : base;
+
+  const mergedRawIds = Array.from(
+    new Set([
+      ...(isJulie ? JULIE_ALL_IDENTIFIERS : []),
+      ...(older.rawIdentifiers || []),
+      ...(newer.rawIdentifiers || []),
+      ...(older.identity?.rawIdentifiers || []),
+      ...(newer.identity?.rawIdentifiers || []),
+      base.phoneKey,
+      incoming.phoneKey,
+      canonicalKey,
+    ].filter(Boolean)),
+  ).slice(0, 25);
+
+  const seenTurns = new Set<string>();
+  const mergedTurns: ContactMemoryTurn[] = [];
+  for (const turn of [...(older.recent_turns || []), ...(newer.recent_turns || [])]) {
+    const txt = String(turn?.text || '').trim();
+    if (!txt) continue;
+    const key = `${turn.role}::${String(turn.timestamp || '').slice(0, 19)}::${txt.slice(0, 80)}`;
+    if (!seenTurns.has(key)) {
+      seenTurns.add(key);
+      mergedTurns.push(turn);
+    }
+  }
+  mergedTurns.sort((a, b) => {
+    const ta = a.timestamp ? Date.parse(a.timestamp) || 0 : 0;
+    const tb = b.timestamp ? Date.parse(b.timestamp) || 0 : 0;
+    return ta - tb;
+  });
+  const cappedTurns = mergedTurns.slice(-30);
+
+  const isPersonal =
+    isJulie ||
+    newer.identity.role === 'family' ||
+    newer.identity.role === 'friend' ||
+    older.identity.role === 'family' ||
+    older.identity.role === 'friend' ||
+    newer.identity.isMom ||
+    older.identity.isMom ||
+    newer.identity.isFriend ||
+    older.identity.isFriend;
+
+  const mergedRole: WhatsappContactMemory['identity']['role'] = isJulie
+    ? 'family'
+    : newer.identity.role && newer.identity.role !== 'unknown'
+      ? newer.identity.role
+      : older.identity.role || 'business';
+
+  const mergedSites = Array.from(
+    new Set([
+      ...(older.business_context?.sites || []),
+      ...(newer.business_context?.sites || []),
+    ].filter(Boolean)),
+  ).slice(0, 30);
+
+  return {
+    phoneKey: canonicalKey,
+    ownerId: newer.ownerId || older.ownerId,
+    rawIdentifiers: mergedRawIds,
+    identity: {
+      phoneKey: canonicalKey,
+      rawIdentifiers: mergedRawIds,
+      displayName: newer.identity.displayName || older.identity.displayName,
+      role: mergedRole,
+      tier: isJulie
+        ? 'FAMILY_CORE'
+        : newer.identity.tier || older.identity.tier || (isPersonal ? 'FAMILY_CORE' : 'BUSINESS'),
+      isMom: isJulie ? false : Boolean(newer.identity.isMom || older.identity.isMom),
+      isFriend: isJulie ? false : Boolean(newer.identity.isFriend || older.identity.isFriend),
+      isHarel: Boolean(newer.identity.isHarel || older.identity.isHarel),
+      avatarUrl: newer.identity.avatarUrl || older.identity.avatarUrl || '',
+    },
+    business_context: isPersonal
+      ? {
+          customerNo: '',
+          companyName: '',
+          sites: [],
+          defaultUnloading: '',
+          preferredBranch: '',
+          openOrdersSummary: '',
+          lastOrderAt: '',
+        }
+      : {
+          customerNo: newer.business_context.customerNo || older.business_context.customerNo || '',
+          companyName: newer.business_context.companyName || older.business_context.companyName || '',
+          sites: mergedSites,
+          defaultUnloading:
+            newer.business_context.defaultUnloading || older.business_context.defaultUnloading || '',
+          preferredBranch:
+            newer.business_context.preferredBranch || older.business_context.preferredBranch || '',
+          openOrdersSummary:
+            newer.business_context.openOrdersSummary || older.business_context.openOrdersSummary || '',
+          lastOrderAt: newer.business_context.lastOrderAt || older.business_context.lastOrderAt || '',
+        },
+    personal_context: {
+      relationshipNotes:
+        newer.personal_context.relationshipNotes || older.personal_context.relationshipNotes || '',
+      preferences: newer.personal_context.preferences || older.personal_context.preferences || '',
+      toneRules: newer.personal_context.toneRules || older.personal_context.toneRules || '',
+      lastPersonalNoteAt:
+        newer.personal_context.lastPersonalNoteAt || older.personal_context.lastPersonalNoteAt || '',
+    },
+    conversation_state: {
+      stage: isPersonal
+        ? 'PERSONAL'
+        : newer.conversation_state.stage || older.conversation_state.stage || 'ROOT',
+      lastIntent: newer.conversation_state.lastIntent || older.conversation_state.lastIntent || '',
+      sharedLocation: isPersonal
+        ? null
+        : newer.conversation_state.sharedLocation || older.conversation_state.sharedLocation || null,
+      lastSeenAt: newer.conversation_state.lastSeenAt || older.conversation_state.lastSeenAt || '',
+      messageCount: Math.max(
+        newer.conversation_state.messageCount || 0,
+        older.conversation_state.messageCount || 0,
+        cappedTurns.length,
+      ),
+      isMuted: Boolean(newer.conversation_state.isMuted ?? older.conversation_state.isMuted),
+    },
+    recent_turns: cappedTurns,
+    updatedAtMs: Math.max(base.updatedAtMs || 0, incoming.updatedAtMs || 0),
+    source: newer.source === 'firestore' || older.source === 'firestore' ? 'firestore' : newer.source,
+  };
+}
+
+export function mergeContactsByCanonicalKey(
+  contacts: WhatsappContactMemory[],
+): WhatsappContactMemory[] {
+  const byKey = new Map<string, WhatsappContactMemory>();
+  for (const contact of contacts) {
+    if (!contact?.phoneKey || isGroupIdentifier(contact.phoneKey)) continue;
+    const isJulie = isJulieContactKey(contact, contact.phoneKey);
+    const key = isJulie
+      ? JULIE_CANONICAL_PHONE
+      : normalizePhoneKey(contact.phoneKey) || contact.phoneKey;
+    const normalizedContact: WhatsappContactMemory =
+      key === contact.phoneKey
+        ? contact
+        : {
+            ...contact,
+            phoneKey: key,
+            rawIdentifiers: Array.from(new Set([...(contact.rawIdentifiers || []), contact.phoneKey, key])),
+            identity: {
+              ...contact.identity,
+              phoneKey: key,
+            },
+          };
+    const existing = byKey.get(key);
+    byKey.set(
+      key,
+      existing ? mergeWhatsappContactMemory(existing, normalizedContact) : normalizedContact,
+    );
+  }
+  return Array.from(byKey.values()).sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
 }
 
 export function isMursiContactKey(
@@ -772,6 +974,16 @@ export async function updateNoaInquiryStatusInFirestore(
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteWhatsappContactInFirestore(phoneKey: string): Promise<void> {
+  const safeKey = sanitizeId(phoneKey);
+  const path = `whatsapp_contacts/${safeKey}`;
+  try {
+    await deleteDoc(doc(db, 'whatsapp_contacts', safeKey));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -1859,4 +2071,56 @@ export async function syncContactToLocalBridge(
     clearTimeout(timeout);
   }
 }
+
+export async function resolveInquiriesOnLocalBridge(
+  bridgeUrl: string | undefined,
+  params: {inquiryIds?: string[]; phoneKeys?: string[]; status?: InquiryStatus},
+): Promise<boolean> {
+  const trimmed = resolveLocalBridgeUrl(bridgeUrl);
+  if (!trimmed || isHttpsPageTargetingHttpLocal(trimmed)) return false;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4000);
+  try {
+    const res = await fetch(`${trimmed}/api/inquiries/resolve`, {
+      method: 'POST',
+      headers: buildBridgeHeaders(trimmed, true),
+      body: JSON.stringify({
+        inquiryIds: params.inquiryIds || [],
+        phoneKeys: params.phoneKeys || [],
+        status: params.status || 'done',
+      }),
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function reconcileJulieOnLocalBridge(
+  bridgeUrl: string | undefined,
+): Promise<boolean> {
+  const trimmed = resolveLocalBridgeUrl(bridgeUrl);
+  if (!trimmed || isHttpsPageTargetingHttpLocal(trimmed)) return false;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4500);
+  try {
+    const res = await fetch(`${trimmed}/api/contacts/reconcile-julie`, {
+      method: 'POST',
+      headers: buildBridgeHeaders(trimmed, true),
+      body: JSON.stringify({canonicalPhoneKey: JULIE_CANONICAL_PHONE}),
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 

@@ -1,10 +1,16 @@
+import {
+  JULIE_CANONICAL_PHONE,
+  evaluateJulieCardReadiness,
+} from '../data/julieContactProfile';
 import {upsertContactKnowledgeItemInFirestore} from './firestoreKnowledgeHub';
 import {
   buildBridgeHeaders,
+  collectChatIdentifierKeys,
   createNoaInquiryInFirestore,
   formatDisplayPhone,
   isGroupIdentifier,
   isHarelContactKey,
+  isJulieContactKey,
   normalizePhoneKey,
   resolveLocalBridgeUrl,
   upsertWhatsappContactState,
@@ -331,7 +337,18 @@ export function computeConversationFlowAudits(params: {
     if (isHarelContactKey(contact.phoneKey, params.routingConfig)) continue;
     if (contact.identity.role === 'owner' || contact.phoneKey === '972508861080') continue;
 
+    const contactAliasSet = new Set(
+      collectChatIdentifierKeys([
+        contact.phoneKey,
+        ...(contact.rawIdentifiers || []),
+        ...(contact.identity?.rawIdentifiers || []),
+      ]).map((k) => normalizePhoneKey(k) || k),
+    );
+    contactAliasSet.add(contact.phoneKey);
+
+    const isJulie = isJulieContactKey(contact, contact.phoneKey);
     const isPersonal =
+      isJulie ||
       contact.identity.role === 'family' ||
       contact.identity.role === 'friend' ||
       contact.identity.isMom ||
@@ -340,12 +357,19 @@ export function computeConversationFlowAudits(params: {
 
     const turns = contact.recent_turns || [];
     const lastTurn = turns[turns.length - 1] || null;
-    const contactInquiries = params.inquiries.filter(
-      (i) => i.contactPhoneKey === contact.phoneKey && i.status !== 'done',
-    );
-    const contactMonitors = params.orderMonitors.filter(
-      (m) => m.contactPhoneKey === contact.phoneKey,
-    );
+    const contactInquiries = params.inquiries.filter((i) => {
+      if (i.status === 'done') return false;
+      const inqKey = normalizePhoneKey(i.contactPhoneKey) || i.contactPhoneKey;
+      return (
+        contactAliasSet.has(i.contactPhoneKey) ||
+        contactAliasSet.has(inqKey) ||
+        (isJulie && (isJulieContactKey(null, i.contactPhoneKey) || /ג[׳']?ולי|julie/i.test(i.contactName || '')))
+      );
+    });
+    const contactMonitors = params.orderMonitors.filter((m) => {
+      const mKey = normalizePhoneKey(m.contactPhoneKey) || m.contactPhoneKey;
+      return contactAliasSet.has(m.contactPhoneKey) || contactAliasSet.has(mKey);
+    });
     const pendingMonitors = contactMonitors.filter(
       (m) => m.status === 'pending_rami_approval',
     );
@@ -353,34 +377,79 @@ export function computeConversationFlowAudits(params: {
       (sum, m) => sum + m.unrecognizedItems.filter((u) => u.status !== 'matched').length,
       0,
     );
-    const contactRules = params.knowledgeItems.filter(
-      (k) => k.contactPhoneKey === contact.phoneKey,
-    );
+    const contactRules = params.knowledgeItems.filter((k) => {
+      const kKey = normalizePhoneKey(k.contactPhoneKey) || k.contactPhoneKey;
+      return (
+        contactAliasSet.has(k.contactPhoneKey) ||
+        contactAliasSet.has(kKey) ||
+        (isJulie && k.contactPhoneKey === JULIE_CANONICAL_PHONE)
+      );
+    });
 
-    let score = 96;
+    let score = 100;
     const reasons: string[] = [];
 
-    if (contactInquiries.length > 0) {
-      score -= 22;
-      reasons.push(`פנייה פתוחה להמתנת ראמי (${contactInquiries[0].summary.slice(0, 48)})`);
-    }
-
-    if (lastTurn?.role === 'user') {
-      score -= 18;
-      reasons.push('הודעה אחרונה מהלקוח ללא תשובת המשך מתועדת');
-    }
-
-    if (pendingMonitors.length > 0) {
-      score -= 16;
-      reasons.push(`${pendingMonitors.length} הזמנות ממתינות לאישור לקומקס`);
-    }
-
-    if (unrecognizedCount > 0) {
-      score -= 14;
-      reasons.push(`${unrecognizedCount} פריטים לא מזוהים מחכים לשיוך מק״ט`);
-    }
-
-    if (!isPersonal) {
+    if (isJulie) {
+      const readiness = evaluateJulieCardReadiness({
+        contact,
+        allContacts: params.contacts,
+        knowledgeItems: contactRules,
+        inquiries: contactInquiries,
+      });
+      if (readiness.hasOpenInquiry) {
+        score -= 15;
+        reasons.push(`פנייה פתוחה להמתנת ראמי (${contactInquiries[0]?.summary?.slice(0, 48) || 'פנייה מהשרת המקומי'})`);
+      }
+      if (!readiness.hasLidUnified) {
+        score -= 6;
+        reasons.push('נדרש איחוד סופי של @lid לנייד המנורמל (+174921535742203 -> 972508898001)');
+      }
+      if (!readiness.hasPersonalLock) {
+        score -= 5;
+        reasons.push('נדרשת נעילת מצב אישי בלבד בכרטיס (ללא דרישת קומקס או פריקה)');
+      }
+      if (!readiness.hasPinnedRules && readiness.hasPersonalLock && !readiness.hasOpenInquiry && readiness.hasLidUnified) {
+        score -= 0;
+      }
+    } else if (isPersonal) {
+      if (contactInquiries.length > 0) {
+        score -= 15;
+        reasons.push(`פנייה פתוחה להמתנת ראמי (${contactInquiries[0].summary.slice(0, 48)})`);
+      }
+      if (contact.phoneKey.startsWith('lid_')) {
+        score -= 6;
+        reasons.push('מזהה @lid ממתין לאיחוד לנייד מנורמל');
+      }
+      if (
+        !contact.personal_context.toneRules ||
+        contact.conversation_state.stage !== 'PERSONAL' ||
+        Boolean(contact.business_context.customerNo) ||
+        (contact.business_context.sites || []).length > 0
+      ) {
+        score -= 5;
+        reasons.push('נדרשת נעילת מצב אישי בלבד והגדרת כללי טון');
+      }
+      if (contactRules.length === 0 && !contact.personal_context.preferences) {
+        score -= 6;
+        reasons.push('אין עדיין כללי ידע צבורים בכרטיס');
+      }
+    } else {
+      if (contactInquiries.length > 0) {
+        score -= 22;
+        reasons.push(`פנייה פתוחה להמתנת ראמי (${contactInquiries[0].summary.slice(0, 48)})`);
+      }
+      if (lastTurn?.role === 'user') {
+        score -= 18;
+        reasons.push('הודעה אחרונה מהלקוח ללא תשובת המשך מתועדת');
+      }
+      if (pendingMonitors.length > 0) {
+        score -= 16;
+        reasons.push(`${pendingMonitors.length} הזמנות ממתינות לאישור לקומקס`);
+      }
+      if (unrecognizedCount > 0) {
+        score -= 14;
+        reasons.push(`${unrecognizedCount} פריטים לא מזוהים מחכים לשיוך מק״ט`);
+      }
       if (!contact.business_context.customerNo && !(contact.business_context.sites || []).length) {
         score -= 12;
         reasons.push('חסר מספר לקוח או אתר אספקה קבוע בכרטיס');
@@ -389,19 +458,14 @@ export function computeConversationFlowAudits(params: {
         score -= 5;
         reasons.push('לא הוגדר אופן פריקה ברירת מחדל (מנוף/רמפה)');
       }
-    } else if (!contact.personal_context.toneRules) {
-      score -= 8;
-      reasons.push('לא הוגדרו כללי טון אישי לשיחה');
-    }
-
-    if (contactRules.length === 0) {
-      score -= 6;
-      reasons.push('אין עדיין כללי ידע צבורים בכרטיס');
-    }
-
-    if (turns.length === 0) {
-      score -= 8;
-      reasons.push('אין תיעוד תורות שיחה אחרונים');
+      if (contactRules.length === 0) {
+        score -= 6;
+        reasons.push('אין עדיין כללי ידע צבורים בכרטיס');
+      }
+      if (turns.length === 0) {
+        score -= 8;
+        reasons.push('אין תיעוד תורות שיחה אחרונים');
+      }
     }
 
     const boundedScore = Math.max(25, Math.min(100, Math.round(score)));
@@ -414,7 +478,10 @@ export function computeConversationFlowAudits(params: {
 
     const displayName = contact.identity.displayName || formatDisplayPhone(contact.phoneKey);
     let suggestedTrainingRule = `עבור ${displayName}: לוודא תמיד פרטי אתר ואופן פריקה לפני העברה לקומקס.`;
-    if (unrecognizedCount > 0) {
+    if (isJulie) {
+      suggestedTrainingRule =
+        'עבור Julie 🌸 (ג׳ולי): אישי בלבד / משפחה — חסימה עסקית מוחלטת, זמני שהות שני 15:00 וסופ״ש עד שבת 19:00, רגישות בימי שישי וכספים/משפטי לראמי.';
+    } else if (unrecognizedCount > 0) {
       suggestedTrainingRule = `עבור ${displayName}: למפות כינויי שטח של חומרים ישירות למק״ט קומקס מאומת לפני אישור.`;
     } else if (contactInquiries.length > 0) {
       suggestedTrainingRule = `עבור ${displayName}: במקרה לוגיסטי חריג לפתוח התראה מידית לראמי עם סיכום הזמנה ברור.`;

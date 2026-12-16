@@ -747,6 +747,7 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
   const isJulie =
     !isOwnerChannel &&
     (isJulieContactKey(params.contact, phoneKey) ||
+      isJulieContactKey(params.contact, params.tempPhone || '') ||
       (/ג[׳']?ולי|julie/.test(contactName.toLowerCase()) && phoneKey.endsWith('508898001')));
   const isMursi =
     !isOwnerChannel &&
@@ -819,7 +820,7 @@ export async function runNoaSimulation(params: RunSimulatorParams): Promise<NoaS
     if (isJulie) {
       const custody = evaluateJulieCustodyState(now);
       const isFinanceOrLegal =
-        /כסף|כספים|מזונות|תשלום|סכום|חשבון|העברה|בנק|עורך דין|משפטי|בית משפט|חוזה|הסכם|שקל/.test(
+        /כסף|כספים|מזונות|תשלום|תשלומים|הוצאות|סכום|חשבון|העברה|בנק|עורך דין|עו"?ד|משפטי|בית משפט|בית דין|חוזה|הסכם|שקל|גירוש|צו|תביעה/.test(
           qNorm,
         );
       const asksRamiLocation =

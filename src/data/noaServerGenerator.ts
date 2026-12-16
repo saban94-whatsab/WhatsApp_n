@@ -344,11 +344,33 @@ function isMomContact(value) {
   return phoneInList(value, getMomPhones());
 }
 
+const JULIE_CANONICAL_PHONE = '972508898001';
 const JULIE_PHONE_SUFFIX = '508898001';
+const JULIE_LID_DIGITS = '174921535742203';
+const JULIE_KNOWN_ALIASES = [
+  '972508898001',
+  '0508898001',
+  '050-889-8001',
+  '972508898001@c.us',
+  '174921535742203',
+  '+174921535742203',
+  '174921535742203@lid',
+  'lid_174921535742203',
+];
 
 function isJulieContactServer(value, contactDoc = null) {
-  const digits = onlyDigits(String(value || contactDoc?.phoneKey || '').replace(/@.*/, ''));
-  if (digits.length >= 9 && digits.endsWith(JULIE_PHONE_SUFFIX)) return true;
+  const candidates = [
+    value,
+    contactDoc?.phoneKey,
+    ...(Array.isArray(contactDoc?.rawIdentifiers) ? contactDoc.rawIdentifiers : []),
+    ...(Array.isArray(contactDoc?.identity?.rawIdentifiers) ? contactDoc.identity.rawIdentifiers : []),
+  ];
+  for (const cand of candidates) {
+    const digits = onlyDigits(String(cand || '').replace(/@.*/, ''));
+    if (!digits) continue;
+    if (digits === JULIE_LID_DIGITS) return true;
+    if (digits.length >= 9 && digits.endsWith(JULIE_PHONE_SUFFIX)) return true;
+  }
   const name = String(contactDoc?.identity?.displayName || '').toLowerCase();
   const tier = String(contactDoc?.identity?.tier || '').toUpperCase();
   const role = String(contactDoc?.identity?.role || '').toLowerCase();
@@ -3363,6 +3385,14 @@ function loadMemoryAliases() {
       byKey: saved.byKey && typeof saved.byKey === 'object' ? saved.byKey : {}
     };
   }
+  const existingJulieAliases = Array.isArray(memoryAliases.byKey[JULIE_CANONICAL_PHONE])
+    ? memoryAliases.byKey[JULIE_CANONICAL_PHONE]
+    : [];
+  const mergedJulieAliases = Array.from(new Set([...JULIE_KNOWN_ALIASES, ...existingJulieAliases])).slice(0, 25);
+  memoryAliases.byKey[JULIE_CANONICAL_PHONE] = mergedJulieAliases;
+  for (const alias of mergedJulieAliases) {
+    memoryAliases.byAlias[alias] = JULIE_CANONICAL_PHONE;
+  }
 }
 function saveMemoryAliases() {
   writeJsonAtomic(MEMORY_ALIASES_FILE, memoryAliases);
@@ -3375,16 +3405,17 @@ function normalizeContactPhoneKey(raw) {
   if (s.toLowerCase().startsWith('grp_')) {
     return s.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
   }
-  if (s.toLowerCase().startsWith('lid_')) {
-    const digits = onlyDigits(s.slice(4));
-    return digits ? 'lid_' + digits : '';
-  }
-  if (s.toLowerCase().endsWith('@lid')) {
-    const digits = onlyDigits(s.replace(/@.*/, ''));
+  if (s.toLowerCase().startsWith('lid_') || s.toLowerCase().endsWith('@lid')) {
+    const stripped = s.toLowerCase().startsWith('lid_') ? s.slice(4) : s.replace(/@.*/, '');
+    const digits = onlyDigits(stripped);
+    if (digits === JULIE_LID_DIGITS) return JULIE_CANONICAL_PHONE;
     return digits ? 'lid_' + digits : '';
   }
   let digits = onlyDigits(s.replace(/@.*/, ''));
   if (!digits) return '';
+  if (digits === JULIE_LID_DIGITS || digits.endsWith(JULIE_PHONE_SUFFIX)) {
+    return JULIE_CANONICAL_PHONE;
+  }
   if (digits.startsWith('9720') && digits.length >= 12) {
     digits = '972' + digits.slice(4);
   } else if (digits.startsWith('05') && digits.length === 10) {
@@ -3951,9 +3982,10 @@ async function resolveSenderIdentityAndMemory(msg, rawFallback = '') {
     doc.identity.displayName = contactPushName.slice(0, 120);
   }
 
-  const isMom = doc.rawIdentifiers.some(isMomContact) || isMomContact(doc.phoneKey);
-  const isHarel = doc.rawIdentifiers.some(isHarelBlocked) || isHarelBlocked(doc.phoneKey);
-  const isFriend = !isMom && !isHarel && isFriendContact(doc.phoneKey, doc.identity);
+  const isJulie = isJulieContactServer(doc.phoneKey, doc) || doc.rawIdentifiers.some((id) => isJulieContactServer(id));
+  const isMom = !isJulie && (doc.rawIdentifiers.some(isMomContact) || isMomContact(doc.phoneKey));
+  const isHarel = !isJulie && (doc.rawIdentifiers.some(isHarelBlocked) || isHarelBlocked(doc.phoneKey));
+  const isFriend = !isJulie && !isMom && !isHarel && isFriendContact(doc.phoneKey, doc.identity);
 
   doc.identity.isMom = isMom;
   doc.identity.isHarel = isHarel;
@@ -3961,6 +3993,19 @@ async function resolveSenderIdentityAndMemory(msg, rawFallback = '') {
   if (isHarel) {
     doc.identity.role = 'blocked';
     doc.identity.tier = 'HAREL';
+  } else if (isJulie) {
+    doc.phoneKey = JULIE_CANONICAL_PHONE;
+    doc.identity.phoneKey = JULIE_CANONICAL_PHONE;
+    doc.identity.displayName = doc.identity.displayName || 'Julie 🌸 (ג׳ולי)';
+    doc.identity.role = 'family';
+    doc.identity.tier = 'FAMILY_CORE';
+    doc.identity.isMom = false;
+    doc.identity.isFriend = false;
+    doc.business_context = { customerNo: '', companyName: '', sites: [], defaultUnloading: '', preferredBranch: '', openOrdersSummary: '', lastOrderAt: '' };
+    doc.conversation_state = { ...(doc.conversation_state || {}), stage: 'PERSONAL', sharedLocation: null };
+    if (!doc.personal_context?.toneRules) {
+      doc.personal_context.toneRules = 'מול ג׳ולי: חם, מכבד, רגוע ומרגיע, לשון נקבה, ורגוע במיוחד בימי שישי ללא ויכוחים. מול ראמי: דיסקרטי ומסודר עם התראה מידית בכסף/משפטי.';
+    }
   } else if (isMom) {
     doc.identity.role = 'family';
     doc.identity.tier = 'FAMILY_CORE';
@@ -3980,6 +4025,88 @@ async function resolveSenderIdentityAndMemory(msg, rawFallback = '') {
   hydrateBrainAndLocationFromContact(doc, rawFrom);
   saveContactMemory(doc, { syncCloud: false });
   return { phone: doc.phoneKey, contactDoc: doc };
+}
+
+function reconcileJulieContactOnDisk() {
+  ensureMemoryDirs();
+  const primaryDisk = readJsonSafe(contactFilePath(JULIE_CANONICAL_PHONE), null);
+  const lidDisk = readJsonSafe(contactFilePath('lid_' + JULIE_LID_DIGITS), null);
+  const base = primaryDisk && typeof primaryDisk === 'object'
+    ? primaryDisk
+    : createEmptyContactMemory(JULIE_CANONICAL_PHONE, JULIE_KNOWN_ALIASES);
+  const merged = lidDisk && typeof lidDisk === 'object'
+    ? mergeContactMemoryDocs(base, lidDisk, JULIE_CANONICAL_PHONE)
+    : base;
+
+  const nowIso = new Date().toISOString();
+  const combinedRawIds = Array.from(new Set([
+    ...JULIE_KNOWN_ALIASES,
+    ...(Array.isArray(merged.rawIdentifiers) ? merged.rawIdentifiers : []),
+  ])).slice(0, 25);
+
+  const finalized = {
+    ...merged,
+    phoneKey: JULIE_CANONICAL_PHONE,
+    rawIdentifiers: combinedRawIds,
+    identity: {
+      ...(merged.identity || {}),
+      phoneKey: JULIE_CANONICAL_PHONE,
+      rawIdentifiers: combinedRawIds,
+      displayName: 'Julie 🌸 (ג׳ולי)',
+      role: 'family',
+      tier: 'FAMILY_CORE',
+      isMom: false,
+      isFriend: false,
+      isHarel: false,
+    },
+    business_context: {
+      customerNo: '',
+      companyName: '',
+      sites: [],
+      defaultUnloading: '',
+      preferredBranch: '',
+      openOrdersSummary: '',
+      lastOrderAt: '',
+    },
+    personal_context: {
+      relationshipNotes: 'גרושתו של ראמי ואם התאומים ניל ואדל (נולדו 27/01/2021). ניל (Neil): סקרן וחושב לעומק. אדל (Adele): נסיכה (اميره), קוראת לראמי "סוכר" (سكر), ואוהבת את נועה. זמני שהות קבועים: ימי שני — ראמי אוסף מהגן ב-15:00; סוף שבוע — מיום שישי עד שבת ב-19:00 אצל ראמי. רגישות מיוחדת בימי שישי: יום רגיש — תגובות רגועות, ענייניות, ללא ויכוחים וללא הצפת מידע. פרטיות: מידע על הילדים נמסר רק כש-find_customer הוא של ג׳ולי; לעולם לא לחשוף היכן ראמי נמצא.',
+      preferences: 'חסימה עסקית מוחלטת: בלי תפריט עסקי, בלי כפתורי הזמנה ובלי חומרי בניין — גם על "שלום". שאלת "איפה הילדים?": בסופ"ש (שישי–שבת 19:00) -> "היי ג׳ולי 🌸 ניל ואדל נמצאים כרגע עם ראמי כחלק מזמני השהות של סוף השבוע (אצלו עד שבת ב-19:00). הכל בסדר גמור והם נהנים יחד."; שני מ-15:00 -> "שלום ג׳ולי 🌸 הילדים עם ראמי, נאספו מהגן ב-15:00 כמתוכנן והכל מצוין."; אחר -> "שלום ג׳ולי 🌸 לפי הלוז הקבוע הילדים אמורים להיות איתך, אלא אם תואם אחרת מול ראמי. תרצי שאעביר לו הודעה?". איסוף ימי שני: "בימי שני האיסוף של ניל ואדל מהגן מתוכנן כרגיל לשעה 15:00 על ידי ראמי.". כספים/משפטי: להעביר מיד לראמי (handoff_to_human).',
+      toneRules: 'מול ג׳ולי: חם, מכבד, רגוע ומרגיע (וברוח טובה כשהשיחה חיובית), לשון נקבה, ורגוע במיוחד בימי שישי ללא ויכוחים. מול ראמי: דיסקרטי, מסודר וברור, עם התראה מידית כשעולה נושא כספי/משפטי או שינוי בלו״ז איסוף.',
+      lastPersonalNoteAt: nowIso,
+    },
+    conversation_state: {
+      ...(merged.conversation_state || {}),
+      stage: 'PERSONAL',
+      lastIntent: merged.conversation_state?.lastIntent || 'JULIE_PERSONAL_VERIFIED',
+      sharedLocation: null,
+      lastSeenAt: merged.conversation_state?.lastSeenAt || nowIso,
+      messageCount: Math.max(Number(merged.conversation_state?.messageCount || 0), Array.isArray(merged.recent_turns) ? merged.recent_turns.length : 0),
+    },
+    recent_turns: sanitizeContactTurns(merged.recent_turns, 30),
+    updatedAt: nowIso,
+  };
+
+  linkContactAliases(JULIE_CANONICAL_PHONE, combinedRawIds);
+  saveContactMemory(finalized, { syncCloud: false });
+  if (lidDisk) {
+    try { fs.unlinkSync(contactFilePath('lid_' + JULIE_LID_DIGITS)); } catch (_) {}
+  }
+
+  let closedInquiriesCount = 0;
+  if (Array.isArray(agentState.customerInquiries)) {
+    let changed = false;
+    for (const inq of agentState.customerInquiries) {
+      if (!inq || inq.status === 'done') continue;
+      if (isJulieContactServer(inq.phoneKey || inq.phone || '', { identity: { displayName: inq.contactName, role: 'family' } }) || /ג[׳']?ולי|julie/i.test(String(inq.contactName || ''))) {
+        inq.status = 'done';
+        inq.phoneKey = JULIE_CANONICAL_PHONE;
+        closedInquiriesCount += 1;
+        changed = true;
+      }
+    }
+    if (changed) saveAgentState();
+  }
+  return { contact: finalized, closedInquiriesCount };
 }
 
 // ==============================================================================
@@ -7984,6 +8111,43 @@ app.post('/api/contacts/:key', async (req, res) => {
   return res.json({ ok: true, phoneKey: saved.phoneKey, contact: saved });
 });
 
+app.post('/api/contacts/reconcile-julie', (_req, res) => {
+  try {
+    const out = reconcileJulieContactOnDisk();
+    return res.json({ ok: true, phoneKey: JULIE_CANONICAL_PHONE, contact: out.contact, closedInquiriesCount: out.closedInquiriesCount });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'reconcile_julie_failed' });
+  }
+});
+
+app.post('/api/inquiries/resolve', (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const ids = new Set(Array.isArray(body.inquiryIds) ? body.inquiryIds.map((x) => String(x || '').trim()).filter(Boolean) : []);
+  const phoneKeys = new Set(
+    (Array.isArray(body.phoneKeys) ? body.phoneKeys : [])
+      .flatMap((k) => [String(k || '').trim(), normalizeContactPhoneKey(String(k || ''))])
+      .filter(Boolean)
+  );
+  const nextStatus = ['open', 'handed_off', 'done', 'muted'].includes(String(body.status || ''))
+    ? String(body.status)
+    : 'done';
+  let updatedCount = 0;
+  if (Array.isArray(agentState.customerInquiries)) {
+    for (const inq of agentState.customerInquiries) {
+      if (!inq) continue;
+      const inqPhone = normalizeContactPhoneKey(inq.phoneKey || inq.phone || '');
+      const matchId = ids.has(String(inq.id || ''));
+      const matchPhone = phoneKeys.has(String(inq.phoneKey || '')) || phoneKeys.has(String(inq.phone || '')) || (inqPhone && phoneKeys.has(inqPhone));
+      if ((matchId || matchPhone) && inq.status !== nextStatus) {
+        inq.status = nextStatus;
+        updatedCount += 1;
+      }
+    }
+    if (updatedCount > 0) saveAgentState();
+  }
+  return res.json({ ok: true, updatedCount, status: nextStatus });
+});
+
 app.post('/api/knowledge/inject', async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -9081,6 +9245,12 @@ app.listen(PORT, '0.0.0.0', async () => {
       : 'ℹ️ OneSignal Push ממתין להגדרת ONESIGNAL_REST_API_KEY בקובץ .env'
   );
   await initLinkedSemanticMemoryStore().catch(() => {});
+  try {
+    const julieSync = reconcileJulieContactOnDisk();
+    if (julieSync.closedInquiriesCount > 0) {
+      console.log(\`🌸 [Julie] כרטיס ג׳ולי אוחד ל-972508898001 ונסגרו \${julieSync.closedInquiriesCount} פניות פתוחות.\`);
+    }
+  } catch (_) {}
   console.log(\`🧠 מאגר זיכרון שיחות סמנטי נטען: \${semanticMemoryStore.records.length} רשומות (\${SEMANTIC_STORE_PATH})\`);
   console.log(\`📦 כתובת קטלוג ח. סבן פעילה: \${SABAN_CATALOG_URL}\`);
   await syncDynamicConfigFromCloud();

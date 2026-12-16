@@ -12,12 +12,28 @@ import {
   upsertContactKnowledgeItemInFirestore,
 } from '../../services/firestoreKnowledgeHub';
 import {
+  JULIE_CANONICAL_PHONE,
+  JULIE_LID_DIGITS,
+  JULIE_LID_DOC_KEY,
+  JULIE_LID_JID,
+  buildJulieCompleteContact,
+  buildJulieKnowledgeItems,
+  evaluateJulieCardReadiness,
+  isJulieRawIdentifier,
+} from '../../data/julieContactProfile';
+import {
   createNoaInquiryInFirestore,
+  deleteWhatsappContactInFirestore,
   formatDisplayPhone,
   isHarelContactKey,
+  isJulieContactKey,
+  mergeContactsByCanonicalKey,
   normalizePhoneKey,
+  reconcileJulieOnLocalBridge,
+  resolveInquiriesOnLocalBridge,
   sanitizeContactAvatarUrl,
   syncContactToLocalBridge,
+  updateNoaInquiryStatusInFirestore,
 } from '../../services/firestoreWorkspace';
 import {runNoaSimulation} from '../../services/noaSimulatorEngine';
 import {normalizeHebrewAndText} from '../../services/semanticConversationMemory';
@@ -48,6 +64,7 @@ import {
 } from '../../types/knowledgeHub';
 import {NoaServerConfig} from '../../types/noaServer';
 import {
+  BridgeChatMessage,
   NoaInquiryDoc,
   OrderMonitorDoc,
   WhatsappContactMemory,
@@ -68,6 +85,8 @@ interface NoaKnowledgeHubAppProps {
   user: User;
   isAdminUser: boolean;
   cloudContacts: WhatsappContactMemory[];
+  rawCloudContacts?: WhatsappContactMemory[];
+  bridgeMessages?: BridgeChatMessage[];
   inquiries: NoaInquiryDoc[];
   orderMonitors: OrderMonitorDoc[];
   noaConfig: NoaServerConfig;
@@ -120,6 +139,8 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
   user,
   isAdminUser,
   cloudContacts,
+  rawCloudContacts = [],
+  bridgeMessages = [],
   inquiries,
   orderMonitors,
   noaConfig,
@@ -261,7 +282,7 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
         map.set(local.phoneKey, local);
       }
     }
-    return Array.from(map.values()).sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
+    return mergeContactsByCanonicalKey(Array.from(map.values()));
   }, [cloudContacts, localContacts, pendingPhoneKeys]);
 
   // Default first contact if none selected
@@ -642,6 +663,160 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
     [selectedPhoneKey, refreshLocalCaches],
   );
 
+  const julieReconcileCountRef = useRef(0);
+  const reconcileJulieCardTo100 = useCallback(async (): Promise<{
+    ok: boolean;
+    message: string;
+  }> => {
+    try {
+      const pool = [...rawCloudContacts, ...cloudContacts, ...localContacts];
+      const existingPrimary =
+        pool.find((c) => c.phoneKey === JULIE_CANONICAL_PHONE) || null;
+      const existingLid =
+        pool.find(
+          (c) =>
+            c.phoneKey !== JULIE_CANONICAL_PHONE &&
+            (c.phoneKey === JULIE_LID_DOC_KEY ||
+              c.phoneKey === JULIE_LID_DIGITS ||
+              isJulieRawIdentifier(c.phoneKey)),
+        ) || null;
+
+      const completedJulie = buildJulieCompleteContact({
+        ownerId: uid,
+        existingPrimary,
+        existingLid,
+        bridgeMessages,
+      });
+
+      await putLocalContact(completedJulie);
+      await saveFullContactCardInFirestore({uid, contact: completedJulie});
+
+      const staleLidDocs = rawCloudContacts.filter(
+        (c) =>
+          c.phoneKey !== JULIE_CANONICAL_PHONE &&
+          (c.phoneKey === JULIE_LID_DOC_KEY ||
+            c.phoneKey === JULIE_LID_DIGITS ||
+            isJulieRawIdentifier(c.phoneKey)),
+      );
+      for (const stale of staleLidDocs) {
+        await deleteWhatsappContactInFirestore(stale.phoneKey).catch(() => {});
+      }
+
+      const julieRules = buildJulieKnowledgeItems(uid);
+      const existingRules = new Map<string, ContactKnowledgeItemDoc>();
+      for (const item of [...localKnowledge, ...cloudKnowledge]) {
+        if (item.contactPhoneKey === JULIE_CANONICAL_PHONE) {
+          existingRules.set(item.id, item);
+        }
+      }
+      for (const rule of julieRules) {
+        const cur = existingRules.get(rule.id);
+        await putLocalKnowledgeItem(rule);
+        if (
+          !cur ||
+          cur.title !== rule.title ||
+          cur.content !== rule.content ||
+          !cur.pinned
+        ) {
+          await upsertContactKnowledgeItemInFirestore({uid, item: rule});
+        }
+      }
+
+      const openJulieInquiries = inquiries.filter(
+        (inq) =>
+          inq.status !== 'done' &&
+          (isJulieRawIdentifier(inq.contactPhoneKey) ||
+            /ג[׳']?ולי|julie/i.test(inq.contactName || '')),
+      );
+      for (const inq of openJulieInquiries) {
+        if (inq.source !== 'bridge') {
+          await updateNoaInquiryStatusInFirestore(inq.id, 'done').catch(() => {});
+        }
+      }
+
+      if (bridgeReachable && bridgeUrl) {
+        await syncContactToLocalBridge(bridgeUrl, completedJulie);
+        await resolveInquiriesOnLocalBridge(bridgeUrl, {
+          inquiryIds: openJulieInquiries.map((i) => i.id),
+          phoneKeys: [JULIE_CANONICAL_PHONE, JULIE_LID_DIGITS, JULIE_LID_JID, JULIE_LID_DOC_KEY],
+          status: 'done',
+        });
+        await reconcileJulieOnLocalBridge(bridgeUrl);
+        onRefreshBridge?.();
+      }
+
+      await refreshLocalCaches();
+      setIsCardDirty(false);
+      setCardSyncStep('synced');
+      const msg =
+        'כרטיס Julie 🌸 הושלם ל-100/100: הפנייה הפתוחה נסגרה, ה-@lid אוחד ל-972508898001 ומצב אישי בלבד ננעל.';
+      setCardStatusMsg(msg);
+      return {ok: true, message: msg};
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'שגיאה בהשלמת כרטיס ג׳ולי';
+      setCardStatusMsg(msg);
+      return {ok: false, message: msg};
+    }
+  }, [
+    uid,
+    rawCloudContacts,
+    cloudContacts,
+    localContacts,
+    bridgeMessages,
+    localKnowledge,
+    cloudKnowledge,
+    inquiries,
+    bridgeReachable,
+    bridgeUrl,
+    onRefreshBridge,
+    refreshLocalCaches,
+  ]);
+
+  useEffect(() => {
+    if (!uid || julieReconcileCountRef.current >= 2) return;
+    if (
+      rawCloudContacts.length === 0 &&
+      cloudContacts.length === 0 &&
+      inquiries.length === 0
+    ) {
+      return;
+    }
+    const julieContact =
+      mergedContacts.find(
+        (c) =>
+          c.phoneKey === JULIE_CANONICAL_PHONE ||
+          isJulieContactKey(c, c.phoneKey),
+      ) || null;
+    const julieRules = [...localKnowledge, ...cloudKnowledge].filter(
+      (k) =>
+        k.contactPhoneKey === JULIE_CANONICAL_PHONE ||
+        isJulieRawIdentifier(k.contactPhoneKey),
+    );
+    const readiness = evaluateJulieCardReadiness({
+      contact: julieContact,
+      allContacts: rawCloudContacts.length > 0 ? rawCloudContacts : mergedContacts,
+      knowledgeItems: julieRules,
+      inquiries,
+    });
+    const hasNeedsFix = !julieContact || readiness.score < 100;
+    if (hasNeedsFix) {
+      julieReconcileCountRef.current += 1;
+      void reconcileJulieCardTo100();
+    } else {
+      julieReconcileCountRef.current = 2;
+    }
+  }, [
+    uid,
+    mergedContacts,
+    rawCloudContacts,
+    cloudContacts.length,
+    localKnowledge,
+    cloudKnowledge,
+    inquiries,
+    reconcileJulieCardTo100,
+  ]);
+
   const handleRunSimulation = useCallback(
     async (input: {
       phoneKey: string;
@@ -1004,7 +1179,9 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
         {activeScreen === 'card' && (
           <ContactCardScreen
             contact={activeContact}
+            allContacts={mergedContacts}
             knowledgeItems={activeContactKnowledge}
+            inquiries={inquiries}
             orderMonitors={
               activeContact
                 ? orderMonitors.filter((m) => m.contactPhoneKey === activeContact.phoneKey)
@@ -1062,6 +1239,7 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
               });
               setCardStatusMsg('נפתחה פניית חזרה לראמי');
             }}
+            onReconcileJulie={reconcileJulieCardTo100}
           />
         )}
 

@@ -61,8 +61,11 @@ import {
   isGroupIdentifier,
   isHarelContactKey,
   isPersonalContactKey,
+  mergeContactsByCanonicalKey,
+  mergeWhatsappContactMemory,
   normalizeBridgeUrlInput,
   normalizePhoneKey,
+  resolveInquiriesOnLocalBridge,
   resolveLocalBridgeUrl,
   sendViaLocalBridge,
   setStoredBridgeUrl,
@@ -650,17 +653,17 @@ export default function App() {
     return Array.from(byId.values());
   }, [noaConfig.tasks, bridgeSnapshot.tasks]);
 
-  // Merged Contact Memory Map (Firestore takes precedence, bridge enriches)
+  // Merged Contact Memory Map (Canonicalized so @lid merges seamlessly with phoneKey, Firestore takes precedence)
   const contactMemoryByPhoneKey = useMemo(() => {
     const map = new Map<string, WhatsappContactMemory>();
-    for (const c of bridgeSnapshot.contacts) {
+    const combined = mergeContactsByCanonicalKey([
+      ...bridgeSnapshot.contacts,
+      ...whatsappContacts,
+    ]);
+    for (const c of combined) {
       if (c.phoneKey && !isGroupIdentifier(c.phoneKey)) {
-        map.set(c.phoneKey, c);
-      }
-    }
-    for (const c of whatsappContacts) {
-      if (c.phoneKey && !isGroupIdentifier(c.phoneKey)) {
-        map.set(c.phoneKey, c);
+        const existing = map.get(c.phoneKey);
+        map.set(c.phoneKey, existing ? mergeWhatsappContactMemory(existing, c) : c);
       }
     }
     return map;
@@ -1755,6 +1758,8 @@ export default function App() {
         user={user}
         isAdminUser={isAdminUser}
         cloudContacts={Array.from(contactMemoryByPhoneKey.values())}
+        rawCloudContacts={whatsappContacts}
+        bridgeMessages={bridgeSnapshot.recentMessages || []}
         inquiries={mergedInquiries}
         orderMonitors={mergedOrderMonitors}
         noaConfig={noaConfig}
@@ -2814,7 +2819,17 @@ export default function App() {
             await createNoaInquiryInFirestore({uid, ...payload});
           }}
           onUpdateInquiryStatus={async (id, status: InquiryStatus) => {
-            await updateNoaInquiryStatusInFirestore(id, status);
+            const existsInFirestore = noaInquiries.some((x) => x.id === id);
+            if (existsInFirestore) {
+              await updateNoaInquiryStatusInFirestore(id, status);
+            }
+            if (bridgeSnapshot.reachable) {
+              await resolveInquiriesOnLocalBridge(resolvedBridgeUrl, {
+                inquiryIds: [id],
+                status,
+              });
+              void refreshBridge(resolvedBridgeUrl);
+            }
           }}
           onToggleTaskDone={handleToggleTaskDone}
           onCreateSyncedTask={handleCreateSyncedTask}

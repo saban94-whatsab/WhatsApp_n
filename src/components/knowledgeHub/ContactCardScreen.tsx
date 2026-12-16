@@ -22,12 +22,18 @@ import {
 import {NoaRoutingConfig} from '../../types/noaServer';
 import {
   ContactRole,
+  NoaInquiryDoc,
   OrderMonitorDoc,
   WhatsappContactMemory,
 } from '../../types/noaWorkspace';
 import {
+  JULIE_ALL_IDENTIFIERS,
+  evaluateJulieCardReadiness,
+} from '../../data/julieContactProfile';
+import {
   formatDisplayPhone,
   isHarelContactKey,
+  isJulieContactKey,
   isValidAvatarUrlInput,
   sanitizeContactAvatarUrl,
 } from '../../services/firestoreWorkspace';
@@ -36,7 +42,9 @@ import {ContactAvatar} from '../ContactAvatar';
 
 interface ContactCardScreenProps {
   contact: WhatsappContactMemory | null;
+  allContacts?: WhatsappContactMemory[];
   knowledgeItems: ContactKnowledgeItemDoc[];
+  inquiries?: NoaInquiryDoc[];
   orderMonitors?: OrderMonitorDoc[];
   routingConfig: NoaRoutingConfig;
   activeTab: ContactCardTabId;
@@ -56,6 +64,7 @@ interface ContactCardScreenProps {
   onOpenOrderInquiry?: (monitor: OrderMonitorDoc) => Promise<void>;
   onOpenOrderMonitoringTab?: () => void;
   onCreateHandoffReminder: () => Promise<void>;
+  onReconcileJulie?: () => Promise<{ok: boolean; message: string}>;
 }
 
 const CARD_TABS: Array<{id: ContactCardTabId; label: string}> = [
@@ -92,7 +101,9 @@ function cloneContact(c: WhatsappContactMemory): WhatsappContactMemory {
 
 export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
   contact,
+  allContacts = [],
   knowledgeItems,
+  inquiries = [],
   orderMonitors = [],
   routingConfig,
   activeTab,
@@ -112,6 +123,7 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
   onOpenOrderInquiry,
   onOpenOrderMonitoringTab,
   onCreateHandoffReminder,
+  onReconcileJulie,
 }) => {
   const [draft, setDraft] = useState<WhatsappContactMemory | null>(() =>
     contact ? cloneContact(contact) : null,
@@ -126,6 +138,7 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
   const [newRuleContent, setNewRuleContent] = useState('');
   const [newRuleCategory, setNewRuleCategory] = useState<KnowledgeCategory>('preference');
   const [isSavingRule, setIsSavingRule] = useState(false);
+  const [isReconcilingJulie, setIsReconcilingJulie] = useState(false);
 
   // Sync incoming snapshot ONLY when switching contacts or when user has NO unsaved local draft
   useEffect(() => {
@@ -140,15 +153,31 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
     }
   }, [contact, isDirty, draft?.phoneKey]);
 
+  const isJulieCard = useMemo(() => {
+    if (!draft) return false;
+    return isJulieContactKey(draft, draft.phoneKey);
+  }, [draft]);
+
+  const julieReadiness = useMemo(() => {
+    if (!isJulieCard || !draft) return null;
+    return evaluateJulieCardReadiness({
+      contact: draft,
+      allContacts,
+      knowledgeItems,
+      inquiries,
+    });
+  }, [isJulieCard, draft, allContacts, knowledgeItems, inquiries]);
+
   const isPersonalOnly = useMemo(() => {
     if (!draft) return false;
     return (
+      isJulieCard ||
       draft.identity.role === 'family' ||
       draft.identity.role === 'friend' ||
       draft.identity.isMom ||
       draft.identity.isFriend
     );
-  }, [draft]);
+  }, [draft, isJulieCard]);
 
   const isHarelBlocked = useMemo(() => {
     if (!draft) return false;
@@ -285,6 +314,85 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
           {isHarelBlocked ? 'חסום ברזל' : isPersonalOnly ? 'אישי בלבד' : 'עסקי'}
         </span>
       </div>
+
+      {/* Julie 🌸 100/100 Card Completeness & @lid Unification Banner */}
+      {isJulieCard && julieReadiness && (
+        <div
+          className={`rounded-2xl border p-3.5 ${
+            julieReadiness.score === 100
+              ? 'border-emerald-200 bg-emerald-50/80'
+              : 'border-amber-200 bg-amber-50/80'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-bold text-[#0F172A]">
+                מדד שלמות כרטיס ג׳ולי (משפחה · אישי בלבד)
+              </p>
+              <p className="text-[11px] text-[#475569]" dir="ltr">
+                972508898001 ↔ 174921535742203@lid
+              </p>
+            </div>
+            <span
+              className={`shrink-0 rounded-xl px-2.5 py-1 font-mono text-xs font-bold tabular-nums ${
+                julieReadiness.score === 100
+                  ? 'bg-[#15803D] text-white'
+                  : 'bg-[#B45309] text-white'
+              }`}
+            >
+              {julieReadiness.score}/100
+            </span>
+          </div>
+
+          <div className="mt-2 grid grid-cols-1 gap-1 text-[11px] text-[#0F172A]">
+            <div className="flex items-center justify-between">
+              <span>1. סגירת פנייה פתוחה מהשרת המקומי</span>
+              <span className={julieReadiness.hasOpenInquiry ? 'font-bold text-[#B45309]' : 'font-bold text-[#15803D]'}>
+                {julieReadiness.hasOpenInquiry ? `פתוח (${julieReadiness.openInquiriesCount})` : 'סגור ✓'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>2. איחוד @lid (+174921535742203) אל 972508898001</span>
+              <span className={julieReadiness.hasLidUnified ? 'font-bold text-[#15803D]' : 'font-bold text-[#B45309]'}>
+                {julieReadiness.hasLidUnified ? 'מאוחד ✓' : 'ממתין לאיחוד'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>3. נעילת מצב אישי בלבד וכללי שיחה</span>
+              <span className={julieReadiness.hasPersonalLock ? 'font-bold text-[#15803D]' : 'font-bold text-[#B45309]'}>
+                {julieReadiness.hasPersonalLock ? 'נעול ✓' : 'חסר פירוט'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>4. כללי ידע קבועים מוצמדים ({knowledgeItems.length}/4)</span>
+              <span className={julieReadiness.hasPinnedRules ? 'font-bold text-[#15803D]' : 'font-bold text-[#B45309]'}>
+                {julieReadiness.hasPinnedRules ? 'מוכן ✓' : 'להשלמה'}
+              </span>
+            </div>
+          </div>
+
+          {julieReadiness.score < 100 && onReconcileJulie && (
+            <button
+              type="button"
+              disabled={isReconcilingJulie}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setIsReconcilingJulie(true);
+                void onReconcileJulie().finally(() => setIsReconcilingJulie(false));
+              }}
+              className="mt-3 inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#075E54] px-3 py-2 text-xs font-bold text-white hover:bg-[#064e46] disabled:opacity-50"
+            >
+              <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+              <span>
+                {isReconcilingJulie
+                  ? 'מאחד @lid, משלים פרטים וסוגר פניות...'
+                  : 'סגור ל-100/100 (מלא כרטיס ג׳ולי, אחד @lid וסגור פנייה)'}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 6 Sub-Tabs Strip (Guarded by parent onChangeTab) */}
       <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-1">
@@ -434,6 +542,28 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
                   </button>
                 );
               })}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-3">
+            <p className="text-xs font-semibold text-[#475569]">מזהים ו-@lid מקושרים לכרטיס</p>
+            <div className="mt-1.5 flex flex-wrap gap-1.5" dir="ltr">
+              {Array.from(
+                new Set([
+                  draft.phoneKey,
+                  ...(isJulieCard ? JULIE_ALL_IDENTIFIERS : []),
+                  ...(draft.rawIdentifiers || []),
+                ]),
+              )
+                .slice(0, 8)
+                .map((idVal) => (
+                  <span
+                    key={idVal}
+                    className="rounded-md border border-[#CBD5E1] bg-white px-2 py-0.5 font-mono text-[11px] text-[#0F172A]"
+                  >
+                    {idVal}
+                  </span>
+                ))}
             </div>
           </div>
 

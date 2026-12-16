@@ -121,6 +121,8 @@ export const ContactsScreen: React.FC<ContactsScreenProps> = ({
         c.identity.displayName,
         c.phoneKey,
         formatDisplayPhone(c.phoneKey),
+        ...(c.rawIdentifiers || []),
+        ...(c.identity.rawIdentifiers || []),
         c.business_context.companyName,
         c.business_context.customerNo,
         ...(c.business_context.sites || []),
