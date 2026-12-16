@@ -21,7 +21,11 @@ import {
 } from '../types/knowledgeHub';
 import {WhatsappContactMemory} from '../types/noaWorkspace';
 import {sanitizeFirestorePayload} from './firestoreSanitizer';
-import {formatDisplayPhone, normalizePhoneKey} from './firestoreWorkspace';
+import {
+  formatDisplayPhone,
+  normalizePhoneKey,
+  sanitizeContactAvatarUrl,
+} from './firestoreWorkspace';
 
 function sanitizeId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
@@ -139,6 +143,7 @@ export async function saveFullContactCardInFirestore(params: {
       isMom,
       isFriend,
       isHarel,
+      avatarUrl: sanitizeContactAvatarUrl(params.contact.identity.avatarUrl),
     },
     business_context: businessContext,
     personal_context: personalContext,

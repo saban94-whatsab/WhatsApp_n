@@ -18,6 +18,7 @@ import {
   SemanticSearchMatch,
 } from '../services/semanticConversationMemory';
 import {UnifiedChatFilter, UnifiedChatSummary} from '../types/noaWorkspace';
+import {ContactAvatar} from './ContactAvatar';
 
 interface ConversationListProps {
   chats: UnifiedChatSummary[];
@@ -46,14 +47,6 @@ const FILTER_OPTIONS: Array<{value: UnifiedChatFilter; label: string}> = [
   {value: 'personal', label: 'אישי'},
   {value: 'open_inquiries', label: 'פניות פתוחות'},
 ];
-
-function getInitials(name: string): string {
-  const clean = name.trim();
-  if (!clean) return '??';
-  const parts = clean.split(/\s+/);
-  if (parts.length === 1) return parts[0].slice(0, 2);
-  return `${parts[0][0] || ''}${parts[1][0] || ''}`;
-}
 
 function getStatusMeta(chat: UnifiedChatSummary): {label: string; className: string} {
   if (chat.isHarel || chat.isGroupBlocked) {
@@ -313,6 +306,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             mergedSemanticHits.map((hit) => {
               const isSelected = hit.chatKey === selectedKey;
               const isPersonal = hit.category === 'personal';
+              const matchedChat = sourceChats.find((c) => c.key === hit.chatKey);
               return (
                 <button
                   key={hit.id}
@@ -326,17 +320,19 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                     isSelected ? 'bg-emerald-50/75' : 'hover:bg-slate-50'
                   }`}
                 >
-                  <div
-                    className={`flex h-10 w-10 items-center justify-center rounded-lg text-xs font-semibold shrink-0 ${
+                  <ContactAvatar
+                    name={hit.senderName}
+                    avatarUrl={matchedChat?.avatarUrl}
+                    sizeClass="h-10 w-10 text-xs"
+                    roundedClass="rounded-lg"
+                    toneClass={
                       isSelected
-                        ? 'bg-emerald-600 text-white'
+                        ? 'border-emerald-700 bg-emerald-600 text-white'
                         : isPersonal
-                          ? 'bg-amber-50 text-amber-800 border border-amber-200/80'
-                          : 'bg-slate-100 text-slate-700'
-                    }`}
-                  >
-                    {getInitials(hit.senderName)}
-                  </div>
+                          ? 'border-amber-200/80 bg-amber-50 text-amber-800'
+                          : 'border-slate-200 bg-slate-100 text-slate-700'
+                    }
+                  />
 
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
@@ -439,19 +435,21 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                   isSelected ? 'bg-emerald-50/75' : 'hover:bg-slate-50'
                 }`}
               >
-                <div
-                  className={`flex h-10 w-10 items-center justify-center rounded-lg text-xs font-semibold shrink-0 ${
+                <ContactAvatar
+                  name={chat.contactName}
+                  avatarUrl={chat.avatarUrl}
+                  sizeClass="h-10 w-10 text-xs"
+                  roundedClass="rounded-lg"
+                  toneClass={
                     chat.isHarel
-                      ? 'bg-red-100 text-red-700'
+                      ? 'border-red-200 bg-red-100 text-red-700'
                       : isSelected
-                        ? 'bg-emerald-600 text-white'
+                        ? 'border-emerald-700 bg-emerald-600 text-white'
                         : isPersonal
-                          ? 'bg-amber-50 text-amber-800 border border-amber-200/80'
-                          : 'bg-slate-100 text-slate-700'
-                  }`}
-                >
-                  {getInitials(chat.contactName)}
-                </div>
+                          ? 'border-amber-200/80 bg-amber-50 text-amber-800'
+                          : 'border-slate-200 bg-slate-100 text-slate-700'
+                  }
+                />
 
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">

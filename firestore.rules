@@ -376,7 +376,8 @@ service cloud.firestore {
           'tier',
           'isMom',
           'isFriend',
-          'isHarel'
+          'isHarel',
+          'avatarUrl'
         ])
         && identity.phoneKey is string && identity.phoneKey == phoneKey
         && identity.rawIdentifiers is list && identity.rawIdentifiers.size() <= 25
@@ -386,7 +387,8 @@ service cloud.firestore {
         && identity.tier is string && identity.tier.size() <= 64
         && identity.isMom is bool
         && identity.isFriend is bool
-        && identity.isHarel is bool;
+        && identity.isHarel is bool
+        && (!('avatarUrl' in identity) || (identity.avatarUrl is string && identity.avatarUrl.size() <= 1024 && (identity.avatarUrl == '' || identity.avatarUrl.matches('^https?://.*') || identity.avatarUrl.matches('^/.*'))));
     }
 
     function isValidContactBusinessContext(biz) {

@@ -28,8 +28,11 @@ import {
 import {
   formatDisplayPhone,
   isHarelContactKey,
+  isValidAvatarUrlInput,
+  sanitizeContactAvatarUrl,
 } from '../../services/firestoreWorkspace';
 import {getOrderMonitorStatusLabel} from '../../services/orderMonitoringService';
+import {ContactAvatar} from '../ContactAvatar';
 
 interface ContactCardScreenProps {
   contact: WhatsappContactMemory | null;
@@ -188,7 +191,12 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
     onDirtyChange(true);
   };
 
+  const avatarInputInvalid = Boolean(
+    draft.identity.avatarUrl?.trim() && !isValidAvatarUrlInput(draft.identity.avatarUrl),
+  );
+
   const handleSaveCardClick = async () => {
+    if (avatarInputInvalid) return;
     const parsedSites = sitesText
       .split('\n')
       .map((s) => s.trim())
@@ -197,6 +205,10 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
 
     const payload: WhatsappContactMemory = {
       ...draft,
+      identity: {
+        ...draft.identity,
+        avatarUrl: sanitizeContactAvatarUrl(draft.identity.avatarUrl),
+      },
       business_context: {
         ...draft.business_context,
         sites: parsedSites,
@@ -246,6 +258,11 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
           >
             <ArrowRight className="h-5 w-5" />
           </button>
+          <ContactAvatar
+            name={draft.identity.displayName || formatDisplayPhone(draft.phoneKey)}
+            avatarUrl={draft.identity.avatarUrl}
+            sizeClass="h-11 w-11 text-sm"
+          />
           <div className="min-w-0">
             <h1 className="truncate text-base font-bold text-[#0F172A]">
               {draft.identity.displayName || formatDisplayPhone(draft.phoneKey)}
@@ -318,6 +335,54 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
               }
               className="min-h-12 w-full rounded-xl border border-[#CBD5E1] bg-white px-3 text-base text-[#0F172A] focus:border-[#075E54] focus:outline-none"
             />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-[#475569]">
+              לינק לתמונת פרופיל (URL ישיר / Google Drive)
+            </label>
+            <div className="flex items-center gap-2.5">
+              <ContactAvatar
+                name={draft.identity.displayName || formatDisplayPhone(draft.phoneKey)}
+                avatarUrl={draft.identity.avatarUrl}
+                sizeClass="h-12 w-12 text-base"
+              />
+              <input
+                type="url"
+                dir="ltr"
+                value={draft.identity.avatarUrl || ''}
+                onChange={(e) =>
+                  updateDraft((prev) => ({
+                    ...prev,
+                    identity: {...prev.identity, avatarUrl: e.target.value},
+                  }))
+                }
+                placeholder="https://... או קישור Google Drive"
+                className="min-h-12 flex-1 rounded-xl border border-[#CBD5E1] bg-white px-3 text-left text-sm text-[#0F172A] focus:border-[#075E54] focus:outline-none"
+              />
+              {draft.identity.avatarUrl && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    updateDraft((prev) => ({
+                      ...prev,
+                      identity: {...prev.identity, avatarUrl: ''},
+                    }));
+                  }}
+                  aria-label="הסר תמונת פרופיל"
+                  className="inline-flex h-12 shrink-0 items-center justify-center rounded-xl border border-[#CBD5E1] bg-white px-3 text-xs font-semibold text-[#B91C1C] hover:bg-red-50"
+                >
+                  הסר
+                </button>
+              )}
+            </div>
+            {avatarInputInvalid && (
+              <p className="mt-1 text-xs font-medium text-[#B91C1C]">
+                קישור לא תקין — חייב להתחיל ב-https://, http:// או / (עד 1024 תווים).
+              </p>
+            )}
           </div>
 
           <div>

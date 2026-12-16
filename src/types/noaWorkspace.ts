@@ -45,6 +45,7 @@ export interface WhatsappContactMemory {
     isMom: boolean;
     isFriend: boolean;
     isHarel: boolean;
+    avatarUrl?: string;
   };
   business_context: {
     customerNo: string;
@@ -268,4 +269,5 @@ export interface UnifiedChatSummary {
   sourceLabel: string;
   contactMemory: WhatsappContactMemory | null;
   upcomingMeetingsCount: number;
+  avatarUrl?: string;
 }

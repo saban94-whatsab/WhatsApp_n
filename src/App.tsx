@@ -812,6 +812,7 @@ export default function App() {
         sourceLabel,
         contactMemory: mem,
         upcomingMeetingsCount,
+        avatarUrl: mem?.identity.avatarUrl || '',
       });
     }
 

@@ -27,6 +27,7 @@ import {
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {toDirectMediaUrl} from '../data/noaServerDefaults';
 import {CalendarEventDoc, DeliveryChannelMode, UnifiedChatSummary} from '../types/noaWorkspace';
+import {ContactAvatar} from './ContactAvatar';
 import {
   ConversationStatus,
   MessageDeliveryStatus,
@@ -430,6 +431,12 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
           >
             <ArrowRight className="h-4 w-4" />
           </button>
+
+          <ContactAvatar
+            name={chat.contactName}
+            avatarUrl={chat.avatarUrl}
+            sizeClass="h-10 w-10 text-xs"
+          />
 
           <div className="min-w-0">
             <div className="flex items-center gap-2">

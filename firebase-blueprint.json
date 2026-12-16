@@ -390,7 +390,7 @@
         },
         "identity": {
           "type": "object",
-          "description": "Contact identity block: { phoneKey, rawIdentifiers, displayName, role, tier, isMom, isFriend, isHarel }."
+          "description": "Contact identity block: { phoneKey, rawIdentifiers, displayName, role, tier, isMom, isFriend, isHarel, avatarUrl? (optional URL string, maxLength 1024, pattern ^https?:// or /) }."
         },
         "business_context": {
           "type": "object",

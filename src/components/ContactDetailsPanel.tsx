@@ -22,6 +22,7 @@ import {
   WhatsappContactMemory,
 } from '../types/noaWorkspace';
 import {CloudApiHealth, DeliveryLogEntry} from '../types/whatsapp';
+import {ContactAvatar} from './ContactAvatar';
 
 interface ContactDetailsPanelProps {
   chat: UnifiedChatSummary | null;
@@ -273,14 +274,21 @@ export const ContactDetailsPanel: React.FC<ContactDetailsPanelProps> = ({
 
   const panelContent = (
     <div className="flex h-full flex-col divide-y divide-slate-200 overflow-y-auto bg-white">
-      <div className="flex items-center justify-between px-4 py-3.5">
-        <div>
-          <h2 className="font-[family-name:var(--font-display)] text-sm font-semibold text-slate-900">
-            כרטיס זיכרון ופעולות מהירות
-          </h2>
-          <p className="text-[11px] text-slate-500">
-            {isPersonal ? 'הקשר אישי/משפחתי מבודד' : 'הקשר עסקי — ח. סבן חומרי בניין'}
-          </p>
+      <div className="flex items-center justify-between gap-2 px-4 py-3.5">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <ContactAvatar
+            name={chat.contactName}
+            avatarUrl={chat.avatarUrl}
+            sizeClass="h-10 w-10 text-xs"
+          />
+          <div className="min-w-0">
+            <h2 className="truncate font-[family-name:var(--font-display)] text-sm font-semibold text-slate-900">
+              {chat.contactName}
+            </h2>
+            <p className="text-[11px] text-slate-500">
+              {isPersonal ? 'הקשר אישי/משפחתי מבודד' : 'הקשר עסקי — ח. סבן חומרי בניין'}
+            </p>
+          </div>
         </div>
         <button
           type="button"

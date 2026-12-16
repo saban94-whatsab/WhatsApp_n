@@ -12,6 +12,7 @@ import {
 } from 'firebase/firestore';
 import {OperationType, db, handleFirestoreError} from '../firebase';
 import {sanitizeFirestorePayload} from './firestoreSanitizer';
+import {toDirectMediaUrl} from '../data/noaServerDefaults';
 import {NoaMediaItem, NoaMenuConfig, NoaRoutingConfig, NoaTaskItem} from '../types/noaServer';
 import {
   BridgeChatMessage,
@@ -39,6 +40,32 @@ const LOCKED_BLOCKED_EXACT_IDS = ['261572232536250'] as const;
 function sanitizeId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
   return cleaned || `id_${Date.now()}`;
+}
+
+export function sanitizeContactAvatarUrl(raw?: unknown): string {
+  let cleaned = String(raw || '').trim();
+  if (!cleaned) return '';
+  if (/^(drive\.google\.com|www\.)/i.test(cleaned)) {
+    cleaned = `https://${cleaned}`;
+  }
+  cleaned = toDirectMediaUrl(cleaned);
+  if (/^https:\/\//i.test(cleaned)) {
+    cleaned = `https://${cleaned.slice(8)}`;
+  } else if (/^http:\/\//i.test(cleaned)) {
+    cleaned = `http://${cleaned.slice(7)}`;
+  } else if (!cleaned.startsWith('/')) {
+    return '';
+  }
+  if (/^\s*(javascript|data|vbscript):/i.test(cleaned)) return '';
+  if (cleaned.length > 1024) return '';
+  return cleaned;
+}
+
+export function isValidAvatarUrlInput(raw: string): boolean {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return true;
+  if (trimmed.length > 1024) return false;
+  return Boolean(sanitizeContactAvatarUrl(trimmed));
 }
 
 function toMillis(ts: unknown): number {
@@ -281,6 +308,7 @@ function normalizeContactDoc(
       isMom: Boolean(identityRaw.isMom),
       isFriend: Boolean(identityRaw.isFriend),
       isHarel: Boolean(identityRaw.isHarel),
+      avatarUrl: sanitizeContactAvatarUrl(identityRaw.avatarUrl),
     },
     business_context: {
       customerNo: String(bizRaw.customerNo || ''),
@@ -363,6 +391,7 @@ export async function upsertWhatsappContactState(params: {
   isFriend?: boolean;
   isHarel?: boolean;
   isMuted?: boolean;
+  avatarUrl?: string;
   appendTurn?: ContactMemoryTurn;
   businessPatch?: Partial<WhatsappContactMemory['business_context']>;
   personalPatch?: Partial<WhatsappContactMemory['personal_context']>;
@@ -464,6 +493,9 @@ export async function upsertWhatsappContactState(params: {
       isMom: Boolean(params.isMom ?? base?.identity?.isMom),
       isFriend: Boolean(params.isFriend ?? base?.identity?.isFriend),
       isHarel: Boolean(params.isHarel ?? base?.identity?.isHarel),
+      avatarUrl: sanitizeContactAvatarUrl(
+        params.avatarUrl !== undefined ? params.avatarUrl : base?.identity?.avatarUrl,
+      ),
     },
     business_context: businessContext,
     personal_context: personalContext,
@@ -1776,3 +1808,37 @@ export async function syncRoutesToLocalBridge(
     clearTimeout(timeout);
   }
 }
+
+export async function syncContactToLocalBridge(
+  bridgeUrl: string | undefined,
+  contact: WhatsappContactMemory,
+): Promise<boolean> {
+  const trimmed = resolveLocalBridgeUrl(bridgeUrl);
+  const safeKey = normalizePhoneKey(contact.phoneKey || contact.identity?.phoneKey || '');
+  if (!trimmed || !safeKey || isHttpsPageTargetingHttpLocal(trimmed)) return false;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4500);
+  try {
+    const res = await fetch(`${trimmed}/api/contacts/${encodeURIComponent(safeKey)}`, {
+      method: 'POST',
+      headers: buildBridgeHeaders(trimmed, true),
+      body: JSON.stringify({
+        ...contact,
+        phoneKey: safeKey,
+        identity: {
+          ...contact.identity,
+          phoneKey: safeKey,
+          avatarUrl: sanitizeContactAvatarUrl(contact.identity?.avatarUrl),
+        },
+      }),
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+

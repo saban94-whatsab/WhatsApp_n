@@ -9,6 +9,7 @@
 6. Every knowledge item in `/whatsapp_contacts/{phoneKey}/knowledge_items/{itemId}` enforces the Master Gate on parent `/whatsapp_contacts/{phoneKey}` (`exists(...)` + ownerId match) and validates `contactPhoneKey == phoneKey`.
 7. Every simulator run in `/noa_simulator_runs/{runId}` is owned by `request.auth.uid`, validates `confidence` (0..100) and `scope` (`business`/`personal`), and only allows updating `savedAsRule` + `updatedAt` by owner (or full admin access).
 8. Every order monitor in `/order_monitors/{monitorId}` is owned by `request.auth.uid`, enforces strict `hasAll`/`hasOnly` keys, validates normalized `contactPhoneKey` and status transitions (`pending_rami_approval`, `approved_for_comax`, `comax_recorded`, `rejected`), bounds `verifiedItems` and `unrecognizedItems` lists (<= 50 maps each), and locks finalized `comax_recorded` records against non-admin state tampering.
+9. Every `/whatsapp_contacts/{phoneKey}` document enforces `isValidContactIdentity`, bounding optional `identity.avatarUrl` to `string` `<= 1024` chars matching `^https?://.*`, `^/.*`, or `''`.
 
 ## 2. The "Dirty Dozen" Payloads (Expected: PERMISSION_DENIED)
 1. Unauthenticated read on `/conversations/conv_1` -> DENIED (catch-all & auth gate).
@@ -29,3 +30,4 @@
 16. Update `/noa_simulator_runs/run_1` changing `question` or `answer` as non-admin -> DENIED by `affectedKeys().hasOnly(['savedAsRule', 'updatedAt'])`.
 17. Create `/order_monitors/mon_1` with `verifiedItems` containing > 50 items or non-map element or forged `status: 'free_order'` -> DENIED by `isValidOrderMonitor()`.
 18. Non-admin update to finalized `status: 'comax_recorded'` order trying to overwrite `comaxOrderNumber` or `ownerId` -> DENIED by terminal state guard & `affectedKeys().hasOnly()`.
+19. Update `/whatsapp_contacts/972501234567` setting `identity.avatarUrl: 'javascript:alert(1)'` or > 1024 chars -> DENIED by `isValidContactIdentity()`.

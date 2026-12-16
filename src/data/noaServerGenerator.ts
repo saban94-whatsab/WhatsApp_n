@@ -3455,6 +3455,28 @@ function contactFilePath(phoneKey) {
   return path.join(MEMORY_CONTACTS_DIR, safeKey + '.json');
 }
 
+function sanitizeContactAvatarUrlServer(raw) {
+  let cleaned = String(raw || '').trim();
+  if (!cleaned) return '';
+  if (/^(drive\\.google\\.com|www\\.)/i.test(cleaned)) {
+    cleaned = 'https://' + cleaned;
+  }
+  const driveMatch = cleaned.match(/^https?:\\/\\/drive\\.google\\.com\\/file\\/d\\/([a-zA-Z0-9_-]+)/i);
+  if (driveMatch && driveMatch[1]) {
+    cleaned = 'https://drive.google.com/uc?export=download&id=' + driveMatch[1];
+  }
+  if (/^https:\\/\\//i.test(cleaned)) {
+    cleaned = 'https://' + cleaned.slice(8);
+  } else if (/^http:\\/\\//i.test(cleaned)) {
+    cleaned = 'http://' + cleaned.slice(7);
+  } else if (!cleaned.startsWith('/')) {
+    return '';
+  }
+  if (/^\\s*(javascript|data|vbscript):/i.test(cleaned)) return '';
+  if (cleaned.length > 1024) return '';
+  return cleaned;
+}
+
 function createEmptyContactMemory(phoneKey, rawIdentifiers = []) {
   const nowIso = new Date().toISOString();
   const normKey = normalizeContactPhoneKey(phoneKey) || String(phoneKey).replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -3470,7 +3492,8 @@ function createEmptyContactMemory(phoneKey, rawIdentifiers = []) {
       tier: 'STANDARD',
       isMom: false,
       isFriend: false,
-      isHarel: false
+      isHarel: false,
+      avatarUrl: ''
     },
     business_context: {
       customerNo: '',
@@ -3565,7 +3588,10 @@ function mergeContactMemoryDocs(baseDoc, incomingDoc, preferredPhoneKey = '') {
       tier: String(isMom ? 'FAMILY_CORE' : isFriend ? 'PERSONAL_FRIENDS' : (b.identity?.tier || a.identity?.tier || 'STANDARD')).slice(0, 64),
       isMom,
       isFriend,
-      isHarel
+      isHarel,
+      avatarUrl: sanitizeContactAvatarUrlServer(
+        b.identity?.avatarUrl !== undefined ? b.identity.avatarUrl : a.identity?.avatarUrl
+      )
     },
     business_context: {
       customerNo: String(b.business_context?.customerNo || a.business_context?.customerNo || '').slice(0, 64),

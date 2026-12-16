@@ -16,6 +16,8 @@ import {
   formatDisplayPhone,
   isHarelContactKey,
   normalizePhoneKey,
+  sanitizeContactAvatarUrl,
+  syncContactToLocalBridge,
 } from '../../services/firestoreWorkspace';
 import {runNoaSimulation} from '../../services/noaSimulatorEngine';
 import {normalizeHebrewAndText} from '../../services/semanticConversationMemory';
@@ -407,6 +409,10 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
       latestDraftToSaveRef.current = draft;
       const stamped: WhatsappContactMemory = {
         ...draft,
+        identity: {
+          ...draft.identity,
+          avatarUrl: sanitizeContactAvatarUrl(draft.identity.avatarUrl),
+        },
         ownerId: draft.ownerId || uid,
         updatedAtMs: Date.now(),
       };
@@ -427,6 +433,10 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
         onStep: setCardSyncStep,
       });
 
+      if (bridgeReachable && bridgeUrl) {
+        void syncContactToLocalBridge(bridgeUrl, stamped);
+      }
+
       setCardStatusMsg(res.message);
       if (res.ok) {
         setIsCardDirty(false);
@@ -434,7 +444,7 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
       }
       return false;
     },
-    [uid, refreshLocalCaches],
+    [uid, refreshLocalCaches, bridgeReachable, bridgeUrl],
   );
 
   const handleCreateNewContact = useCallback(
@@ -444,6 +454,7 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
       role: 'business' | 'family' | 'friend';
       companyName?: string;
       notes?: string;
+      avatarUrl?: string;
     }): Promise<{ok: boolean; message: string}> => {
       const phoneKey = normalizePhoneKey(input.phone);
       if (!phoneKey) {
@@ -452,6 +463,7 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
       const nowIso = new Date().toISOString();
       const isHarel = isHarelContactKey(phoneKey, noaConfig.routingConfig);
       const isPersonal = input.role === 'family' || input.role === 'friend';
+      const safeAvatarUrl = sanitizeContactAvatarUrl(input.avatarUrl);
 
       const newDoc: WhatsappContactMemory = {
         phoneKey,
@@ -470,6 +482,7 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
           isMom: false,
           isFriend: input.role === 'friend',
           isHarel,
+          avatarUrl: safeAvatarUrl,
         },
         business_context: isPersonal
           ? {
@@ -532,6 +545,10 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
         onStep: setCardSyncStep,
       });
 
+      if (bridgeReachable && bridgeUrl) {
+        void syncContactToLocalBridge(bridgeUrl, newDoc);
+      }
+
       if (res.ok) {
         setSelectedPhoneKey(phoneKey);
         setActiveScreen('card');
@@ -541,7 +558,30 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
       }
       return {ok: false, message: res.error || res.message};
     },
-    [uid, noaConfig.routingConfig, refreshLocalCaches],
+    [uid, noaConfig.routingConfig, refreshLocalCaches, bridgeReachable, bridgeUrl],
+  );
+
+  const handleUpdateContactAvatar = useCallback(
+    async (phoneKey: string, avatarUrl: string): Promise<{ok: boolean; message: string}> => {
+      const target = mergedContacts.find((c) => c.phoneKey === phoneKey);
+      if (!target) {
+        return {ok: false, message: 'איש הקשר לא נמצא במאגר'};
+      }
+      const nextContact: WhatsappContactMemory = {
+        ...target,
+        identity: {
+          ...target.identity,
+          avatarUrl: sanitizeContactAvatarUrl(avatarUrl),
+        },
+        updatedAtMs: Date.now(),
+      };
+      const ok = await saveContactCard(nextContact);
+      return {
+        ok,
+        message: ok ? 'תמונת הפרופיל נשמרה במאגר' : 'שמירת התמונה נכשלה',
+      };
+    },
+    [mergedContacts, saveContactCard],
   );
 
   const handleSaveKnowledgeItem = useCallback(
@@ -916,6 +956,7 @@ export const NoaKnowledgeHubApp: React.FC<NoaKnowledgeHubAppProps> = ({
               requestGuardedAction({type: 'select_contact', phoneKey})
             }
             onCreateContact={handleCreateNewContact}
+            onUpdateContactAvatar={handleUpdateContactAvatar}
           />
         )}
 
