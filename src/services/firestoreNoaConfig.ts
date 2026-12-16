@@ -306,6 +306,11 @@ export function subscribeNoaServerConfig(
                 ...(Array.isArray(parsedRouting.harelPhones) ? parsedRouting.harelPhones : []),
               ]),
             ),
+            customerOrdersGroupId:
+              String(parsedRouting.customerOrdersGroupId || '').trim() || '120363390702096083@g.us',
+            customerOrdersGroupName:
+              String(parsedRouting.customerOrdersGroupName || '').trim() ||
+              'הזמנות לקוחות בלבד ח.סבן',
           },
           mediaPool: hydratedMedia,
           toolsConfig: hydratedTools,

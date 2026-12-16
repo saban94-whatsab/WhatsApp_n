@@ -495,6 +495,9 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
       'פניה לשירות ותמיכה',
       'לקוחות ענ"א',
     ],
+    customerOrdersGroupId: '120363390702096083@g.us',
+    customerOrdersGroupName: 'הזמנות לקוחות בלבד ח.סבן',
+    autoNormalizeCustomerInquiries: true,
   },
   mediaPool: [
     {

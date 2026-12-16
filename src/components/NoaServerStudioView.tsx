@@ -1313,6 +1313,50 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                 </div>
               </div>
 
+              <div className="grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600">
+                    שם קבוצת הזמנות להאזנה פסיבית (ללא מענה בקבוצה)
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.routingConfig.customerOrdersGroupName ?? 'הזמנות לקוחות בלבד ח.סבן'}
+                    onChange={(e) =>
+                      updateDraft((p) => ({
+                        ...p,
+                        routingConfig: {
+                          ...p.routingConfig,
+                          customerOrdersGroupName: e.target.value,
+                        },
+                      }))
+                    }
+                    placeholder="הזמנות לקוחות בלבד ח.סבן"
+                    className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600">
+                    מזהה קבוצת הזמנות (@g.us)
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={draft.routingConfig.customerOrdersGroupId ?? '120363390702096083@g.us'}
+                    onChange={(e) =>
+                      updateDraft((p) => ({
+                        ...p,
+                        routingConfig: {
+                          ...p.routingConfig,
+                          customerOrdersGroupId: e.target.value,
+                        },
+                      }))
+                    }
+                    placeholder="120363390702096083@g.us"
+                    className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs"
+                  />
+                </div>
+              </div>
+
               <div className="flex flex-wrap gap-6 border-t border-slate-100 pt-4 text-xs text-slate-700">
                 <label className="inline-flex cursor-pointer items-center gap-2">
                   <input
@@ -1331,6 +1375,23 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                     className="h-4 w-4 rounded accent-emerald-600"
                   />
                   <span>מצב טיוטה (DRAFT_MODE)</span>
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={draft.routingConfig.autoNormalizeCustomerInquiries !== false}
+                    onChange={(e) =>
+                      updateDraft((p) => ({
+                        ...p,
+                        routingConfig: {
+                          ...p.routingConfig,
+                          autoNormalizeCustomerInquiries: e.target.checked,
+                        },
+                      }))
+                    }
+                    className="h-4 w-4 rounded accent-emerald-600"
+                  />
+                  <span>נרמול הזמנה אוטומטי עם כל פנייה מלקוח והאזנה לקבוצת הזמנות</span>
                 </label>
               </div>
             </section>

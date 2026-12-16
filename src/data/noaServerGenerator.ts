@@ -4217,6 +4217,24 @@ function recordLiveChatMessage(input = {}) {
   }
 
   broadcastChatMessageSse(record);
+  if (process.env.GAS_SYNC_URL) {
+    fetch(process.env.GAS_SYNC_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(4500),
+      body: JSON.stringify({
+        action: 'logNoa',
+        chatId: record.chatId,
+        phoneKey: record.phoneKey,
+        direction: record.direction,
+        text: record.text,
+        senderName: record.senderName || '',
+        timestampMs: record.timestampMs,
+        waMessageId: record.waMessageId || ''
+      })
+    }).catch(() => {});
+  }
   return record;
 }
 
@@ -4319,6 +4337,72 @@ function resolveChatHistoryByIdentifier(rawInput, { limit = 250, sinceMs = 0 } =
     aliases: lookupKeys,
     messages: sorted
   };
+}
+
+function resolveAllChatMessagesList({ limit = 250, sinceMs = 0 } = {}) {
+  const byId = new Map();
+  const seenWaIds = new Set();
+
+  for (const [bucketKey, list] of chatMessagesByKey.entries()) {
+    if (!bucketKey || isTargetBlockedBySafety(bucketKey) || !Array.isArray(list)) continue;
+    for (const msg of list) {
+      if (!msg || !msg.id) continue;
+      if (isTargetBlockedBySafety(msg.chatId || msg.rawChatId || msg.phoneKey)) continue;
+      if (sinceMs > 0 && Number(msg.timestampMs || 0) <= sinceMs) continue;
+      if (msg.waMessageId && seenWaIds.has(msg.waMessageId)) continue;
+      if (msg.waMessageId) seenWaIds.add(msg.waMessageId);
+      byId.set(msg.id, msg);
+    }
+  }
+
+  // השלמה מכרטיסי זיכרון מקומיים אם קיימות שיחות שעדיין לא נרשמו ל-chat_messages_history.json
+  const contacts = listAllLocalContacts(120);
+  const existingSnapshot = Array.from(byId.values());
+  for (const doc of contacts) {
+    if (!doc || !doc.phoneKey || isTargetBlockedBySafety(doc.phoneKey)) continue;
+    const turns = Array.isArray(doc.recent_turns) ? doc.recent_turns : [];
+    const lidJid = extractLidJidFromInputs(doc.rawIdentifiers || []);
+    turns.forEach((turn, idx) => {
+      const turnText = String(turn?.text || '').trim();
+      if (!turnText) return;
+      const parsedMs = Date.parse(String(turn?.timestamp || '')) || (Date.now() - (turns.length - idx) * 1000);
+      if (sinceMs > 0 && parsedMs <= sinceMs) return;
+      const dir = turn.role === 'assistant' ? 'outbound' : 'inbound';
+      const overlaps = existingSnapshot.some((m) =>
+        (m.phoneKey === doc.phoneKey || m.canonicalKey === doc.phoneKey) &&
+        m.direction === dir &&
+        String(m.text || '').trim() === turnText &&
+        Math.abs(Number(m.timestampMs || 0) - parsedMs) < 90000
+      );
+      if (overlaps) return;
+      const memId = \`mem_\${doc.phoneKey}_\${parsedMs}_\${idx}\`;
+      if (!byId.has(memId)) {
+        byId.set(memId, {
+          id: memId,
+          chatId: lidJid || normalizeTargetJidInput(doc.phoneKey) || doc.phoneKey,
+          rawChatId: lidJid || doc.phoneKey,
+          lid: lidJid || undefined,
+          phoneKey: doc.phoneKey,
+          canonicalKey: doc.phoneKey,
+          aliases: doc.rawIdentifiers || [doc.phoneKey],
+          senderName: dir === 'outbound' ? 'נועה AI' : (doc.identity?.displayName || ''),
+          direction: dir,
+          type: 'text',
+          text: turnText,
+          mediaSummary: turn.mediaSummary || undefined,
+          status: dir === 'outbound' ? 'delivered' : 'read',
+          channel: 'local',
+          timestamp: formatShortTimeIl(parsedMs),
+          timestampMs: parsedMs,
+          createdAt: new Date(parsedMs).toISOString()
+        });
+      }
+    });
+  }
+
+  return Array.from(byId.values())
+    .sort((a, b) => Number(a.timestampMs || 0) - Number(b.timestampMs || 0))
+    .slice(-Math.max(1, Math.min(1000, Number(limit || 250))));
 }
 
 function buildLiveChatSummariesAndRecent() {
@@ -4458,6 +4542,18 @@ function broadcastOrderMonitorSSE(monitor) {
   for (const client of Array.from(sseChatClients)) {
     try {
       client.res.write(\`event: order_monitor\\ndata: \${payloadJson}\\n\\n\`, 'utf8');
+    } catch (_) {
+      sseChatClients.delete(client);
+    }
+  }
+}
+
+function broadcastTaskSSE(task) {
+  if (!task || sseChatClients.size === 0) return;
+  const payloadJson = JSON.stringify(task);
+  for (const client of Array.from(sseChatClients)) {
+    try {
+      client.res.write(\`event: task\\ndata: \${payloadJson}\\n\\n\`, 'utf8');
     } catch (_) {
       sseChatClients.delete(client);
     }
@@ -4637,8 +4733,13 @@ function syncOrderMonitorToRamiTask(monitor) {
   const now = nowIL();
   const isDone = monitor.status === 'comax_recorded';
   const unrecCount = (monitor.unrecognizedItems || []).length;
+  const prefix = monitor.exceptionFlag
+    ? '🚨 אישור חריג לוגיסטי'
+    : monitor.triggerSource === 'whatsapp_orders_group'
+      ? '👥 פנייה מקבוצת הזמנות'
+      : '🧾 פניית לקוח לראמי';
   const titleParts = [
-    monitor.exceptionFlag ? '🚨 אישור חריג לוגיסטי' : '🧾 קליטה בקומקס',
+    prefix,
     monitor.customerName || monitor.phoneKey,
     monitor.depositsSummary ? '(בדיקת פיקדונות)' : '',
     unrecCount > 0 ? \`(\${unrecCount} לא מזוהים)\` : '',
@@ -4663,8 +4764,58 @@ function syncOrderMonitorToRamiTask(monitor) {
     noaTasks.unshift(taskObj);
   }
   saveNoaTasks();
+  broadcastTaskSSE(taskObj);
   monitor.linkedTaskId = taskId;
   return taskObj;
+}
+
+const ingestedGroupWaIds = new Set();
+
+function normalizeGroupTitleForMatch(raw = '') {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/["'׳״._-]+/g, ' ')
+    .replace(/\\s+/g, ' ')
+    .trim();
+}
+
+function isCustomerOrdersGroupTarget(chatId, groupName = '') {
+  const cleanId = String(chatId || '').trim();
+  if (!cleanId.includes('@g.us')) return false;
+  const configuredIds = Array.from(new Set([
+    '120363390702096083@g.us',
+    ...csvEnv('CUSTOMER_ORDERS_GROUP_ID', ''),
+    ...String(LIVE_CONFIG.routingConfig?.customerOrdersGroupId || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  ]));
+  if (configuredIds.some((id) => id === cleanId)) {
+    return true;
+  }
+  const targetName = normalizeGroupTitleForMatch(
+    process.env.CUSTOMER_ORDERS_GROUP_NAME ||
+    LIVE_CONFIG.routingConfig?.customerOrdersGroupName ||
+    'הזמנות לקוחות בלבד ח.סבן'
+  );
+  const normChatName = normalizeGroupTitleForMatch(groupName);
+  if (!normChatName) return false;
+  if (targetName && normChatName.includes(targetName)) return true;
+  if (normChatName.includes('הזמנות לקוחות בלבד')) return true;
+  return normChatName.includes('הזמנות') && (normChatName.includes('לקוחות') || normChatName.includes('סבן'));
+}
+
+function shouldNormalizeCustomerInquiryServer(text, effectiveLocation = null, currentStage = 'ROOT') {
+  const clean = String(text || '').trim();
+  if (!clean || clean.length < 2) return false;
+  if (/^[0-4]️⃣?$/.test(clean)) return false;
+  if (isBotMenuOrSystemMessage(clean)) return false;
+  if (/^(?:שלום|היי|אהלן|בוקר\\s*טוב|צהריים\\s*טובים|ערב\\s*טוב|תודה(?:\\s*רבה)?|אוקיי|סבבה|בסדר|מעולה|כן|לא|יום\\s*טוב)[!.,\\s]*$/i.test(clean)) {
+    return false;
+  }
+  if (effectiveLocation?.mapsUrl) return true;
+  if (currentStage === 'NEW_ORDER' || currentStage === 'ASSISTED_ORDER' || currentStage === 'SCHEDULE_DELIVERY') return true;
+  return true;
 }
 
 async function upsertOrderMonitorFromInput({
@@ -4677,12 +4828,32 @@ async function upsertOrderMonitorFromInput({
   unloadingType = '',
   requestedTime = '',
   triggerSource = 'whatsapp',
+  waMessageId = '',
   notifyRamiFlag = true
 } = {}) {
   ensureOrderMonitorsLoaded();
-  const phoneKey = resolveCanonicalKeyFromAliases([rawPhone, rawChatId]) || normalizeContactPhoneKey(rawPhone || rawChatId);
-  if (!phoneKey || isTargetBlockedBySafety(phoneKey) || isTargetBlockedBySafety(rawChatId)) {
+  const cleanPhoneInput = String(rawPhone || '').includes('@g.us') ? '' : String(rawPhone || '').trim();
+  const cleanChatInput = String(rawChatId || '').includes('@g.us') ? '' : String(rawChatId || '').trim();
+  const phoneKey =
+    resolveCanonicalKeyFromAliases([cleanPhoneInput, cleanChatInput]) ||
+    normalizeContactPhoneKey(cleanPhoneInput || cleanChatInput);
+  if (!phoneKey || isTargetBlockedBySafety(phoneKey) || isTargetBlockedBySafety(cleanChatInput)) {
     return null;
+  }
+
+  const cleanWaId = String(waMessageId || '').trim();
+  const normReqText = String(rawRequestText || '').trim();
+  if (cleanWaId) {
+    const existingByWaId = orderMonitorsStore.find((m) => m.waMessageId && m.waMessageId === cleanWaId);
+    if (existingByWaId) return existingByWaId;
+  }
+  const recentDup = orderMonitorsStore.find((m) =>
+    m.phoneKey === phoneKey &&
+    String(m.rawRequestText || '').trim() === normReqText &&
+    Math.abs(Date.now() - Number(m.createdAtMs || 0)) < 120000
+  );
+  if (recentDup) {
+    return recentDup;
   }
 
   let contactDoc = readContactMemoryDisk(phoneKey);
@@ -4714,9 +4885,9 @@ async function upsertOrderMonitorFromInput({
     id: \`ord_\${nowMs.toString(36)}_\${nodeCrypto.randomBytes(2).toString('hex')}\`,
     phoneKey,
     contactPhoneKey: phoneKey,
-    rawPhone: String(rawPhone || rawChatId || phoneKey),
+    rawPhone: cleanPhoneInput || cleanChatInput || phoneKey,
     canonicalKey: phoneKey,
-    rawChatId: String(rawChatId || rawPhone || phoneKey),
+    rawChatId: cleanChatInput || cleanPhoneInput || phoneKey,
     customerName: resolvedName || phoneKey,
     contactName: resolvedName || phoneKey,
     customerNo: resolvedCustomerNo,
@@ -4738,7 +4909,8 @@ async function upsertOrderMonitorFromInput({
     unrecognizedItems,
     comaxOrderNumber: '',
     inHistory: false,
-    inquiryOpened: exceptionInfo.hasException,
+    inquiryOpened: exceptionInfo.hasException || triggerSource === 'whatsapp_orders_group' || triggerSource === 'whatsapp_customer_inquiry',
+    waMessageId: cleanWaId || undefined,
     triggerSource,
     sourceChannel: triggerSource === 'ui_ingest' ? 'manual' : 'whatsapp',
     localTimestamp: formatIsraelTimestampFull(nowMs),
@@ -4754,19 +4926,62 @@ async function upsertOrderMonitorFromInput({
   saveOrderMonitorsStore();
   broadcastOrderMonitorSSE(monitor);
 
-  if (contactDoc) {
-    recordContactTurn(contactDoc, {
-      role: 'user',
-      text: '',
-      stage: initialStatus === 'pending_rami_approval' ? 'RAMI_APPROVAL_WAIT' : 'COMAX_READY',
-      intent: 'ORDER_MONITORED',
-      businessPatch: {
-        customerNo: resolvedCustomerNo || contactDoc.business_context?.customerNo || '',
-        companyName: resolvedName || contactDoc.business_context?.companyName || '',
-        openOrdersSummary: \`[\${monitor.localTimestamp}] \${getOrderMonitorStatusLabelServer(monitor.status)}: \${String(rawRequestText || '').slice(0, 220)}\`,
-        lastOrderAt: nowIso
-      }
+  // שמירה / עדכון אוטומטי של הלקוח במאגר הלקוחות (דיסק + ענן) בכל פנייה
+  const safeIdentifiers = Array.from(new Set([
+    phoneKey,
+    cleanPhoneInput,
+    cleanChatInput
+  ].filter((v) => v && !String(v).includes('@g.us'))));
+  if (!contactDoc) {
+    contactDoc = createEmptyContactMemory(phoneKey, safeIdentifiers);
+    contactDoc.identity.role = 'business';
+    contactDoc.identity.displayName = resolvedName || phoneKey;
+    console.log(\`👤 [מאגר לקוחות] נשמר לקוח חדש במאגר: \${contactDoc.identity.displayName} (\${phoneKey})\`);
+  } else {
+    contactDoc.rawIdentifiers = Array.from(new Set([...(contactDoc.rawIdentifiers || []), ...safeIdentifiers])).slice(0, 25);
+    if (resolvedName && (!contactDoc.identity?.displayName || contactDoc.identity.displayName === phoneKey)) {
+      contactDoc.identity.displayName = resolvedName;
+    }
+    if (!contactDoc.identity?.role || contactDoc.identity.role === 'unknown') {
+      contactDoc.identity.role = 'business';
+    }
+  }
+
+  recordContactTurn(contactDoc, {
+    role: 'user',
+    text: triggerSource === 'whatsapp_orders_group' ? normReqText : '',
+    mediaSummary: triggerSource === 'whatsapp_orders_group' ? 'פנייה מקבוצת הזמנות לקוחות בלבד ח.סבן' : '',
+    stage: initialStatus === 'pending_rami_approval' ? 'RAMI_APPROVAL_WAIT' : 'COMAX_READY',
+    intent: triggerSource === 'whatsapp_orders_group' ? 'GROUP_CUSTOMER_INQUIRY' : 'ORDER_MONITORED',
+    businessPatch: {
+      customerNo: resolvedCustomerNo || contactDoc.business_context?.customerNo || '',
+      companyName: resolvedName || contactDoc.business_context?.companyName || '',
+      sites: address ? [address] : [],
+      defaultUnloading: unloadingType || contactDoc.business_context?.defaultUnloading || '',
+      openOrdersSummary: \`[\${monitor.localTimestamp}] \${getOrderMonitorStatusLabelServer(monitor.status)}: \${String(rawRequestText || '').slice(0, 220)}\`,
+      lastOrderAt: nowIso
+    },
+    syncCloud: true
+  });
+
+  // תיעוד הפנייה במאגר הפניות החיות של הסוכנת (agentState.customerInquiries)
+  if (!Array.isArray(agentState.customerInquiries)) {
+    agentState.customerInquiries = [];
+  }
+  const inqId = \`inq_\${monitor.id}\`;
+  if (!agentState.customerInquiries.some((x) => x.id === inqId)) {
+    agentState.customerInquiries.unshift({
+      id: inqId,
+      phone: phoneKey,
+      phoneKey,
+      contactName: resolvedName || phoneKey,
+      scope: 'business',
+      summary: String(rawRequestText || '').slice(0, 500),
+      status: 'handed_off',
+      timestamp: nowIso
     });
+    agentState.customerInquiries = agentState.customerInquiries.slice(0, 150);
+    saveAgentState();
   }
 
   if (notifyRamiFlag && !agentState.allMuted) {
@@ -4775,7 +4990,9 @@ async function upsertOrderMonitorFromInput({
     sendOneSignalPushToRami({
       title: monitor.exceptionFlag
         ? \`🚨 חריג לוגיסטי ממתין לאישור · \${monitor.customerName}\`
-        : \`📦 ניטור הזמנה לקומקס · \${monitor.customerName}\`,
+        : triggerSource === 'whatsapp_orders_group'
+          ? \`👥 פנייה מקבוצת הזמנות · \${monitor.customerName}\`
+          : \`📦 משימת פניית לקוח לראמי · \${monitor.customerName}\`,
       message: [
         monitor.exceptionReason || \`\${verifiedItems.length} מזוהים · \${unrecognizedItems.length} לבדיקה\`,
         monitor.depositsSummary || '',
@@ -6349,6 +6566,7 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
         rawRequestText: text,
         address: effectiveLocation?.label || effectiveLocation?.mapsUrl || (contactDoc?.business_context?.sites || [])[0] || '',
         triggerSource: 'whatsapp_logistics_exception',
+        waMessageId: msg?.id?._serialized || '',
         notifyRamiFlag: !isSimulatedChameleon
       }).catch(() => null);
 
@@ -6367,6 +6585,25 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
       await sendAsNoa(msg.from, ackLines, msg);
       commitTurn(ackLines, 'RAMI_APPROVAL_WAIT', 'ORDER_EXCEPTION_MONITOR');
       return;
+    }
+
+    // נרמול הזמנה, פתיחת משימה לראמי ושמירת לקוח במאגר עם כל פנייה עסקית מלקוח
+    if (
+      LIVE_CONFIG.routingConfig?.autoNormalizeCustomerInquiries !== false &&
+      shouldNormalizeCustomerInquiryServer(text, effectiveLocation, currentStage)
+    ) {
+      await upsertOrderMonitorFromInput({
+        rawPhone: phone,
+        rawChatId: msg.from,
+        customerName: contactDoc?.identity?.displayName || profile?.customerName || profile?.firstName || '',
+        customerNo: profile?.customerNo || contactDoc?.business_context?.customerNo || '',
+        rawRequestText: text,
+        address: effectiveLocation?.label || effectiveLocation?.mapsUrl || (contactDoc?.business_context?.sites || [])[0] || '',
+        unloadingType: contactDoc?.business_context?.defaultUnloading || '',
+        triggerSource: 'whatsapp_customer_inquiry',
+        waMessageId: msg?.id?._serialized || '',
+        notifyRamiFlag: !isSimulatedChameleon
+      }).catch(() => null);
     }
 
     const prodCmd = text.match(/^(?:מוצר|מילון\\s*לוגסטי|פרטי\\s*מוצר|כרטיס\\s*מוצר)\\s+(.+)$/i);
@@ -6931,18 +7168,30 @@ let latestQrDataUrl = '';
 let isNoaReady = false;
 let clientNoa = null;
 
-app.get('/health', (_req, res) => {
+function buildHealthPayload() {
   const { tools } = getBrainToolsRegistry();
-  res.json({
+  let totalMessagesCount = 0;
+  for (const list of chatMessagesByKey.values()) {
+    totalMessagesCount += Array.isArray(list) ? list.length : 0;
+  }
+  return {
     ok: true,
     service: 'noa-server-v2_3_2',
     configVersion: LIVE_CONFIG.version,
     isNoaReady,
+    whatsappConnected: isNoaReady,
     allMuted: Boolean(agentState.allMuted),
     commandMode: agentState.commandMode,
     brainProvider: activeBrainProvider(),
     brainModel: LIVE_CONFIG.brainModel,
     brainAvailable: brainAvailable(),
+    messagesCount: totalMessagesCount,
+    chatsCount: chatMessagesByKey.size,
+    orderMonitorsCount: listOrderMonitors(250).length,
+    customerOrdersGroup: {
+      name: process.env.CUSTOMER_ORDERS_GROUP_NAME || LIVE_CONFIG.routingConfig?.customerOrdersGroupName || 'הזמנות לקוחות בלבד ח.סבן',
+      id: process.env.CUSTOMER_ORDERS_GROUP_ID || LIVE_CONFIG.routingConfig?.customerOrdersGroupId || '120363390702096083@g.us'
+    },
     oneSignal: {
       configured: Boolean(ONESIGNAL_REST_API_KEY),
       appId: ONESIGNAL_APP_ID,
@@ -6966,7 +7215,15 @@ app.get('/health', (_req, res) => {
     geminiKeysCount: RAW_GEMINI_KEYS.length,
     gasEndpoint: gasConnectorInfo.gasExecUrl,
     workerEndpoint: gasConnectorInfo.workerProxyUrl
-  });
+  };
+}
+
+app.get('/health', (_req, res) => {
+  res.json(buildHealthPayload());
+});
+
+app.get('/api/health', (_req, res) => {
+  res.json(buildHealthPayload());
 });
 
 app.get('/api/contacts', (req, res) => {
@@ -7252,6 +7509,37 @@ app.post('/api/order-monitors/:id/inquiry', (req, res) => {
   return res.json({ ok: true, monitor: updated });
 });
 
+app.get('/api/messages', (req, res) => {
+  const rawChatId = String(req.query?.chatId || req.query?.lid || req.query?.phoneKey || req.query?.phone || '').trim();
+  const limit = Math.min(1000, Math.max(1, Number(req.query?.limit || 250)));
+  const sinceMs = Number(req.query?.sinceMs || 0) || 0;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  if (rawChatId) {
+    if (isTargetBlockedBySafety(rawChatId)) {
+      return res.status(403).json({ ok: false, error: 'blocked_by_safety_policy' });
+    }
+    const result = resolveChatHistoryByIdentifier(rawChatId, { limit, sinceMs });
+    return res.json({
+      ok: true,
+      chatId: result.chatId,
+      phoneKey: result.phoneKey,
+      canonicalKey: result.canonicalKey,
+      lid: result.lid,
+      aliases: result.aliases,
+      count: result.messages.length,
+      messages: result.messages
+    });
+  }
+  const messages = resolveAllChatMessagesList({ limit, sinceMs });
+  const { chatSummaries } = buildLiveChatSummariesAndRecent();
+  return res.json({
+    ok: true,
+    count: messages.length,
+    messages,
+    chatSummaries
+  });
+});
+
 app.get('/api/messages/history', (req, res) => {
   const rawChatId = String(req.query?.chatId || req.query?.lid || req.query?.phoneKey || req.query?.phone || '').trim();
   if (!rawChatId) {
@@ -7393,6 +7681,7 @@ app.post('/api/tasks', async (req, res) => {
       noaTasks.unshift(task);
     }
     saveNoaTasks();
+    broadcastTaskSSE(task);
 
     const isActivation = existingIdx < 0 || (prevStatus === 'done' && task.status === 'active');
     const skipNotify = Boolean(body.skipNotify);
@@ -7834,6 +8123,87 @@ function initWhatsAppClients() {
     console.error('❌ אימות WhatsApp נכשל:', msg);
   });
 
+  async function maybeIngestCustomerOrdersGroupMessage(msg) {
+    try {
+      if (!msg) return false;
+      const rawFrom = String(msg.from || '').trim();
+      const rawTo = String(msg.to || '').trim();
+      const groupId = rawFrom.includes('@g.us') ? rawFrom : (rawTo.includes('@g.us') ? rawTo : '');
+      if (!groupId) return false;
+      const waId = String(msg?.id?._serialized || '').trim();
+      if (waId && ingestedGroupWaIds.has(waId)) return false;
+
+      const bodyStr = String(msg.body || msg.caption || '').trim();
+      const hasLoc = Boolean(msg.location && msg.location.latitude != null);
+      if (!bodyStr && !hasLoc && !msg.hasMedia) return false;
+      if (bodyStr && (isBotMenuOrSystemMessage(bodyStr) || /כרטיס הזמנה חדש לסידור|ניטור הזמנה ח\\. סבן|אושר על ידי רמי|מספר הזמנת קומקס/.test(bodyStr))) {
+        return false;
+      }
+
+      const chatObj = await msg.getChat().catch(() => null);
+      const groupName = String(chatObj?.name || '').trim();
+      if (!isCustomerOrdersGroupTarget(groupId, groupName)) {
+        return false;
+      }
+
+      if (waId) {
+        ingestedGroupWaIds.add(waId);
+        if (ingestedGroupWaIds.size > 1500) {
+          const firstKey = ingestedGroupWaIds.values().next().value;
+          if (firstKey) ingestedGroupWaIds.delete(firstKey);
+        }
+      }
+
+      const locInfo = hasLoc ? parse_shared_location(msg) : null;
+      const phoneInText = bodyStr.match(/(?:\\+?972[-\\s]?|0)5\\d[-\\s]?\\d{3}[-\\s]?\\d{4}/)?.[0] || '';
+      const authorContact = await msg.getContact().catch(() => null);
+      const authorRaw = String(msg.author || msg?._data?.author || msg?._data?.participant || authorContact?.id?._serialized || '').trim();
+      if (isHarelBlocked(authorRaw) || isHarelBlocked(phoneInText)) {
+        return false;
+      }
+
+      const candidatePhone = phoneInText || authorContact?.number || authorRaw || groupId;
+      const nameFromTextMatch = bodyStr.match(/(?:לקוח|שם)\\s*[:\\-]\\s*([^\\n,]+)/i);
+      const customerName = String(
+        (nameFromTextMatch && nameFromTextMatch[1]) ||
+        authorContact?.pushname ||
+        authorContact?.name ||
+        msg?._data?.notifyName ||
+        groupName ||
+        'הזמנה מקבוצת לקוחות'
+      ).trim().slice(0, 120);
+
+      const addressFromTextMatch = bodyStr.match(/(?:כתובת|אתר|יעד)\\s*[:\\-]\\s*([^\\n]+)/i);
+      const address = String(
+        locInfo?.mapsUrl ||
+        locInfo?.summary ||
+        (addressFromTextMatch && addressFromTextMatch[1]) ||
+        ''
+      ).trim();
+
+      const fullReqText = [
+        bodyStr || (msg.hasMedia ? \`[הודעת \${msg.type || 'מדיה'} מקבוצת הזמנות לקוחות בלבד ח.סבן]\` : ''),
+        locInfo ? \`מיקום: \${locInfo.summary}\` : ''
+      ].filter(Boolean).join('\\n');
+      console.log(\`📦 [האזנה לקבוצת הזמנות "\${groupName || groupId}"] פותח משימה לראמי ושומר לקוח במאגר: \${customerName} (\${candidatePhone}) — ללא מענה בקבוצה\`);
+
+      await upsertOrderMonitorFromInput({
+        rawPhone: candidatePhone,
+        rawChatId: authorRaw || candidatePhone,
+        customerName,
+        rawRequestText: fullReqText,
+        address,
+        triggerSource: 'whatsapp_orders_group',
+        waMessageId: waId,
+        notifyRamiFlag: true
+      }).catch(() => null);
+      return true;
+    } catch (err) {
+      console.warn('⚠️ [CustomerOrdersGroup] כשל בקליטת הודעה מקבוצת הזמנות:', err?.message || err);
+      return false;
+    }
+  }
+
   clientNoa.on('message', async (msg) => {
     try {
       if (!msg) return;
@@ -7841,9 +8211,13 @@ function initWhatsAppClients() {
       if (
         fromStr.endsWith('@newsletter') ||
         fromStr.endsWith('@broadcast') ||
-        fromStr.includes('@g.us') ||
         IGNORED_WA_MSG_TYPES.has(String(msg.type || ''))
       ) {
+        return;
+      }
+      if (fromStr.includes('@g.us')) {
+        // האזנה פסיבית בלבד לקבוצת הזמנות מלקוחות ח.סבן (ללא שליחת מענה לקבוצה); כל שאר הקבוצות חסומות הרמטית
+        await maybeIngestCustomerOrdersGroupMessage(msg);
         return;
       }
       const bodyStr = String(msg.body || '').trim();
@@ -7909,13 +8283,17 @@ function initWhatsAppClients() {
   // תיעוד סביל בזמן אמת של הודעות יוצאות שנשלחו ישירות מהמכשיר של ראמי (ללא כפילויות וללא לולאות בוט)
   clientNoa.on('message_create', (msg) => {
     try {
-      if (!msg || !msg.fromMe) return;
+      if (!msg) return;
       const peerStr = String(msg.to || msg.from || '');
+      if (peerStr.includes('@g.us')) {
+        void maybeIngestCustomerOrdersGroupMessage(msg);
+        return;
+      }
+      if (!msg.fromMe) return;
       if (
         !peerStr ||
         peerStr.endsWith('@newsletter') ||
         peerStr.endsWith('@broadcast') ||
-        peerStr.includes('@g.us') ||
         IGNORED_WA_MSG_TYPES.has(String(msg.type || '')) ||
         isTargetBlockedBySafety(peerStr)
       ) {

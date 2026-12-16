@@ -12,7 +12,7 @@ import {
 } from 'firebase/firestore';
 import {OperationType, db, handleFirestoreError} from '../firebase';
 import {sanitizeFirestorePayload} from './firestoreSanitizer';
-import {NoaMediaItem, NoaMenuConfig, NoaRoutingConfig} from '../types/noaServer';
+import {NoaMediaItem, NoaMenuConfig, NoaRoutingConfig, NoaTaskItem} from '../types/noaServer';
 import {
   BridgeChatMessage,
   BridgeChatSummary,
@@ -767,7 +767,10 @@ export const BRIDGE_URL_STORAGE_KEY = 'noa_bridge_url';
 export function normalizeBridgeUrlInput(raw?: string): string {
   let cleaned = String(raw || '').trim();
   if (!cleaned) return '';
-  cleaned = cleaned.replace(/\/(api\/send|api\/live-snapshot|api\/contacts|health)\/?$/i, '');
+  cleaned = cleaned.replace(
+    /\/(api\/send|api\/live-snapshot|api\/messages(?:\/(?:history|stream))?|api\/contacts|api\/order-monitors|api\/health|health)(?:\?.*)?\/?$/i,
+    '',
+  );
   cleaned = cleaned.replace(/\/+$/, '');
   if (!/^https?:\/\//i.test(cleaned)) {
     const isLocal = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?$/i.test(cleaned);
@@ -937,103 +940,35 @@ export async function fetchLocalBridgeSnapshot(
         .filter((s) => (s.phoneKey || s.chatId) && !isGroupIdentifier(s.chatId));
 
       const rawRecentMessages = Array.isArray(data.recentMessages) ? data.recentMessages : [];
-      const recentMessages: BridgeChatMessage[] = rawRecentMessages
+      let recentMessages: BridgeChatMessage[] = rawRecentMessages
         .map((m) => normalizeBridgeChatMessage(m))
         .filter((m): m is BridgeChatMessage => Boolean(m));
 
+      if (recentMessages.length === 0) {
+        const msgFallbackRes = await fetch(`${trimmed}/api/messages?limit=200`, {
+          signal: controller.signal,
+          headers: reqHeaders,
+          cache: 'no-store',
+        }).catch(() => null);
+        if (msgFallbackRes && msgFallbackRes.ok) {
+          const msgJson = (await msgFallbackRes.json().catch(() => ({}))) as {messages?: unknown[]};
+          if (Array.isArray(msgJson.messages)) {
+            recentMessages = msgJson.messages
+              .map((m) => normalizeBridgeChatMessage(m))
+              .filter((m): m is BridgeChatMessage => Boolean(m));
+          }
+        }
+      }
+
       const rawOrderMonitors = Array.isArray(data.orderMonitors) ? data.orderMonitors : [];
       const orderMonitors: OrderMonitorDoc[] = rawOrderMonitors
-        .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object'))
-        .map((o, idx) => {
-          const phoneKey = normalizePhoneKey(String(o.contactPhoneKey || o.rawPhone || '')) || String(o.contactPhoneKey || 'unknown');
-          const statusVal = String(o.status || 'pending_rami_approval');
-          const status: OrderMonitorStatus =
-            statusVal === 'approved_for_comax' ||
-            statusVal === 'comax_recorded' ||
-            statusVal === 'rejected'
-              ? statusVal
-              : 'pending_rami_approval';
-          const excVal = String(o.exceptionType || 'none');
-          const exceptionType: OrderExceptionType =
-            excVal === 'container_swap' ||
-            excVal === 'unrecognized_items' ||
-            excVal === 'deposit_check' ||
-            excVal === 'special_logistics'
-              ? excVal
-              : 'none';
-          const verifiedItems: OrderVerifiedItem[] = Array.isArray(o.verifiedItems)
-            ? o.verifiedItems
-                .filter((v): v is Record<string, unknown> => Boolean(v && typeof v === 'object'))
-                .slice(0, 50)
-                .map((v, vIdx) => ({
-                  id: String(v.id || `v_${idx}_${vIdx}`),
-                  sku: String(v.sku || ''),
-                  name: String(v.name || ''),
-                  quantity: Math.max(0, Number(v.quantity || 1)),
-                  unit: String(v.unit || 'יחידה'),
-                  rawText: String(v.rawText || ''),
-                  source:
-                    v.source === 'logistics_dictionary' ||
-                    v.source === 'delivery_sheet' ||
-                    v.source === 'manual_match'
-                      ? v.source
-                      : 'catalog',
-                  depositNote: v.depositNote ? String(v.depositNote) : undefined,
-                }))
-            : [];
-          const unrecognizedItems: OrderUnrecognizedItem[] = Array.isArray(o.unrecognizedItems)
-            ? o.unrecognizedItems
-                .filter((u): u is Record<string, unknown> => Boolean(u && typeof u === 'object'))
-                .slice(0, 50)
-                .map((u, uIdx) => ({
-                  id: String(u.id || `u_${idx}_${uIdx}`),
-                  rawText: String(u.rawText || ''),
-                  requestedQty: Math.max(0, Number(u.requestedQty || 1)),
-                  requestedUnit: String(u.requestedUnit || 'יחידה'),
-                  status: u.status === 'matched' ? 'matched' : 'unrecognized',
-                  statusLabel: String(
-                    u.statusLabel || (u.status === 'matched' ? 'שויך למק״ט' : 'לא מזוהה / לבדיקה'),
-                  ),
-                  assignedSku: String(u.assignedSku || ''),
-                  assignedName: String(u.assignedName || ''),
-                  matchedAtIL: u.matchedAtIL ? String(u.matchedAtIL) : undefined,
-                }))
-            : [];
-          return {
-            id: String(o.id || `bridge_om_${idx}`),
-            ownerId: 'bridge',
-            contactPhoneKey: phoneKey,
-            rawPhone: String(o.rawPhone || formatDisplayPhone(phoneKey)),
-            customerNo: String(o.customerNo || ''),
-            contactName: String(o.contactName || formatDisplayPhone(phoneKey) || 'לקוח'),
-            exceptionType,
-            exceptionReason: String(o.exceptionReason || ''),
-            status,
-            comaxOrderNumber: String(o.comaxOrderNumber || ''),
-            rawRequestText: String(o.rawRequestText || ''),
-            verifiedItems,
-            unrecognizedItems,
-            openDepositsSummary: String(o.openDepositsSummary || ''),
-            targetSite: String(o.targetSite || ''),
-            unloadingType: String(o.unloadingType || ''),
-            requestedTime: String(o.requestedTime || ''),
-            localTimeIL: String(o.localTimeIL || ''),
-            approvedAtIL: String(o.approvedAtIL || ''),
-            comaxRecordedAtIL: String(o.comaxRecordedAtIL || ''),
-            inHistory: Boolean(o.inHistory),
-            inquiryOpened: Boolean(o.inquiryOpened),
-            sourceChannel:
-              o.sourceChannel === 'whatsapp' ||
-              o.sourceChannel === 'simulator' ||
-              o.sourceChannel === 'manual'
-                ? o.sourceChannel
-                : 'bridge',
-            notes: String(o.notes || ''),
-            createdAtMs: Number(o.createdAtMs || toMillis(o.createdAt) || Date.now()),
-            updatedAtMs: Number(o.updatedAtMs || toMillis(o.updatedAt) || Date.now()),
-            source: 'bridge',
-          };
-        });
+        .map((o, idx) => normalizeBridgeOrderMonitor(o, idx))
+        .filter((o): o is OrderMonitorDoc => Boolean(o));
+
+      const rawTasks = Array.isArray(data.tasks) ? data.tasks : [];
+      const tasks: NoaTaskItem[] = rawTasks
+        .map((t, idx) => normalizeBridgeTaskItem(t, idx))
+        .filter((t): t is NoaTaskItem => Boolean(t));
 
       return {
         reachable: true,
@@ -1047,25 +982,40 @@ export async function fetchLocalBridgeSnapshot(
           data.chatMutes && typeof data.chatMutes === 'object'
             ? (data.chatMutes as Record<string, boolean>)
             : {},
-        chatSummaries,
+        chatSummaries: chatSummaries.length > 0 ? chatSummaries : buildChatSummariesFromMessages(recentMessages),
         recentMessages,
         orderMonitors,
+        tasks,
       };
     }
 
-    // Fallback to older noa_server_2.mjs versions that only expose /health + /api/contacts
-    const [healthRes, contactsRes] = await Promise.all([
-      fetch(`${trimmed}/health`, {signal: controller.signal, headers: reqHeaders}),
-      fetch(`${trimmed}/api/contacts?limit=80`, {signal: controller.signal, headers: reqHeaders}),
+    // Fallback: probe /api/health (or /health) + /api/messages + /api/contacts + /api/order-monitors + /api/tasks
+    const [apiHealthRes, legacyHealthRes, contactsRes, messagesRes, monitorsRes, tasksRes] = await Promise.all([
+      fetch(`${trimmed}/api/health`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
+      fetch(`${trimmed}/health`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
+      fetch(`${trimmed}/api/contacts?limit=80`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
+      fetch(`${trimmed}/api/messages?limit=250`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
+      fetch(`${trimmed}/api/order-monitors?limit=80`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
+      fetch(`${trimmed}/api/tasks`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
     ]);
 
-    if (!healthRes.ok) {
-      throw new Error(`HTTP ${healthRes.status}`);
+    const healthRes =
+      apiHealthRes && apiHealthRes.ok
+        ? apiHealthRes
+        : legacyHealthRes && legacyHealthRes.ok
+          ? legacyHealthRes
+          : null;
+
+    if (!healthRes && !(messagesRes && messagesRes.ok)) {
+      const statusCode = apiHealthRes?.status || legacyHealthRes?.status || 503;
+      throw new Error(`HTTP ${statusCode}`);
     }
-    const healthJson = (await healthRes.json()) as Record<string, unknown>;
+    const healthJson = healthRes
+      ? ((await healthRes.json().catch(() => ({}))) as Record<string, unknown>)
+      : {};
     let contacts: WhatsappContactMemory[] = [];
-    if (contactsRes.ok) {
-      const cJson = (await contactsRes.json()) as Record<string, unknown>;
+    if (contactsRes && contactsRes.ok) {
+      const cJson = (await contactsRes.json().catch(() => ({}))) as Record<string, unknown>;
       const list = Array.isArray(cJson.contacts) ? cJson.contacts : [];
       contacts = list
         .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
@@ -1073,15 +1023,77 @@ export async function fetchLocalBridgeSnapshot(
         .filter((c) => c.phoneKey && !isGroupIdentifier(c.phoneKey));
     }
 
+    let recentMessages: BridgeChatMessage[] = [];
+    let chatSummaries: BridgeChatSummary[] = [];
+    if (messagesRes && messagesRes.ok) {
+      const mJson = (await messagesRes.json().catch(() => ({}))) as {
+        messages?: unknown[];
+        chatSummaries?: unknown[];
+      };
+      const rawMsgs = Array.isArray(mJson.messages) ? mJson.messages : [];
+      recentMessages = rawMsgs
+        .map((m) => normalizeBridgeChatMessage(m))
+        .filter((m): m is BridgeChatMessage => Boolean(m));
+      if (Array.isArray(mJson.chatSummaries)) {
+        chatSummaries = mJson.chatSummaries
+          .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+          .map((s): BridgeChatSummary => {
+            const phoneKey = normalizePhoneKey(String(s.phoneKey || s.canonicalKey || s.chatId || s.key || ''));
+            return {
+              key: phoneKey || String(s.key || ''),
+              phoneKey: phoneKey || String(s.phoneKey || ''),
+              canonicalKey: String(s.canonicalKey || phoneKey || ''),
+              chatId: String(s.chatId || toWhatsAppChatJid(phoneKey)),
+              rawChatId: s.rawChatId ? String(s.rawChatId) : undefined,
+              lid: s.lid ? String(s.lid) : undefined,
+              displayName: s.displayName ? String(s.displayName) : undefined,
+              lastMessagePreview: String(s.lastMessagePreview || ''),
+              lastDirection: s.lastDirection === 'outbound' ? 'outbound' : 'inbound',
+              lastTimestamp: String(s.lastTimestamp || ''),
+              lastTimestampMs: Number(s.lastTimestampMs || 0),
+              messageCount: Number(s.messageCount || 0),
+            };
+          })
+          .filter((s) => (s.phoneKey || s.chatId) && !isGroupIdentifier(s.chatId));
+      }
+    }
+    if (chatSummaries.length === 0 && recentMessages.length > 0) {
+      chatSummaries = buildChatSummariesFromMessages(recentMessages);
+    }
+
+    let orderMonitors: OrderMonitorDoc[] = [];
+    if (monitorsRes && monitorsRes.ok) {
+      const monJson = (await monitorsRes.json().catch(() => ({}))) as {monitors?: unknown[]};
+      if (Array.isArray(monJson.monitors)) {
+        orderMonitors = monJson.monitors
+          .map((o, idx) => normalizeBridgeOrderMonitor(o, idx))
+          .filter((o): o is OrderMonitorDoc => Boolean(o));
+      }
+    }
+
+    let tasks: NoaTaskItem[] = [];
+    if (tasksRes && tasksRes.ok) {
+      const tJson = (await tasksRes.json().catch(() => ({}))) as {tasks?: unknown[]};
+      if (Array.isArray(tJson.tasks)) {
+        tasks = tJson.tasks
+          .map((t, idx) => normalizeBridgeTaskItem(t, idx))
+          .filter((t): t is NoaTaskItem => Boolean(t));
+      }
+    }
+
     return {
       reachable: true,
       checkedAt,
-      isNoaReady: Boolean(healthJson.isNoaReady),
+      isNoaReady: Boolean(healthJson.isNoaReady ?? healthJson.whatsappConnected ?? true),
       allMuted: Boolean(healthJson.allMuted),
       commandMode: String(healthJson.commandMode || 'scheduled'),
       contacts,
       inquiries: [],
       chatMutes: {},
+      chatSummaries,
+      recentMessages,
+      orderMonitors,
+      tasks,
     };
   } catch (err) {
     const isTimeout = err instanceof Error && err.name === 'AbortError';
@@ -1179,6 +1191,199 @@ function normalizeBridgeChatMessage(raw: unknown): BridgeChatMessage | null {
   };
 }
 
+function normalizeBridgeTaskItem(raw: unknown, idx = 0): NoaTaskItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const t = raw as Record<string, unknown>;
+  const id = String(t.id || '').trim() || `bridge_task_${idx}`;
+  const title = String(t.title || '').trim();
+  if (!title) return null;
+  return {
+    id,
+    kind: t.kind === 'private' ? 'private' : 'work',
+    title,
+    dueDate: t.dueDate ? String(t.dueDate) : undefined,
+    dow: typeof t.dow === 'number' ? t.dow : null,
+    dueTime: t.dueTime ? String(t.dueTime) : undefined,
+    place: t.place ? String(t.place) : undefined,
+    leadMin: Number.isFinite(Number(t.leadMin)) ? Number(t.leadMin) : 15,
+    status: t.status === 'done' ? 'done' : 'active',
+  };
+}
+
+export function normalizeBridgeOrderMonitor(
+  raw: unknown,
+  idx = 0,
+): OrderMonitorDoc | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const phoneKey =
+    normalizePhoneKey(String(o.contactPhoneKey || o.rawPhone || '')) ||
+    String(o.contactPhoneKey || 'unknown');
+  const statusVal = String(o.status || 'pending_rami_approval');
+  const status: OrderMonitorStatus =
+    statusVal === 'approved_for_comax' ||
+    statusVal === 'comax_recorded' ||
+    statusVal === 'rejected'
+      ? statusVal
+      : 'pending_rami_approval';
+  const excVal = String(o.exceptionType || 'none');
+  const exceptionType: OrderExceptionType =
+    excVal === 'container_swap' ||
+    excVal === 'unrecognized_items' ||
+    excVal === 'deposit_check' ||
+    excVal === 'special_logistics'
+      ? excVal
+      : 'none';
+  const verifiedItems: OrderVerifiedItem[] = Array.isArray(o.verifiedItems)
+    ? o.verifiedItems
+        .filter((v): v is Record<string, unknown> => Boolean(v && typeof v === 'object'))
+        .slice(0, 50)
+        .map((v, vIdx) => ({
+          id: String(v.id || `v_${idx}_${vIdx}`),
+          sku: String(v.sku || ''),
+          name: String(v.name || ''),
+          quantity: Math.max(0, Number(v.quantity || 1)),
+          unit: String(v.unit || 'יחידה'),
+          rawText: String(v.rawText || ''),
+          source:
+            v.source === 'logistics_dictionary' ||
+            v.source === 'delivery_sheet' ||
+            v.source === 'manual_match'
+              ? v.source
+              : 'catalog',
+          depositNote: v.depositNote ? String(v.depositNote) : undefined,
+        }))
+    : [];
+  const unrecognizedItems: OrderUnrecognizedItem[] = Array.isArray(o.unrecognizedItems)
+    ? o.unrecognizedItems
+        .filter((u): u is Record<string, unknown> => Boolean(u && typeof u === 'object'))
+        .slice(0, 50)
+        .map((u, uIdx) => ({
+          id: String(u.id || `u_${idx}_${uIdx}`),
+          rawText: String(u.rawText || ''),
+          requestedQty: Math.max(0, Number(u.requestedQty || 1)),
+          requestedUnit: String(u.requestedUnit || 'יחידה'),
+          status: u.status === 'matched' ? 'matched' : 'unrecognized',
+          statusLabel: String(
+            u.statusLabel || (u.status === 'matched' ? 'שויך למק״ט' : 'לא מזוהה / לבדיקה'),
+          ),
+          assignedSku: String(u.assignedSku || ''),
+          assignedName: String(u.assignedName || ''),
+          matchedAtIL: u.matchedAtIL ? String(u.matchedAtIL) : undefined,
+        }))
+    : [];
+  return {
+    id: String(o.id || `bridge_om_${idx}`),
+    ownerId: 'bridge',
+    contactPhoneKey: phoneKey,
+    rawPhone: String(o.rawPhone || formatDisplayPhone(phoneKey)),
+    customerNo: String(o.customerNo || ''),
+    contactName: String(o.contactName || formatDisplayPhone(phoneKey) || 'לקוח'),
+    exceptionType,
+    exceptionReason: String(o.exceptionReason || ''),
+    status,
+    comaxOrderNumber: String(o.comaxOrderNumber || ''),
+    rawRequestText: String(o.rawRequestText || ''),
+    verifiedItems,
+    unrecognizedItems,
+    openDepositsSummary: String(o.openDepositsSummary || o.depositsSummary || ''),
+    targetSite: String(o.targetSite || o.address || ''),
+    unloadingType: String(o.unloadingType || ''),
+    requestedTime: String(o.requestedTime || ''),
+    localTimeIL: String(o.localTimeIL || o.localTimestamp || ''),
+    approvedAtIL: String(o.approvedAtIL || ''),
+    comaxRecordedAtIL: String(o.comaxRecordedAtIL || ''),
+    inHistory: Boolean(o.inHistory),
+    inquiryOpened: Boolean(o.inquiryOpened),
+    sourceChannel:
+      o.sourceChannel === 'whatsapp' ||
+      o.sourceChannel === 'simulator' ||
+      o.sourceChannel === 'manual'
+        ? o.sourceChannel
+        : 'bridge',
+    notes: String(o.notes || ''),
+    createdAtMs: Number(o.createdAtMs || toMillis(o.createdAt) || Date.now()),
+    updatedAtMs: Number(o.updatedAtMs || toMillis(o.updatedAt) || Date.now()),
+    source: 'bridge',
+  };
+}
+
+function buildChatSummariesFromMessages(messages: BridgeChatMessage[]): BridgeChatSummary[] {
+  const byKey = new Map<string, BridgeChatSummary>();
+  for (const m of messages) {
+    const pk = normalizePhoneKey(m.canonicalKey || m.phoneKey || m.chatId) || m.phoneKey || m.chatId;
+    if (!pk || isGroupIdentifier(pk) || isGroupIdentifier(m.chatId)) continue;
+    const prev = byKey.get(pk);
+    const preview = m.text || m.caption || m.mediaSummary || '';
+    if (!prev || m.timestampMs >= prev.lastTimestampMs) {
+      byKey.set(pk, {
+        key: pk,
+        phoneKey: m.phoneKey || pk,
+        canonicalKey: m.canonicalKey || pk,
+        chatId: m.chatId,
+        rawChatId: m.rawChatId || prev?.rawChatId,
+        lid: m.lid || prev?.lid,
+        displayName: (m.direction === 'inbound' && m.senderName) || prev?.displayName,
+        lastMessagePreview: preview,
+        lastDirection: m.direction,
+        lastTimestamp: m.timestamp,
+        lastTimestampMs: m.timestampMs,
+        messageCount: (prev?.messageCount || 0) + 1,
+      });
+    } else {
+      prev.messageCount += 1;
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => b.lastTimestampMs - a.lastTimestampMs);
+}
+
+export async function fetchAllBridgeMessages(
+  bridgeUrl: string | undefined,
+  limit = 250,
+  externalSignal?: AbortSignal,
+): Promise<{ok: boolean; messages: BridgeChatMessage[]; error?: string}> {
+  const trimmed = resolveLocalBridgeUrl(bridgeUrl);
+  if (!trimmed || isHttpsPageTargetingHttpLocal(trimmed)) {
+    return {ok: false, messages: []};
+  }
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, {once: true});
+  }
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${trimmed}/api/messages?limit=${encodeURIComponent(String(limit))}`, {
+      signal: controller.signal,
+      headers: buildBridgeHeaders(trimmed, false),
+      cache: 'no-store',
+    });
+    const ct = res.headers.get('content-type') || '';
+    if (!res.ok || !ct.includes('application/json')) {
+      return {ok: false, messages: [], error: `HTTP ${res.status}`};
+    }
+    const payload = (await res.json()) as {ok?: boolean; messages?: unknown[]};
+    const messages = Array.isArray(payload.messages)
+      ? payload.messages
+          .map((m) => normalizeBridgeChatMessage(m))
+          .filter((m): m is BridgeChatMessage => Boolean(m))
+      : [];
+    return {ok: payload.ok !== false, messages};
+  } catch (err) {
+    return {
+      ok: false,
+      messages: [],
+      error: err instanceof Error ? err.message : 'messages_fetch_failed',
+    };
+  } finally {
+    clearTimeout(timeout);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
 export async function fetchBridgeChatHistory(
   bridgeUrl: string | undefined,
   chatKeyOrId: string,
@@ -1203,14 +1408,25 @@ export async function fetchBridgeChatHistory(
   const timeout = setTimeout(() => controller.abort(), 5000);
 
   try {
-    const res = await fetch(
+    const reqHeaders = buildBridgeHeaders(trimmed, false);
+    let res = await fetch(
       `${trimmed}/api/messages/history?chatId=${encodeURIComponent(queryChatId)}&limit=${encodeURIComponent(String(limit))}`,
       {
         signal: controller.signal,
-        headers: buildBridgeHeaders(trimmed, false),
+        headers: reqHeaders,
         cache: 'no-store',
       },
     );
+    if (!res.ok) {
+      res = await fetch(
+        `${trimmed}/api/messages?chatId=${encodeURIComponent(queryChatId)}&limit=${encodeURIComponent(String(limit))}`,
+        {
+          signal: controller.signal,
+          headers: reqHeaders,
+          cache: 'no-store',
+        },
+      );
+    }
     const contentType = res.headers.get('content-type') || '';
     if (!res.ok || !contentType.includes('application/json')) {
       return {ok: false, messages: [], error: `HTTP ${res.status}`};
@@ -1226,7 +1442,7 @@ export async function fetchBridgeChatHistory(
           .filter((m): m is BridgeChatMessage => Boolean(m))
       : [];
     return {
-      ok: Boolean(payload.ok),
+      ok: payload.ok !== false,
       chatId: payload.chatId || queryChatId,
       messages,
     };
@@ -1248,6 +1464,8 @@ export function subscribeBridgeMessageStream(
   bridgeUrl: string | undefined,
   callbacks: {
     onMessage: (message: BridgeChatMessage) => void;
+    onOrderMonitor?: (monitor: OrderMonitorDoc) => void;
+    onTask?: (task: NoaTaskItem) => void;
     onConnectionChange?: (connected: boolean) => void;
   },
 ): () => void {
@@ -1323,6 +1541,26 @@ export function subscribeBridgeMessageStream(
                   lastSeenMs = normalized.timestampMs;
                 }
                 callbacks.onMessage(normalized);
+              }
+            } catch {
+              // Ignore malformed JSON chunk
+            }
+          } else if (eventType === 'order_monitor' && dataLines.length > 0) {
+            try {
+              const parsed = JSON.parse(dataLines.join('\n'));
+              const normalizedMonitor = normalizeBridgeOrderMonitor(parsed);
+              if (normalizedMonitor) {
+                callbacks.onOrderMonitor?.(normalizedMonitor);
+              }
+            } catch {
+              // Ignore malformed JSON chunk
+            }
+          } else if (eventType === 'task' && dataLines.length > 0) {
+            try {
+              const parsed = JSON.parse(dataLines.join('\n'));
+              const normalizedTask = normalizeBridgeTaskItem(parsed);
+              if (normalizedTask) {
+                callbacks.onTask?.(normalizedTask);
               }
             } catch {
               // Ignore malformed JSON chunk

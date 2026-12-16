@@ -1,3 +1,4 @@
+import {NoaTaskItem} from './noaServer';
 import {MessageAttachment, ProductCardPayload} from './whatsapp';
 
 export type ContactRole = 'business' | 'family' | 'friend' | 'owner' | 'blocked' | 'unknown';
@@ -231,6 +232,7 @@ export interface BridgeLiveSnapshot {
   chatSummaries?: BridgeChatSummary[];
   recentMessages?: BridgeChatMessage[];
   orderMonitors?: OrderMonitorDoc[];
+  tasks?: NoaTaskItem[];
 }
 
 export interface UnifiedChatSummary {

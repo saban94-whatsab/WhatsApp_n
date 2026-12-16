@@ -51,6 +51,7 @@ import {
   collectChatIdentifierKeys,
   createCalendarEventInFirestore,
   createNoaInquiryInFirestore,
+  fetchAllBridgeMessages,
   fetchBridgeChatHistory,
   fetchLocalBridgeSnapshot,
   formatDisplayPhone,
@@ -460,16 +461,54 @@ export default function App() {
           return;
         }
         setBridgeSnapshot(snap);
-        if (snap.recentMessages && snap.recentMessages.length > 0) {
+        let resolvedMessages = snap.recentMessages || [];
+        if (snap.reachable && resolvedMessages.length === 0 && targetUrl) {
+          const allMsgRes = await fetchAllBridgeMessages(targetUrl, 250, controller.signal).catch(() => null);
+          if (requestGen !== bridgeRequestGenRef.current) return;
+          if (allMsgRes && allMsgRes.ok && allMsgRes.messages.length > 0) {
+            resolvedMessages = allMsgRes.messages;
+          }
+        }
+        if (resolvedMessages.length > 0) {
           setBridgeMessagesByChat((prev) => {
             let next: Record<string, BridgeChatMessage[]> | null = null;
-            for (const msg of snap.recentMessages || []) {
+            for (const msg of resolvedMessages) {
               const bucketKey = normalizePhoneKey(msg.canonicalKey || msg.phoneKey || msg.chatId) || msg.phoneKey;
               if (!bucketKey || isGroupIdentifier(bucketKey)) continue;
               const current = (next || prev)[bucketKey];
               const updated = mergeBridgeMessageIntoBucket(current, msg);
               if (!next) next = {...prev};
               next[bucketKey] = updated;
+            }
+            return next || prev;
+          });
+          setStreamChatSummaries((prev) => {
+            let next: Record<string, BridgeChatSummary> | null = null;
+            for (const msg of resolvedMessages) {
+              const bucketKey = normalizePhoneKey(msg.canonicalKey || msg.phoneKey || msg.chatId) || msg.phoneKey;
+              if (!bucketKey || isGroupIdentifier(bucketKey)) continue;
+              const currentMap = next || prev;
+              const prevSum = currentMap[bucketKey];
+              if (!prevSum || msg.timestampMs >= prevSum.lastTimestampMs) {
+                if (!next) next = {...prev};
+                next[bucketKey] = {
+                  key: bucketKey,
+                  phoneKey: msg.phoneKey || bucketKey,
+                  canonicalKey: msg.canonicalKey || bucketKey,
+                  chatId: msg.chatId || toWhatsAppChatJid(bucketKey),
+                  rawChatId: msg.rawChatId || prevSum?.rawChatId,
+                  lid: msg.lid || prevSum?.lid,
+                  displayName:
+                    msg.direction === 'inbound' && msg.senderName
+                      ? msg.senderName
+                      : prevSum?.displayName,
+                  lastMessagePreview: msg.text || msg.caption || msg.mediaSummary || '',
+                  lastDirection: msg.direction,
+                  lastTimestamp: msg.timestamp,
+                  lastTimestampMs: msg.timestampMs,
+                  messageCount: Math.max(prevSum?.messageCount || 0, 1),
+                };
+              }
             }
             return next || prev;
           });
@@ -585,6 +624,21 @@ export default function App() {
     }
     return Array.from(byId.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   }, [firestoreOrderMonitors, bridgeSnapshot.orderMonitors]);
+
+  // Merged Tasks (Firestore/Config + local bridge noaTasks opened by WhatsApp/Group inquiries)
+  const mergedTasks = useMemo(() => {
+    const byId = new Map<string, NoaTaskItem>();
+    for (const t of noaConfig.tasks) {
+      byId.set(t.id, t);
+    }
+    for (const bt of bridgeSnapshot.tasks || []) {
+      const existing = byId.get(bt.id);
+      if (!existing || bt.id.startsWith('om_')) {
+        byId.set(bt.id, bt);
+      }
+    }
+    return Array.from(byId.values());
+  }, [noaConfig.tasks, bridgeSnapshot.tasks]);
 
   // Merged Contact Memory Map (Firestore takes precedence, bridge enriches)
   const contactMemoryByPhoneKey = useMemo(() => {
@@ -917,6 +971,34 @@ export default function App() {
         ) {
           void playNoaAlertSound();
         }
+      },
+      onOrderMonitor: (monitor) => {
+        setBridgeSnapshot((prev) => {
+          const existingList = Array.isArray(prev.orderMonitors) ? prev.orderMonitors : [];
+          const idx = existingList.findIndex((item) => item.id === monitor.id);
+          const nextMonitors =
+            idx >= 0
+              ? existingList.map((item, i) => (i === idx ? monitor : item))
+              : [monitor, ...existingList];
+          return {
+            ...prev,
+            orderMonitors: nextMonitors,
+          };
+        });
+      },
+      onTask: (task) => {
+        setBridgeSnapshot((prev) => {
+          const existingList = Array.isArray(prev.tasks) ? prev.tasks : [];
+          const idx = existingList.findIndex((item) => item.id === task.id);
+          const nextTasks =
+            idx >= 0
+              ? existingList.map((item, i) => (i === idx ? task : item))
+              : [task, ...existingList];
+          return {
+            ...prev,
+            tasks: nextTasks,
+          };
+        });
       },
     });
   }, [authReady, uid, resolvedBridgeUrl, noaConfig.routingConfig, bridgeSnapshot.chatMutes]);
@@ -2614,7 +2696,7 @@ export default function App() {
       ) : activeTab === 'inquiries' ? (
         <LiveInquiriesTasksView
           inquiries={mergedInquiries}
-          tasks={noaConfig.tasks}
+          tasks={mergedTasks}
           chats={unifiedChats}
           orderMonitors={mergedOrderMonitors}
           contacts={Array.from(contactMemoryByPhoneKey.values())}

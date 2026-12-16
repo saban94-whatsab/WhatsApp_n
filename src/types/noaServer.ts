@@ -96,6 +96,9 @@ export interface NoaRoutingConfig {
   friendsList: NoaFriendEntry[];
   chameleonRoles: NoaChameleonRole[];
   botMenuMarkers: string[];
+  customerOrdersGroupId?: string;
+  customerOrdersGroupName?: string;
+  autoNormalizeCustomerInquiries?: boolean;
 }
 
 export interface NoaMediaItem {
