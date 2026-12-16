@@ -84,6 +84,7 @@ import {
   approveOrderMonitorOnBridge,
   buildOrderMonitorDraft,
   buildOrderMonitorWhatsAppAlert,
+  extractOrderMetadataFromText,
   formatIsraelClock,
   getOrderMonitorStatusLabel,
   ingestOrderMonitorOnBridge,
@@ -1286,8 +1287,10 @@ export default function App() {
     input: OrderMonitorIngestInput,
   ): Promise<OrderMonitorDoc | null> => {
     if (!uid) return null;
-    const phoneKey = normalizePhoneKey(input.rawPhone);
-    if (!phoneKey || isGroupIdentifier(input.rawPhone) || isHarelContactKey(phoneKey, noaConfig.routingConfig)) {
+    const extractedMeta = extractOrderMetadataFromText(input.rawRequestText);
+    const resolvedRawPhone = input.rawPhone.trim() || extractedMeta.normalizedPhone;
+    const phoneKey = normalizePhoneKey(resolvedRawPhone);
+    if (!phoneKey || isGroupIdentifier(resolvedRawPhone) || isHarelContactKey(phoneKey, noaConfig.routingConfig)) {
       setSyncWarning('מספר חסום או לא תקין לניטור הזמנה.');
       return null;
     }
@@ -1296,12 +1299,12 @@ export default function App() {
     const existingContact = contactMemoryByPhoneKey.get(phoneKey) || null;
     const draft = buildOrderMonitorDraft({
       uid,
-      rawPhone: input.rawPhone,
+      rawPhone: resolvedRawPhone,
       contact: existingContact,
-      fallbackName: input.customerName,
+      fallbackName: input.customerName || extractedMeta.senderName || extractedMeta.companyName,
       rawRequestText: input.rawRequestText,
       catalog: catalogRes.items,
-      targetSite: input.targetSite,
+      targetSite: input.targetSite || extractedMeta.targetSite,
       unloadingType: input.unloadingType,
       requestedTime: input.requestedTime,
       sourceChannel: 'manual',

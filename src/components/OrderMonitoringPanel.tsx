@@ -18,6 +18,7 @@ import React, {useMemo, useState} from 'react';
 import {formatDisplayPhone, normalizePhoneKey} from '../services/firestoreWorkspace';
 import {
   LOGISTICS_SLANG_DICTIONARY,
+  extractOrderMetadataFromText,
   formatIsraelClock,
   getOrderMonitorStatusLabel,
 } from '../services/orderMonitoringService';
@@ -68,7 +69,7 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [composerOpen, setComposerOpen] = useState(() => orderMonitors.length === 0);
 
-  const [rawPhone, setRawPhone] = useState(initialPhoneKey || '052-440-4222');
+  const [rawPhone, setRawPhone] = useState(initialPhoneKey || '');
   const [customerName, setCustomerName] = useState('');
   const [targetSite, setTargetSite] = useState('');
   const [rawRequestText, setRawRequestText] = useState('');
@@ -84,7 +85,14 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
   const [skuInput, setSkuInput] = useState('');
   const [skuNameInput, setSkuNameInput] = useState('');
 
-  const normalizedPhonePreview = useMemo(() => normalizePhoneKey(rawPhone), [rawPhone]);
+  const extractedMeta = useMemo(
+    () => extractOrderMetadataFromText(rawRequestText),
+    [rawRequestText],
+  );
+  const normalizedPhonePreview = useMemo(
+    () => normalizePhoneKey(rawPhone) || extractedMeta.normalizedPhone,
+    [rawPhone, extractedMeta.normalizedPhone],
+  );
 
   const matchedContact = useMemo(() => {
     if (!normalizedPhonePreview) return null;
@@ -118,6 +126,7 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
           m.comaxOrderNumber,
           m.rawRequestText,
           m.targetSite,
+          m.notes,
           ...m.verifiedItems.map((v) => `${v.sku} ${v.name}`),
           ...m.unrecognizedItems.map((u) => u.rawText),
         ]
@@ -129,8 +138,17 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
     });
   }, [orderMonitors, filterTab, searchTerm]);
 
-  const applyPreset = (preset: 'dudi_swap' | 'mixed_deposits') => {
+  const applyPreset = (preset: 'eitan_dict' | 'dudi_swap' | 'mixed_deposits') => {
     setComposerOpen(true);
+    if (preset === 'eitan_dict') {
+      setRawPhone('');
+      setCustomerName('ח.סבן חומרי בנין 1994 בעמ');
+      setTargetSite('התלמיד 6 / החרש 10 הוד השרון');
+      setRawRequestText(
+        '👤 איתן\n📱 +972526596565\n[56030]אקווה פריימר 16 ליטר - 7 דלי\n[56030]אקווה פריימר 16 ליטר - 15 דלי\n[14008]פריימר 008 15 ק"ג תרמוקיר - 7 דלי\n[15761]SikaLatex Super 18L - 7 ג\'ריקן',
+      );
+      return;
+    }
     if (preset === 'dudi_swap') {
       setRawPhone('052-440-4222');
       setCustomerName('דודי שטיכמוס / דודי אוזנה');
@@ -155,11 +173,15 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
     setFeedback(null);
     try {
       const created = await onIngestOrderMonitor({
-        rawPhone: rawPhone.trim(),
+        rawPhone: rawPhone.trim() || extractedMeta.normalizedPhone,
         customerName:
-          customerName.trim() || matchedContact?.identity.displayName || undefined,
+          customerName.trim() ||
+          extractedMeta.companyName ||
+          matchedContact?.identity.displayName ||
+          extractedMeta.senderName ||
+          undefined,
         rawRequestText: rawRequestText.trim(),
-        targetSite: targetSite.trim() || undefined,
+        targetSite: targetSite.trim() || extractedMeta.targetSite || undefined,
       });
       if (created) {
         setRawRequestText('');
@@ -339,6 +361,13 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
             <div className="flex flex-wrap gap-1.5">
               <button
                 type="button"
+                onClick={() => applyPreset('eitan_dict')}
+                className="min-h-9 rounded-lg border border-[#075E54] bg-white px-2.5 text-[11px] font-bold text-[#075E54] hover:bg-emerald-50 whitespace-nowrap"
+              >
+                הזמנת איתן ([מק״ט] + מילון לוגיסטי)
+              </button>
+              <button
+                type="button"
                 onClick={() => applyPreset('dudi_swap')}
                 className="min-h-9 rounded-lg border border-[#CBD5E1] bg-white px-2.5 text-[11px] font-semibold text-[#0F172A] hover:border-[#075E54] whitespace-nowrap"
               >
@@ -357,22 +386,21 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <div>
               <label className="mb-1 block text-[11px] font-semibold text-[#475569]">
-                טלפון נייד (ינורמל אוטומטית)
+                טלפון נייד (או אוטומטי מהטקסט)
               </label>
               <input
                 type="text"
                 dir="ltr"
-                required
                 value={rawPhone}
                 onChange={(e) => setRawPhone(e.target.value)}
-                placeholder="052-440-4222"
+                placeholder={extractedMeta.displayPhone || '052-659-6565'}
                 className="min-h-11 w-full rounded-xl border border-[#CBD5E1] bg-white px-3 font-mono text-sm text-[#0F172A] tabular-nums focus:border-[#075E54] focus:outline-none"
               />
               {normalizedPhonePreview && (
                 <p className="mt-1 font-mono text-[11px] text-[#075E54] tabular-nums" dir="ltr">
-                  ID: {normalizedPhonePreview}
-                  {matchedContact?.identity.displayName
-                    ? ` · ${matchedContact.identity.displayName}`
+                  {normalizedPhonePreview} ({formatDisplayPhone(normalizedPhonePreview)})
+                  {matchedContact?.identity.displayName || extractedMeta.senderName
+                    ? ` · ${matchedContact?.identity.displayName || extractedMeta.senderName}`
                     : ''}
                 </p>
               )}
@@ -386,7 +414,12 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
                 type="text"
                 value={customerName}
                 onChange={(e) => setCustomerName(e.target.value)}
-                placeholder={matchedContact?.identity.displayName || 'יימשך אוטומטית מהמאגר'}
+                placeholder={
+                  extractedMeta.companyName ||
+                  matchedContact?.identity.displayName ||
+                  extractedMeta.senderName ||
+                  'יימשך אוטומטית מהמאגר'
+                }
                 className="min-h-11 w-full rounded-xl border border-[#CBD5E1] bg-white px-3 text-sm text-[#0F172A] focus:border-[#075E54] focus:outline-none"
               />
             </div>
@@ -407,16 +440,25 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
 
           <div>
             <label className="mb-1 block text-[11px] font-semibold text-[#475569]">
-              פירוט הזמנה / רשימת חומרים (שורה לכל פריט)
+              פירוט הזמנה / רשימת חומרים (שורה לכל פריט — שורות 👤/📱/@lid מסוננות אוטומטית)
             </label>
             <textarea
-              rows={3}
+              rows={4}
               required
               value={rawRequestText}
               onChange={(e) => setRawRequestText(e.target.value)}
-              placeholder={'דוגמה:\n20 שקים מלט\n2 בלות סומסום\nפריט לא מזוהה לבדיקה 5 יח'}
+              placeholder={'דוגמה:\n👤 איתן\n📱 +972526596565\n[56030]אקווה פריימר 16 ליטר - 7 דלי'}
               className="w-full rounded-xl border border-[#CBD5E1] bg-white p-3 text-sm text-[#0F172A] focus:border-[#075E54] focus:outline-none"
             />
+            {(extractedMeta.senderName || extractedMeta.filteredMetaLines.length > 0) && (
+              <p className="mt-1 text-[11px] font-medium text-[#075E54]">
+                זוהו וסוננו למטא-דאטה: {extractedMeta.senderName || 'שולח'}{' '}
+                {extractedMeta.normalizedPhone
+                  ? `| ${extractedMeta.normalizedPhone} (${extractedMeta.displayPhone})`
+                  : ''}{' '}
+                · {extractedMeta.productLines.length} שורות פריטים לעיבוד
+              </p>
+            )}
           </div>
 
           <button
@@ -519,12 +561,12 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
                     </div>
                     <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[#475569] tabular-nums">
                       <span dir="ltr" className="font-mono font-semibold text-[#0F172A]">
-                        {formatDisplayPhone(m.contactPhoneKey)}
+                        {m.contactPhoneKey} ({formatDisplayPhone(m.contactPhoneKey)})
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="inline-flex items-center gap-1 font-mono">
                         <Clock className="h-3 w-3" aria-hidden="true" />
-                        <span>{m.localTimeIL || formatIsraelClock(m.createdAtMs)}</span>
+                        <span>{m.localTimeIL || formatIsraelClock(m.createdAtMs)} (Asia/Jerusalem)</span>
                       </span>
                       {m.targetSite && (
                         <>
@@ -533,6 +575,9 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
                         </>
                       )}
                     </div>
+                    {m.notes && (
+                      <p className="mt-0.5 text-[11px] font-medium text-[#075E54]">{m.notes}</p>
+                    )}
                   </div>
 
                   <div className="flex flex-col items-end gap-0.5 shrink-0">
@@ -561,7 +606,7 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
                   <div className="flex items-start gap-2 rounded-xl border border-[#CBD5E1] bg-[#F4F6F8] px-3 py-2 text-xs text-[#0F172A]">
                     <ClipboardCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#075E54]" aria-hidden="true" />
                     <div>
-                      <span className="font-bold">בדיקת פיקדונות / יתרות קומקס: </span>
+                      <span className="font-bold">פיקדונות / יתרות קומקס לבדיקה: </span>
                       <span>{m.openDepositsSummary}</span>
                     </div>
                   </div>
@@ -581,22 +626,26 @@ export const OrderMonitoringPanel: React.FC<OrderMonitoringPanelProps> = ({
                         >
                           <div className="min-w-0 flex-1">
                             <span className="ml-1.5 font-mono font-bold text-[#075E54] tabular-nums" dir="ltr">
-                              [{v.sku}]
+                              מק״ט {v.sku}
                             </span>
-                            <span className="font-semibold text-[#0F172A]">{v.name}</span>
-                            {v.depositNote && (
-                              <span className="mr-1.5 text-[11px] text-[#475569]">
-                                · {v.depositNote}
-                              </span>
-                            )}
+                            <span className="font-semibold text-[#0F172A]">— {v.name}</span>
+                            <span className="mr-1.5 text-[11px] text-[#475569]">
+                              | פיקדון: {v.depositNote || 'ללא'}
+                            </span>
                           </div>
                           <span className="font-mono font-bold text-[#0F172A] tabular-nums shrink-0">
-                            {v.quantity} {v.unit}
+                            כמות: {v.quantity} {v.unit}
                           </span>
                         </div>
                       ))}
                     </div>
                   </div>
+                )}
+
+                {pendingUnrecognized.length === 0 && matchedUnrecognized.length === 0 && (
+                  <p className="text-[11px] text-[#475569]">
+                    פריטים לא מזוהים / לבדיקה: <strong>אין</strong> (שורות שולח/נייד סוננו למטא-דאטה).
+                  </p>
                 )}
 
                 {/* Strictly Separated Unrecognized Items Block */}

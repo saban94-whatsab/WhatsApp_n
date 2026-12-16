@@ -101,6 +101,12 @@ export const SABAN_CATALOG_URL =
 export interface CatalogProductEntry {
   sku: string;
   name: string;
+  category?: string;
+  unit?: string;
+  deposit?: string;
+  weightKg?: number | string;
+  warehouse?: string;
+  driver?: string;
   keywords: string;
   slangKeywords?: string;
   techSpec?: string;
@@ -117,8 +123,66 @@ export interface CatalogProductEntry {
 
 const BUILTIN_FALLBACK_CATALOG: CatalogProductEntry[] = [
   {
+    sku: '56030',
+    name: 'אקווה פריימר 16 ליטר',
+    category: 'צבע ופריימרים',
+    unit: 'דלי',
+    deposit: 'ללא',
+    weightKg: 18,
+    keywords: 'אקווה פריימר, פריימר אקווה 16 ליטר, יסוד אקרילי על בסיס מים, צבע יסוד לבן נירלט',
+    slangKeywords: 'פריימר אקווה 56030',
+    manufacturer: 'נירלט',
+    packaging: 'דלי 16 ליטר',
+  },
+  {
+    sku: '14008',
+    name: 'פריימר 008 15 ק"ג תרמוקיר',
+    category: 'צבע ופריימרים',
+    unit: 'דלי',
+    deposit: 'ללא',
+    weightKg: 15,
+    keywords: 'פריימר 008 תרמוקיר, PR 008 תרמוקיר 15 קילו, פריימר אבקתי מינרלי',
+    slangKeywords: 'תרמוקיר 008 14008',
+    manufacturer: 'תרמוקיר',
+    packaging: 'דלי 15 ק״ג',
+  },
+  {
+    sku: '15761',
+    name: 'SikaLatex Super 18L (מיכל מוסדי גדול 18 ליטר)',
+    category: 'חומרי איטום',
+    unit: "ג'ריקן",
+    deposit: 'ללא',
+    weightKg: 18,
+    keywords: 'סיקה לטקס סופר 18 ליטר, לטקס סיקה 18 קילו, תוסף לטקס אקרילי סיקה ג׳ריקן',
+    slangKeywords: 'sikalatex super 18l לטקס סיקה 15761',
+    manufacturer: 'SIKA / גילאר',
+    packaging: "ג'ריקן 18 ליטר",
+  },
+  {
+    sku: '60060',
+    name: 'משטח סבן פקדון',
+    category: 'מק"ט פקדון',
+    unit: "יח'",
+    deposit: 'משטח סבן (40 שקים) (מק"ט 60060)',
+    weightKg: 20,
+    keywords: 'פקדון משטח, משטח סבן, משטח עץ סבן, חיוב משטח, זיכוי משטח',
+    slangKeywords: 'משטח סבן 60060',
+  },
+  {
+    sku: '60002',
+    name: 'שק גדול פקדון',
+    category: 'מק"ט פקדון',
+    unit: "יח'",
+    deposit: 'בלה (1:1 מק"ט 60002)',
+    weightKg: 1.5,
+    keywords: 'פקדון בלה, שק גדול פקדון, חיוב בלה, זיכוי בלה, שק ענק פקדון',
+    slangKeywords: 'בלה פקדון 60002',
+  },
+  {
     sku: 'AD700',
     name: 'פלסטומר AD700 (25 ק״ג)',
+    unit: 'שק',
+    deposit: 'משטח סבן (40 שקים) (מק"ט 60060)',
     keywords: 'פלסטומר ad700 700 תרמוקיר בידוד טיח תרמי طين عازل',
     slangKeywords: 'פלאסטומר 700 ad',
     manufacturer: 'תרמוקיר (Thermokir)',
@@ -131,6 +195,8 @@ const BUILTIN_FALLBACK_CATALOG: CatalogProductEntry[] = [
   {
     sku: 'BG-BOND',
     name: 'דבק קרמיקה C2TE סבן / בי.ג׳י',
+    unit: 'שק',
+    deposit: 'משטח סבן (40 שקים) (מק"ט 60060)',
     keywords: 'דבק קרמיקה פורצלן גרניט ריצוף חיפוי c2te بلاط غراء',
     slangKeywords: 'דבק פורצלן דבק רצפים',
     manufacturer: 'בי.ג׳י בונד / ח. סבן',
@@ -140,19 +206,23 @@ const BUILTIN_FALLBACK_CATALOG: CatalogProductEntry[] = [
     packaging: 'שק 25 ק״ג',
   },
   {
-    sku: 'CEM-25',
-    name: 'מלט פורטלנד אפור (25 ק״ג)',
-    keywords: 'מלט שקים צמנט אפור בטון יציקה اسمنت شوال',
-    slangKeywords: 'מלט אפור שק מלט',
+    sku: '10002',
+    name: 'מלט אפור 25 ק"ג',
+    unit: 'שק',
+    deposit: 'משטח סבן (40 שקים) (מק"ט 60060)',
+    keywords: 'מלט שקים צמנט אפור בטון יציקה נשר اسمنت شوال',
+    slangKeywords: 'מלט אפור שק מלט 10002',
     manufacturer: 'נשר מפעלי מלט',
     usage: 'הכנת בטון, טיח, תשתית וריצוף',
     standard: 'ת״י 1',
     consumption: 'לפי יחס התערובת הנדרש באתר',
-    packaging: 'שק 25 ק״ג / משטח 64 שקים',
+    packaging: 'שק 25 ק״ג / משטח 40 שקים',
   },
   {
     sku: 'SUMSUM-B',
     name: 'באלה סומסום / חול מחצבה (כ-1 טון)',
+    unit: 'בלה',
+    deposit: 'בלה (1:1 מק"ט 60002)',
     keywords: 'סומסום חול בלה באלה רצפים מצע ביג בג رمل سمسم بالة',
     slangKeywords: 'בלה חול ביגבג סומסום',
     manufacturer: 'מחצבות ח. סבן',
@@ -188,8 +258,14 @@ export async function getLiveSabanCatalog(forceRefresh = false): Promise<{
     const data = (await res.json()) as {products?: Array<Record<string, unknown>>};
     const raw = Array.isArray(data?.products) ? data.products : [];
     const mapped: CatalogProductEntry[] = raw.map((p) => ({
-      sku: String(p.sku || p.makat || ''),
-      name: String(p.name || p.title || ''),
+      sku: String(p.sku || p.makat || p['מק"ט'] || p['מקט'] || '').trim(),
+      name: String(p.name || p.title || p['שם מוצר'] || '').trim(),
+      category: String(p.category || p['קטגוריה'] || '').trim(),
+      unit: String(p.unit || p['יחידה'] || p.packaging || '').trim(),
+      deposit: String(p.deposit || p['פיקדון'] || '').trim(),
+      weightKg: (p.weightKg as number | string) ?? '',
+      warehouse: String(p.warehouse || p.originWarehouse || '').trim(),
+      driver: String(p.driver || '').trim(),
       keywords: String(p.keywords || ''),
       slangKeywords: String(p.slangKeywords || p.slang || ''),
       techSpec: String(p.techSpec || p.spec || ''),
@@ -197,11 +273,11 @@ export async function getLiveSabanCatalog(forceRefresh = false): Promise<{
       usage: String(p.usage || ''),
       standard: String(p.standard || ''),
       consumption: String(p.consumption || ''),
-      packaging: String(p.packaging || ''),
+      packaging: String(p.packaging || p.unit || ''),
       imageUrl: String(p.imageUrl || ''),
       priceList: String(p.priceList || ''),
       discount: String(p.discount || ''),
-      netPrice: String(p.netPrice || ''),
+      netPrice: String(p.netPrice || p.netPriceBeforeVat || ''),
     })).filter((item) => item.name || item.sku);
 
     if (mapped.length > 0) {
