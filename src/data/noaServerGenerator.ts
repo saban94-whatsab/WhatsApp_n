@@ -8366,6 +8366,7 @@ app.post('/api/inquiries/resolve', (req, res) => {
   const nextStatus = ['open', 'handed_off', 'done', 'muted'].includes(String(body.status || ''))
     ? String(body.status)
     : 'done';
+  const isResolvingJulie = phoneKeys.has(JULIE_CANONICAL_PHONE);
   let updatedCount = 0;
   if (Array.isArray(agentState.customerInquiries)) {
     for (const inq of agentState.customerInquiries) {
@@ -8373,7 +8374,8 @@ app.post('/api/inquiries/resolve', (req, res) => {
       const inqPhone = normalizeContactPhoneKey(inq.phoneKey || inq.phone || '');
       const matchId = ids.has(String(inq.id || ''));
       const matchPhone = phoneKeys.has(String(inq.phoneKey || '')) || phoneKeys.has(String(inq.phone || '')) || (inqPhone && phoneKeys.has(inqPhone));
-      if ((matchId || matchPhone) && inq.status !== nextStatus) {
+      const matchJulieName = isResolvingJulie && /ג[׳']?ולי|julie/i.test(String(inq.contactName || ''));
+      if ((matchId || matchPhone || matchJulieName) && inq.status !== nextStatus) {
         inq.status = nextStatus;
         updatedCount += 1;
       }

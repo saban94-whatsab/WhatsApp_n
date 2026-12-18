@@ -387,7 +387,9 @@ export const ContactCardScreen: React.FC<ContactCardScreenProps> = ({
               <span>
                 {isReconcilingJulie
                   ? 'מאחד @lid, משלים פרטים וסוגר פניות...'
-                  : 'סגור ל-100/100 (מלא כרטיס ג׳ולי, אחד @lid וסגור פנייה)'}
+                  : julieReadiness.hasOpenInquiry && julieReadiness.hasLidUnified && julieReadiness.hasPersonalLock
+                    ? 'סגור פנייה / אישור משימה (100/100)'
+                    : 'סגור פנייה / אישור משימה (איחוד @lid וסגירה ל-100/100)'}
               </span>
             </button>
           )}

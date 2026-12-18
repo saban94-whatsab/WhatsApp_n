@@ -3,6 +3,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   limit,
   onSnapshot,
   query,
@@ -313,14 +314,16 @@ export function mergeWhatsappContactMemory(
     identity: {
       phoneKey: canonicalKey,
       rawIdentifiers: mergedRawIds,
-      displayName: newer.identity.displayName || older.identity.displayName,
+      displayName: isJulie
+        ? 'Julie 🌸 (ג׳ולי)'
+        : newer.identity.displayName || older.identity.displayName,
       role: mergedRole,
       tier: isJulie
         ? 'FAMILY_CORE'
         : newer.identity.tier || older.identity.tier || (isPersonal ? 'FAMILY_CORE' : 'BUSINESS'),
       isMom: isJulie ? false : Boolean(newer.identity.isMom || older.identity.isMom),
       isFriend: isJulie ? false : Boolean(newer.identity.isFriend || older.identity.isFriend),
-      isHarel: Boolean(newer.identity.isHarel || older.identity.isHarel),
+      isHarel: isJulie ? false : Boolean(newer.identity.isHarel || older.identity.isHarel),
       avatarUrl: newer.identity.avatarUrl || older.identity.avatarUrl || '',
     },
     business_context: isPersonal
@@ -726,15 +729,69 @@ export async function upsertWhatsappContactState(params: {
     updatedAt: serverTimestamp(),
   });
 
+  const ALLOWED_ROOT_KEYS = new Set([
+    'ownerId',
+    'phoneKey',
+    'rawIdentifiers',
+    'identity',
+    'business_context',
+    'personal_context',
+    'conversation_state',
+    'recent_turns',
+    'createdAt',
+    'updatedAt',
+  ]);
+  const ALLOWED_IDENTITY_KEYS = new Set([
+    'phoneKey',
+    'rawIdentifiers',
+    'displayName',
+    'role',
+    'tier',
+    'isMom',
+    'isFriend',
+    'isHarel',
+    'avatarUrl',
+  ]);
+
   try {
     const ref = doc(db, 'whatsapp_contacts', safePhoneKey);
-    if (base && base.source === 'firestore') {
-      await updateDoc(ref, nextPayload);
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      const existingIdentity =
+        existingData.identity && typeof existingData.identity === 'object'
+          ? (existingData.identity as Record<string, unknown>)
+          : null;
+      const hasInvalidCreatedAt = !(existingData.createdAt instanceof Timestamp);
+      const hasStrayRootKey = Object.keys(existingData).some((k) => !ALLOWED_ROOT_KEYS.has(k));
+      const hasStrayIdentityKey = existingIdentity
+        ? Object.keys(existingIdentity).some((k) => !ALLOWED_IDENTITY_KEYS.has(k))
+        : true;
+      const hasWrongPhoneKey = existingData.phoneKey !== safePhoneKey;
+
+      try {
+        await updateDoc(ref, nextPayload);
+      } catch (updateErr) {
+        if (hasInvalidCreatedAt || hasStrayRootKey || hasStrayIdentityKey || hasWrongPhoneKey) {
+          await deleteDoc(ref);
+          await setDoc(
+            ref,
+            sanitizeFirestorePayload({
+              ownerId: sanitizeId(params.uid),
+              phoneKey: safePhoneKey,
+              ...nextPayload,
+              createdAt: serverTimestamp(),
+            }),
+          );
+        } else {
+          throw updateErr;
+        }
+      }
     } else {
       await setDoc(
         ref,
         sanitizeFirestorePayload({
-          ownerId: base?.ownerId || params.uid,
+          ownerId: sanitizeId(params.uid),
           phoneKey: safePhoneKey,
           ...nextPayload,
           createdAt: serverTimestamp(),
@@ -1130,7 +1187,9 @@ export async function fetchLocalBridgeSnapshot(
       externalSignal.addEventListener('abort', onExternalAbort, {once: true});
     }
   }
-  const timeout = setTimeout(() => controller.abort(), 3500);
+  const isRemoteTunnel = !isLocalhostBridgeUrl(trimmed);
+  const timeoutMs = isRemoteTunnel ? 8000 : 3500;
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   const reqHeaders = buildBridgeHeaders(trimmed, false);
 
   try {
@@ -1246,6 +1305,10 @@ export async function fetchLocalBridgeSnapshot(
       };
     }
 
+    if ([502, 503, 504, 520, 521, 522, 523, 524, 530].includes(res.status)) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
     // Fallback: probe /api/health (or /health) + /api/messages + /api/contacts + /api/order-monitors + /api/tasks
     const [apiHealthRes, legacyHealthRes, contactsRes, messagesRes, monitorsRes, tasksRes] = await Promise.all([
       fetch(`${trimmed}/api/health`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
@@ -1264,7 +1327,7 @@ export async function fetchLocalBridgeSnapshot(
           : null;
 
     if (!healthRes && !(messagesRes && messagesRes.ok)) {
-      const statusCode = apiHealthRes?.status || legacyHealthRes?.status || 503;
+      const statusCode = apiHealthRes?.status || legacyHealthRes?.status || res.status || 503;
       throw new Error(`HTTP ${statusCode}`);
     }
     const healthJson = healthRes
@@ -1355,11 +1418,14 @@ export async function fetchLocalBridgeSnapshot(
   } catch (err) {
     const isTimeout = err instanceof Error && err.name === 'AbortError';
     const rawMsg = err instanceof Error ? err.message : 'השרת המקומי לא זמין כעת';
+    const isTryCloudflare = /\.trycloudflare\.com/i.test(trimmed);
     const msg = isTimeout
       ? 'השרת המקומי לא הגיב בזמן (Timeout)'
       : isHttpsPageTargetingHttpLocal(trimmed)
         ? 'חסום חיבור HTTPS אל http://localhost:3001 — נדרשת כתובת מנהרת HTTPS (cloudflared / ngrok)'
-        : rawMsg;
+        : isTryCloudflare && (/HTTP\s*(502|503|504|520|521|522|523|524|530)/i.test(rawMsg) || /failed to fetch|load failed|network/i.test(rawMsg))
+          ? 'מנהרת trycloudflare פגת תוקף או סגורה — יש להדביק כתובת חדשה'
+          : rawMsg;
     return {
       reachable: false,
       checkedAt,

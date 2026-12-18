@@ -159,6 +159,32 @@ export async function putLocalContact(contact: WhatsappContactMemory): Promise<v
   });
 }
 
+export async function removeLocalContact(phoneKey: string): Promise<void> {
+  if (!phoneKey) return;
+  await idbDelete(STORE_CONTACTS, phoneKey);
+}
+
+export async function removeOutboxMutationsForPhoneKeys(
+  phoneKeys: string[],
+  options?: {types?: OutboxMutationType[]},
+): Promise<number> {
+  const targetSet = new Set(phoneKeys.map((k) => String(k || '').trim()).filter(Boolean));
+  if (targetSet.size === 0) return 0;
+  const typeSet = options?.types ? new Set(options.types) : null;
+  const queue = await getOutboxQueue();
+  let removed = 0;
+  for (const item of queue) {
+    if (!targetSet.has(String(item.targetPhoneKey || '').trim())) continue;
+    if (typeSet && !typeSet.has(item.type)) continue;
+    await idbDelete(STORE_OUTBOX, item.id);
+    removed += 1;
+  }
+  if (removed > 0) {
+    await emitSnapshot();
+  }
+  return removed;
+}
+
 export async function cacheCloudContactsLocally(contacts: WhatsappContactMemory[]): Promise<void> {
   for (const c of contacts.slice(0, 120)) {
     if (c.phoneKey) {

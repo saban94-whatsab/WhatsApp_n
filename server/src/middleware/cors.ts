@@ -1,0 +1,46 @@
+import type { Request, Response, NextFunction } from 'express';
+import type { ServerConfig } from '../types/index.ts';
+
+const ALLOWED_METHODS = 'GET,POST,PUT,PATCH,DELETE,OPTIONS';
+const ALLOWED_HEADERS = 'Content-Type,Authorization,X-Request-Id,X-Noa-Secret';
+
+function isAllowedOrigin(origin: string, config: ServerConfig): boolean {
+  if (!origin) return false;
+  if (config.allowedOrigins.includes(origin)) return true;
+  if (!config.isProd) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function createCorsMiddleware(config: ServerConfig) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const origin = String(req.headers.origin || '').trim();
+    if (origin && isAllowedOrigin(origin, config)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', ALLOWED_METHODS);
+      res.setHeader('Access-Control-Allow-Headers', ALLOWED_HEADERS);
+      res.setHeader('Access-Control-Max-Age', '600');
+    }
+
+    if (req.method === 'OPTIONS') {
+      if (origin && !isAllowedOrigin(origin, config)) {
+        res.status(403).json({ ok: false, error: 'Origin not allowed' });
+        return;
+      }
+      res.status(204).end();
+      return;
+    }
+
+    next();
+  };
+}

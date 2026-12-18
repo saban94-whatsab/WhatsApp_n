@@ -1,0 +1,255 @@
+import crypto from 'node:crypto';
+import { GoogleGenAI } from '@google/genai';
+import type { MemoryCategory, SemanticMemoryEntry, SemanticSearchResult } from '../types/index.ts';
+import { readJsonFile, resolveSafePath, writeJsonAtomic } from './json-atomic.ts';
+
+const LOCAL_DIM = 192;
+const MAX_ENTRIES = 2500;
+
+export function normalizeMultilingualText(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[\u0591-\u05C7]/g, '') // Hebrew niqqud
+    .replace(/[\u064B-\u065F\u0670]/g, '') // Arabic diacritics
+    .replace(/[״"'`׳]/g, '')
+    .replace(/[إأآا]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function hashTokenToIndex(token: string, dim = LOCAL_DIM): { idx: number; sign: number } {
+  let h = 2166136261;
+  for (let i = 0; i < token.length; i += 1) {
+    h ^= token.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const idx = Math.abs(h) % dim;
+  const sign = (h & 1) === 0 ? 1 : -1;
+  return { idx, sign };
+}
+
+function l2Normalize(vec: number[]): number[] {
+  let normSq = 0;
+  for (let i = 0; i < vec.length; i += 1) {
+    normSq += vec[i] * vec[i];
+  }
+  const norm = Math.sqrt(normSq);
+  if (!norm) return vec;
+  return vec.map((v) => Number((v / norm).toFixed(6)));
+}
+
+export function computeLocalEmbedding(normalizedText: string): number[] {
+  const vec = new Array<number>(LOCAL_DIM).fill(0);
+  if (!normalizedText) return vec;
+
+  const words = normalizedText.split(' ').filter(Boolean);
+  for (const word of words) {
+    const { idx, sign } = hashTokenToIndex(`w:${word}`);
+    vec[idx] += sign * 2.0;
+
+    // Character 3-grams improve Hebrew/Arabic morphological & typo matching.
+    if (word.length >= 3) {
+      for (let i = 0; i <= word.length - 3; i += 1) {
+        const gram = word.slice(i, i + 3);
+        const { idx: gIdx, sign: gSign } = hashTokenToIndex(`g:${gram}`);
+        vec[gIdx] += gSign * 1.0;
+      }
+    }
+  }
+  return l2Normalize(vec);
+}
+
+function cosineSimilarity(a: number[], b: number[]): number {
+  if (!a.length || a.length !== b.length) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  if (!normA || !normB) return 0;
+  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
+function lexicalOverlapBoost(queryNorm: string, targetNorm: string): number {
+  const qWords = queryNorm.split(' ').filter((w) => w.length >= 2);
+  if (!qWords.length || !targetNorm) return 0;
+  let matched = 0;
+  for (const word of qWords) {
+    if (targetNorm.includes(word)) matched += 1;
+  }
+  return matched / qWords.length;
+}
+
+export interface SemanticStoreOptions {
+  dataDir: string;
+  geminiApiKey?: string;
+  embeddingModel?: string;
+}
+
+interface PersistedSemanticStore {
+  version: number;
+  entries: SemanticMemoryEntry[];
+}
+
+export class SemanticMemoryStore {
+  private readonly filePath: string;
+  private readonly geminiApiKey: string;
+  private readonly embeddingModel: string;
+  private entries: SemanticMemoryEntry[] = [];
+  private initialized = false;
+  private aiClient: GoogleGenAI | null = null;
+
+  constructor(options: SemanticStoreOptions) {
+    this.filePath = resolveSafePath(options.dataDir, 'semantic_memory.json');
+    this.geminiApiKey = String(options.geminiApiKey || '').trim();
+    const candidateModel = String(options.embeddingModel || 'gemini-embedding-2').trim();
+    this.embeddingModel = /^(gemini-embedding-001|text-embedding-004)/i.test(candidateModel)
+      ? 'gemini-embedding-2'
+      : candidateModel;
+    if (this.geminiApiKey) {
+      this.aiClient = new GoogleGenAI({
+        apiKey: this.geminiApiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+    }
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    const loaded = await readJsonFile<PersistedSemanticStore>(this.filePath, { version: 2, entries: [] });
+    this.entries = Array.isArray(loaded.entries) ? loaded.entries.slice(-MAX_ENTRIES) : [];
+    this.initialized = true;
+  }
+
+  private async embed(normalizedText: string): Promise<{ vector: number[]; model: string }> {
+    if (this.aiClient && normalizedText) {
+      try {
+        const res = await this.aiClient.models.embedContent({
+          model: this.embeddingModel,
+          contents: normalizedText,
+        });
+        const values = res.embeddings?.[0]?.values;
+        if (Array.isArray(values) && values.length > 0) {
+          return { vector: l2Normalize(values), model: this.embeddingModel };
+        }
+      } catch {
+        // Fall back gracefully to local deterministic multilingual vector.
+      }
+    }
+    return { vector: computeLocalEmbedding(normalizedText), model: 'local-ngram-v2' };
+  }
+
+  async save(input: {
+    text: string;
+    category?: MemoryCategory;
+    phoneKey?: string;
+    tags?: string[];
+    source?: string;
+  }): Promise<Omit<SemanticMemoryEntry, 'embedding'>> {
+    await this.init();
+    const cleanText = String(input.text || '').trim().slice(0, 4000);
+    if (!cleanText) {
+      throw new Error('Semantic memory text is required');
+    }
+    const category: MemoryCategory =
+      input.category === 'personal' || input.category === 'system' ? input.category : 'business';
+    const normalizedText = normalizeMultilingualText(cleanText);
+    const phoneKey = String(input.phoneKey || '').replace(/[^a-zA-Z0-9_@-]/g, '').slice(0, 80);
+    const tags = Array.isArray(input.tags)
+      ? Array.from(new Set(input.tags.map((t) => String(t || '').trim().slice(0, 40)).filter(Boolean))).slice(0, 12)
+      : [];
+
+    // Deduplicate identical text inside the same category and phone scope.
+    const existing = this.entries.find(
+      (e) => e.category === category && e.phoneKey === phoneKey && e.normalizedText === normalizedText,
+    );
+    if (existing) {
+      const { embedding: _emb, ...rest } = existing;
+      return rest;
+    }
+
+    const { vector, model } = await this.embed(normalizedText);
+    const entry: SemanticMemoryEntry = {
+      id: `mem_${crypto.randomBytes(8).toString('hex')}`,
+      text: cleanText,
+      normalizedText,
+      category,
+      phoneKey,
+      tags,
+      embedding: vector,
+      embeddingModel: model,
+      source: String(input.source || 'api').slice(0, 64),
+      createdAt: new Date().toISOString(),
+    };
+
+    this.entries.push(entry);
+    if (this.entries.length > MAX_ENTRIES) {
+      this.entries = this.entries.slice(-MAX_ENTRIES);
+    }
+    await this.flush();
+
+    const { embedding: _emb, ...publicEntry } = entry;
+    return publicEntry;
+  }
+
+  async search(input: {
+    query: string;
+    category?: MemoryCategory;
+    phoneKey?: string;
+    limit?: number;
+    minScore?: number;
+  }): Promise<SemanticSearchResult[]> {
+    await this.init();
+    const normalizedQuery = normalizeMultilingualText(input.query);
+    if (!normalizedQuery) return [];
+
+    const limit = Math.min(25, Math.max(1, Number(input.limit || 5)));
+    const minScore = Number.isFinite(input.minScore) ? Number(input.minScore) : 0.12;
+    const targetCategory = input.category;
+    const targetPhone = String(input.phoneKey || '').replace(/[^a-zA-Z0-9_@-]/g, '').slice(0, 80);
+
+    const { vector: remoteVec, model: queryModel } = await this.embed(normalizedQuery);
+    const localQueryVec = queryModel === 'local-ngram-v2' ? remoteVec : computeLocalEmbedding(normalizedQuery);
+
+    const scored: SemanticSearchResult[] = [];
+    for (const entry of this.entries) {
+      // Strict category isolation: never cross personal/business boundaries.
+      if (targetCategory && entry.category !== targetCategory) continue;
+      if (targetPhone && entry.phoneKey && entry.phoneKey !== targetPhone) continue;
+
+      const vecScore =
+        entry.embeddingModel === queryModel && entry.embedding.length === remoteVec.length
+          ? cosineSimilarity(remoteVec, entry.embedding)
+          : entry.embeddingModel === 'local-ngram-v2'
+            ? cosineSimilarity(localQueryVec, entry.embedding)
+            : 0;
+      const lexScore = lexicalOverlapBoost(normalizedQuery, entry.normalizedText);
+      const score = Number((vecScore * 0.65 + lexScore * 0.35).toFixed(4));
+
+      if (score >= minScore) {
+        const { embedding: _emb, ...publicEntry } = entry;
+        scored.push({ entry: publicEntry, score });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, limit);
+  }
+
+  count(): number {
+    return this.entries.length;
+  }
+
+  async flush(): Promise<void> {
+    await writeJsonAtomic(this.filePath, {
+      version: 2,
+      entries: this.entries,
+    } satisfies PersistedSemanticStore);
+  }
+}

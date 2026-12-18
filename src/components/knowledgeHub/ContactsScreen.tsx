@@ -352,6 +352,18 @@ export const ContactsScreen: React.FC<ContactsScreenProps> = ({
                     </p>
                   )}
 
+                  {(() => {
+                    const linkedLid = (contact.rawIdentifiers || []).find((id) =>
+                      id.toLowerCase().endsWith('@lid'),
+                    );
+                    if (!linkedLid || contact.phoneKey.startsWith('lid_')) return null;
+                    return (
+                      <p className="truncate font-mono text-[11px] text-[#64748B]" dir="ltr">
+                        {linkedLid}
+                      </p>
+                    );
+                  })()}
+
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#475569]">
                     <span className="font-medium">
                       {roleLabel} · {stageLabel} · {lastSeenLabel}

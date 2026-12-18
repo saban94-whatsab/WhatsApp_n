@@ -951,7 +951,7 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                     {bridgeReachable
                       ? 'שרת מקומי זמין למעבר מיידי'
                       : bridgeStatusError
-                        ? `שרת מקומי לא זמין (${bridgeUrlResolved})`
+                        ? `שרת מקומי לא זמין (${bridgeUrlResolved}) · ${bridgeStatusError}`
                         : `שרת מקומי לא זמין (${bridgeUrlResolved})`}
                   </span>
                 </>

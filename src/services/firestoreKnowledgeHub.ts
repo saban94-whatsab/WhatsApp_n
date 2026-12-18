@@ -159,16 +159,69 @@ export async function saveFullContactCardInFirestore(params: {
     updatedAt: serverTimestamp(),
   });
 
+  const ALLOWED_ROOT_KEYS = new Set([
+    'ownerId',
+    'phoneKey',
+    'rawIdentifiers',
+    'identity',
+    'business_context',
+    'personal_context',
+    'conversation_state',
+    'recent_turns',
+    'createdAt',
+    'updatedAt',
+  ]);
+  const ALLOWED_IDENTITY_KEYS = new Set([
+    'phoneKey',
+    'rawIdentifiers',
+    'displayName',
+    'role',
+    'tier',
+    'isMom',
+    'isFriend',
+    'isHarel',
+    'avatarUrl',
+  ]);
+
   try {
     const ref = doc(db, 'whatsapp_contacts', safePhoneKey);
     const existingSnap = await getDoc(ref);
     if (existingSnap.exists()) {
-      await updateDoc(ref, docFields);
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      const existingIdentity =
+        existingData.identity && typeof existingData.identity === 'object'
+          ? (existingData.identity as Record<string, unknown>)
+          : null;
+      const hasInvalidCreatedAt = !(existingData.createdAt instanceof Timestamp);
+      const hasStrayRootKey = Object.keys(existingData).some((k) => !ALLOWED_ROOT_KEYS.has(k));
+      const hasStrayIdentityKey = existingIdentity
+        ? Object.keys(existingIdentity).some((k) => !ALLOWED_IDENTITY_KEYS.has(k))
+        : true;
+      const hasWrongPhoneKey = existingData.phoneKey !== safePhoneKey;
+
+      try {
+        await updateDoc(ref, docFields);
+      } catch (updateErr) {
+        if (hasInvalidCreatedAt || hasStrayRootKey || hasStrayIdentityKey || hasWrongPhoneKey) {
+          await deleteDoc(ref);
+          await setDoc(
+            ref,
+            sanitizeFirestorePayload({
+              ownerId: sanitizeId(params.uid),
+              phoneKey: safePhoneKey,
+              ...docFields,
+              createdAt: serverTimestamp(),
+            }),
+          );
+        } else {
+          throw updateErr;
+        }
+      }
     } else {
       await setDoc(
         ref,
         sanitizeFirestorePayload({
-          ownerId: sanitizeId(params.contact.ownerId || params.uid),
+          ownerId: sanitizeId(params.uid),
           phoneKey: safePhoneKey,
           ...docFields,
           createdAt: serverTimestamp(),

@@ -1,0 +1,309 @@
+export type ContactCircle = 'owner' | 'customer' | 'family' | 'friend' | 'blocked' | 'unknown';
+
+export type MemoryCategory = 'business' | 'personal' | 'system';
+
+export type BrainProviderName = 'gemini' | 'claude' | 'local';
+
+export type UnloadingType = 'מנוף' | 'רמפה' | 'ידני' | 'עצמי' | '';
+
+export interface ContactTurnRecord {
+  role: 'user' | 'assistant';
+  text: string;
+  mediaSummary?: string;
+  intent?: string;
+  timestamp: string;
+}
+
+export interface ContactIdentity {
+  phoneKey: string;
+  rawIdentifiers: string[];
+  displayName: string;
+  role: ContactCircle;
+  tier: string;
+  isMom: boolean;
+  isFriend: boolean;
+  isHarel: boolean;
+  isPersonalOnly: boolean;
+}
+
+export interface ContactBusinessContext {
+  customerNo: string;
+  companyName: string;
+  sites: string[];
+  defaultUnloading: string;
+  preferredBranch: string;
+  openOrdersSummary: string;
+  lastOrderAt: string;
+}
+
+export interface ContactPersonalContext {
+  relationshipNotes: string;
+  preferences: string;
+  toneRules: string;
+  lastPersonalNoteAt: string;
+}
+
+export interface ContactConversationState {
+  stage: string;
+  lastIntent: string;
+  sharedLocation: Record<string, unknown> | null;
+  lastSeenAt: string;
+  messageCount: number;
+  muted: boolean;
+}
+
+export interface ContactMemoryDocument {
+  ownerId: string;
+  phoneKey: string;
+  rawIdentifiers: string[];
+  identity: ContactIdentity;
+  business_context: ContactBusinessContext;
+  personal_context: ContactPersonalContext;
+  conversation_state: ContactConversationState;
+  recent_turns: ContactTurnRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SemanticMemoryEntry {
+  id: string;
+  text: string;
+  normalizedText: string;
+  category: MemoryCategory;
+  phoneKey: string;
+  tags: string[];
+  embedding: number[];
+  embeddingModel: string;
+  source: string;
+  createdAt: string;
+}
+
+export interface SemanticSearchResult {
+  entry: Omit<SemanticMemoryEntry, 'embedding'>;
+  score: number;
+}
+
+export interface NoaTask {
+  id: string;
+  status: 'active' | 'paused' | 'done';
+  kind: 'work' | 'private';
+  title: string;
+  dueDate: string;
+  dow: number | null;
+  dueTime: string;
+  place: string;
+  notify: boolean;
+  children: string[];
+  lastRunAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CatalogProduct {
+  sku: string;
+  name: string;
+  category: string;
+  unit: string;
+  weightKg?: number;
+  techSpec?: string;
+  deposit?: string;
+  depositSku?: string;
+  warehouse?: string;
+  driver?: string;
+  keywords: string[];
+  isTransport?: boolean;
+  isDeposit?: boolean;
+}
+
+export interface NormalizedOrderLine {
+  lineNumber: number;
+  sku: string;
+  productName: string;
+  quantity: number;
+  unitOrDeposit: string;
+  rawLine: string;
+  matched: boolean;
+  confidence: number;
+}
+
+export interface NormalizedOrderPayload {
+  kind: 'order' | 'inquiry' | 'media_only' | 'self_echo';
+  senderPhone: string;
+  senderName: string;
+  sourceGroupId: string;
+  normalizedText: string;
+  lines: NormalizedOrderLine[];
+  unrecognizedItems: string[];
+  depositsSummary: string;
+  transportSummary: string;
+  comaxCustomerNo: string;
+  address: string;
+  unloadingType: string;
+  requestedTime: string;
+  timestampIl: string;
+  isSelfEcho: boolean;
+}
+
+export type OrderMonitorStatus =
+  | 'pending_rami_approval'
+  | 'approved'
+  | 'comax_recorded'
+  | 'inquiry_only'
+  | 'closed';
+
+export interface OrderMonitorRecord {
+  id: string;
+  status: OrderMonitorStatus;
+  kind: 'order' | 'inquiry' | 'media_only' | 'self_echo';
+  customerPhone: string;
+  customerName: string;
+  chatId: string;
+  sourceGroupId: string;
+  rawRequestText: string;
+  normalizedLines: NormalizedOrderLine[];
+  unrecognizedItems: string[];
+  depositsSummary: string;
+  address: string;
+  unloadingType: string;
+  requestedTime: string;
+  comaxOrderNumber: string;
+  inquiryNote: string;
+  resolved: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  chatId: string;
+  phoneKey: string;
+  role: 'user' | 'assistant' | 'system';
+  text: string;
+  senderName: string;
+  groupId?: string;
+  direction: 'inbound' | 'outbound';
+  timestamp: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface InquiryRecord {
+  id: string;
+  phoneKey: string;
+  displayName: string;
+  reason: string;
+  summary: string;
+  privateForRami: boolean;
+  status: 'open' | 'resolved';
+  createdAt: string;
+  resolvedAt?: string;
+  resolutionNote?: string;
+}
+
+export interface ServerConfig {
+  port: number;
+  host: string;
+  nodeEnv: string;
+  isProd: boolean;
+  dataDir: string;
+  serverSecret: string;
+  allowUnauthLoopbackDev: boolean;
+  allowedOrigins: string[];
+  ownerPhone: string;
+  ownerLid: string;
+  ownerUid: string;
+  dispatchGroupId: string;
+  brainProvider: BrainProviderName;
+  geminiApiKey: string;
+  geminiModel: string;
+  geminiEmbeddingModel: string;
+  anthropicApiKey: string;
+  claudeModel: string;
+  whatsappAccessToken: string;
+  whatsappPhoneNumberId: string;
+  whatsappBusinessAccountId: string;
+  whatsappVerifyToken: string;
+  whatsappApiVersion: string;
+  oneSignalAppId: string;
+  oneSignalRestApiKey: string;
+  oneSignalTargetExternalIds: string[];
+  dynamicConfigUrl: string;
+  sabanBackendUrl: string;
+  ituranUrl: string;
+  rateLimitWindowMs: number;
+  rateLimitMaxRequests: number;
+  maxBodyBytes: string;
+  maxBrainToolRounds: number;
+}
+
+export interface ToolContext {
+  phoneKey: string;
+  chatId: string;
+  contactName: string;
+  circle: ContactCircle;
+  contactDoc: ContactMemoryDocument | null;
+  groupId?: string;
+  isGroup: boolean;
+  requestId: string;
+}
+
+export interface ToolSchema {
+  name: string;
+  description: string;
+  properties: Record<string, { type: string; description: string; enum?: string[] }>;
+  required: string[];
+  allowedCircles: ContactCircle[];
+}
+
+export interface ToolExecutionResult {
+  ok: boolean;
+  tool: string;
+  data?: unknown;
+  error?: string;
+}
+
+export interface ToolAuditEntry {
+  timestamp: string;
+  requestId: string;
+  tool: string;
+  circle: ContactCircle;
+  phoneKey: string;
+  allowed: boolean;
+  ok: boolean;
+  error?: string;
+}
+
+export interface BrainToolCall {
+  id?: string;
+  name: string;
+  input: Record<string, unknown>;
+}
+
+export interface BrainProviderResponse {
+  provider: BrainProviderName;
+  model: string;
+  text: string;
+  toolCalls: BrainToolCall[];
+}
+
+export interface BrainLoopResult {
+  reply: string;
+  provider: BrainProviderName;
+  model: string;
+  circle: ContactCircle;
+  toolCallsExecuted: Array<{ tool: string; ok: boolean; error?: string }>;
+  blocked: boolean;
+  reason?: string;
+}
+
+export interface LiveConfigState {
+  version: number;
+  commandMode: 'auto' | 'manual' | 'paused';
+  allMuted: boolean;
+  ownerPhone: string;
+  dispatchGroupId: string;
+  brainProvider: BrainProviderName;
+  friendsList: string[];
+  mutedChats: Record<string, boolean>;
+  routes: Array<{ id: string; groupId: string; label: string; enabled: boolean }>;
+  updatedAt: string;
+}

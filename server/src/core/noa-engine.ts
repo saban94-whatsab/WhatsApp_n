@@ -1,0 +1,90 @@
+import type { ServerConfig } from '../types/index.ts';
+import { ContactMemoryStore } from '../memory/contact-memory.ts';
+import { OrderMonitorStore } from '../memory/order-monitor-store.ts';
+import { SemanticMemoryStore } from '../memory/semantic-store.ts';
+import { TaskStore } from '../memory/task-store.ts';
+import { CatalogMatcher } from '../integrations/catalog-matcher.ts';
+import { OrderNormalizer } from '../integrations/order-normalizer.ts';
+import { DynamicConfigManager } from '../integrations/dynamic-config.ts';
+import { OneSignalClient } from '../integrations/onesignal.ts';
+import { DetachedWhatsappBridge, type WhatsappBridgeAdapter } from '../integrations/whatsapp-bridge.ts';
+import { WhatsappCloudClient } from '../integrations/whatsapp-cloud.ts';
+import { createBuiltinToolRegistry } from '../tools/builtin-tools.ts';
+import type { BrainToolRegistry } from '../tools/registry.ts';
+import { BrainProviderRouter } from '../brain/provider-router.ts';
+import { NoaOrchestrator } from './orchestrator.ts';
+
+export class NoaEngine {
+  readonly config: ServerConfig;
+  readonly contacts: ContactMemoryStore;
+  readonly semanticMemory: SemanticMemoryStore;
+  readonly tasks: TaskStore;
+  readonly monitors: OrderMonitorStore;
+  readonly catalog: CatalogMatcher;
+  readonly normalizer: OrderNormalizer;
+  readonly dynamicConfig: DynamicConfigManager;
+  readonly oneSignal: OneSignalClient;
+  readonly whatsappCloud: WhatsappCloudClient;
+  readonly whatsappBridge: WhatsappBridgeAdapter;
+  readonly toolRegistry: BrainToolRegistry;
+  readonly providerRouter: BrainProviderRouter;
+  readonly orchestrator: NoaOrchestrator;
+
+  constructor(config: ServerConfig, bridge?: WhatsappBridgeAdapter) {
+    this.config = config;
+    this.contacts = new ContactMemoryStore({ dataDir: config.dataDir, ownerUid: config.ownerUid });
+    this.semanticMemory = new SemanticMemoryStore({
+      dataDir: config.dataDir,
+      geminiApiKey: config.geminiApiKey,
+      embeddingModel: config.geminiEmbeddingModel,
+    });
+    this.tasks = new TaskStore({ dataDir: config.dataDir });
+    this.monitors = new OrderMonitorStore({ dataDir: config.dataDir });
+    this.catalog = new CatalogMatcher();
+    this.normalizer = new OrderNormalizer(this.catalog);
+    this.dynamicConfig = new DynamicConfigManager(config);
+    this.oneSignal = new OneSignalClient(config);
+    this.whatsappCloud = new WhatsappCloudClient(config);
+    this.whatsappBridge = bridge || new DetachedWhatsappBridge();
+    this.toolRegistry = createBuiltinToolRegistry({
+      contacts: this.contacts,
+      semanticMemory: this.semanticMemory,
+      tasks: this.tasks,
+      monitors: this.monitors,
+      catalog: this.catalog,
+      normalizer: this.normalizer,
+      oneSignal: this.oneSignal,
+    });
+    this.providerRouter = new BrainProviderRouter(config);
+    this.orchestrator = new NoaOrchestrator(
+      config,
+      this.contacts,
+      this.semanticMemory,
+      this.monitors,
+      this.dynamicConfig,
+      this.providerRouter,
+      this.toolRegistry,
+    );
+  }
+
+  async init(): Promise<void> {
+    await Promise.all([
+      this.contacts.init(),
+      this.semanticMemory.init(),
+      this.tasks.init(),
+      this.monitors.init(),
+      this.dynamicConfig.init(),
+    ]);
+  }
+
+  async flushAndClose(): Promise<void> {
+    this.monitors.closeAllSseClients();
+    await Promise.all([
+      this.contacts.flush(),
+      this.semanticMemory.flush(),
+      this.tasks.flush(),
+      this.monitors.flush(),
+      this.dynamicConfig.flush(),
+    ]);
+  }
+}

@@ -1,0 +1,304 @@
+import crypto from 'node:crypto';
+import type { Response } from 'express';
+import type {
+  ChatMessageRecord,
+  InquiryRecord,
+  OrderMonitorRecord,
+  NormalizedOrderLine,
+} from '../types/index.ts';
+import { readJsonFile, resolveSafePath, writeJsonAtomic } from './json-atomic.ts';
+
+const MAX_MONITORS = 500;
+const MAX_MESSAGES = 2000;
+const MAX_INQUIRIES = 500;
+
+interface PersistedMonitorState {
+  version: number;
+  monitors: OrderMonitorRecord[];
+  messages: ChatMessageRecord[];
+  inquiries: InquiryRecord[];
+}
+
+export class OrderMonitorStore {
+  private readonly filePath: string;
+  private monitors: OrderMonitorRecord[] = [];
+  private messages: ChatMessageRecord[] = [];
+  private inquiries: InquiryRecord[] = [];
+  private sseClients = new Set<Response>();
+  private initialized = false;
+
+  constructor(options: { dataDir: string }) {
+    this.filePath = resolveSafePath(options.dataDir, 'order_monitors_state.json');
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    const loaded = await readJsonFile<PersistedMonitorState>(this.filePath, {
+      version: 2,
+      monitors: [],
+      messages: [],
+      inquiries: [],
+    });
+    this.monitors = Array.isArray(loaded.monitors) ? loaded.monitors.slice(-MAX_MONITORS) : [];
+    this.messages = Array.isArray(loaded.messages) ? loaded.messages.slice(-MAX_MESSAGES) : [];
+    this.inquiries = Array.isArray(loaded.inquiries) ? loaded.inquiries.slice(-MAX_INQUIRIES) : [];
+    this.initialized = true;
+  }
+
+  // --- SSE streaming ---
+  addSseClient(res: Response): () => void {
+    this.sseClients.add(res);
+    return () => {
+      this.sseClients.delete(res);
+    };
+  }
+
+  broadcast(event: string, payload: unknown): void {
+    const chunk = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const client of Array.from(this.sseClients)) {
+      if (client.writableEnded) {
+        this.sseClients.delete(client);
+        continue;
+      }
+      client.write(chunk);
+    }
+  }
+
+  // --- Order Monitors ---
+  listMonitors(limit = 100): OrderMonitorRecord[] {
+    return [...this.monitors]
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, Math.min(300, Math.max(1, limit)));
+  }
+
+  getMonitor(id: string): OrderMonitorRecord | null {
+    return this.monitors.find((m) => m.id === id) || null;
+  }
+
+  async upsertMonitor(input: Omit<OrderMonitorRecord, 'id' | 'createdAt' | 'updatedAt' | 'resolved' | 'comaxOrderNumber' | 'inquiryNote'> & {
+    id?: string;
+    comaxOrderNumber?: string;
+    inquiryNote?: string;
+    resolved?: boolean;
+  }): Promise<OrderMonitorRecord> {
+    await this.init();
+    const now = new Date().toISOString();
+    const existing = input.id ? this.monitors.find((m) => m.id === input.id) : null;
+    if (existing) {
+      Object.assign(existing, input, { updatedAt: now });
+      await this.flush();
+      this.broadcast('order_monitor', existing);
+      return existing;
+    }
+
+    const record: OrderMonitorRecord = {
+      id: input.id || `ord_${crypto.randomBytes(5).toString('hex')}`,
+      status: input.status,
+      kind: input.kind,
+      customerPhone: input.customerPhone,
+      customerName: input.customerName,
+      chatId: input.chatId,
+      sourceGroupId: input.sourceGroupId,
+      rawRequestText: input.rawRequestText,
+      normalizedLines: input.normalizedLines,
+      unrecognizedItems: input.unrecognizedItems,
+      depositsSummary: input.depositsSummary,
+      address: input.address,
+      unloadingType: input.unloadingType,
+      requestedTime: input.requestedTime,
+      comaxOrderNumber: input.comaxOrderNumber || '',
+      inquiryNote: input.inquiryNote || '',
+      resolved: Boolean(input.resolved),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.monitors.push(record);
+    if (this.monitors.length > MAX_MONITORS) {
+      this.monitors = this.monitors.slice(-MAX_MONITORS);
+    }
+    await this.flush();
+    this.broadcast('order_monitor', record);
+    return record;
+  }
+
+  async approveMonitor(id: string): Promise<OrderMonitorRecord | null> {
+    await this.init();
+    const rec = this.getMonitor(id);
+    if (!rec) return null;
+    rec.status = 'approved';
+    rec.updatedAt = new Date().toISOString();
+    await this.flush();
+    this.broadcast('order_monitor', rec);
+    return rec;
+  }
+
+  async matchMonitorItem(id: string, lineNumber: number, match: Partial<NormalizedOrderLine>): Promise<OrderMonitorRecord | null> {
+    await this.init();
+    const rec = this.getMonitor(id);
+    if (!rec) return null;
+    const line = rec.normalizedLines.find((l) => l.lineNumber === lineNumber);
+    if (line) {
+      if (match.sku) line.sku = match.sku;
+      if (match.productName) line.productName = match.productName;
+      if (typeof match.quantity === 'number' && Number.isFinite(match.quantity)) line.quantity = match.quantity;
+      if (match.unitOrDeposit !== undefined) line.unitOrDeposit = match.unitOrDeposit;
+      line.matched = true;
+      line.confidence = 1;
+      rec.unrecognizedItems = rec.normalizedLines.filter((l) => !l.matched).map((l) => l.rawLine);
+    }
+    rec.updatedAt = new Date().toISOString();
+    await this.flush();
+    this.broadcast('order_monitor', rec);
+    return rec;
+  }
+
+  async recordComax(id: string, comaxOrderNumber: string, unloadingType?: string): Promise<OrderMonitorRecord | null> {
+    await this.init();
+    const rec = this.getMonitor(id);
+    if (!rec) return null;
+    rec.comaxOrderNumber = String(comaxOrderNumber || '').trim().slice(0, 64);
+    rec.status = 'comax_recorded';
+    rec.resolved = true;
+    // Closing Comax loop automatically clears open unrecognized items for this order.
+    rec.unrecognizedItems = [];
+    if (unloadingType) rec.unloadingType = unloadingType;
+    rec.updatedAt = new Date().toISOString();
+    await this.flush();
+    this.broadcast('order_monitor', rec);
+    return rec;
+  }
+
+  async markMonitorInquiry(id: string, note: string): Promise<OrderMonitorRecord | null> {
+    await this.init();
+    const rec = this.getMonitor(id);
+    if (!rec) return null;
+    rec.status = 'inquiry_only';
+    rec.inquiryNote = String(note || '').trim().slice(0, 1000);
+    rec.updatedAt = new Date().toISOString();
+    await this.flush();
+    this.broadcast('order_monitor', rec);
+    return rec;
+  }
+
+  // --- Messages ---
+  async appendMessage(input: Omit<ChatMessageRecord, 'id' | 'timestamp'> & { id?: string; timestamp?: string }): Promise<ChatMessageRecord> {
+    await this.init();
+    const msg: ChatMessageRecord = {
+      id: input.id || `msg_${crypto.randomBytes(6).toString('hex')}`,
+      chatId: input.chatId,
+      phoneKey: input.phoneKey,
+      role: input.role,
+      text: String(input.text || '').slice(0, 4000),
+      senderName: String(input.senderName || '').slice(0, 120),
+      groupId: input.groupId,
+      direction: input.direction,
+      timestamp: input.timestamp || new Date().toISOString(),
+      meta: input.meta,
+    };
+    this.messages.push(msg);
+    if (this.messages.length > MAX_MESSAGES) {
+      this.messages = this.messages.slice(-MAX_MESSAGES);
+    }
+    await this.flush();
+    this.broadcast('message', msg);
+    return msg;
+  }
+
+  listMessages(opts: { chatId?: string; phoneKey?: string; limit?: number } = {}): ChatMessageRecord[] {
+    const limit = Math.min(300, Math.max(1, opts.limit || 100));
+    const filtered = this.messages.filter((m) => {
+      if (opts.chatId && m.chatId !== opts.chatId) return false;
+      if (opts.phoneKey && m.phoneKey !== opts.phoneKey) return false;
+      return true;
+    });
+    return filtered.slice(-limit);
+  }
+
+  // --- Inquiries ---
+  async createInquiry(input: {
+    phoneKey: string;
+    displayName: string;
+    reason: string;
+    summary: string;
+    privateForRami?: boolean;
+  }): Promise<InquiryRecord> {
+    await this.init();
+    const inquiry: InquiryRecord = {
+      id: `inq_${crypto.randomBytes(5).toString('hex')}`,
+      phoneKey: input.phoneKey,
+      displayName: input.displayName,
+      reason: String(input.reason || '').slice(0, 240),
+      summary: String(input.summary || '').slice(0, 1500),
+      privateForRami: Boolean(input.privateForRami),
+      status: 'open',
+      createdAt: new Date().toISOString(),
+    };
+    this.inquiries.unshift(inquiry);
+    if (this.inquiries.length > MAX_INQUIRIES) {
+      this.inquiries = this.inquiries.slice(0, MAX_INQUIRIES);
+    }
+    await this.flush();
+    this.broadcast('inquiry', inquiry);
+    return inquiry;
+  }
+
+  listInquiries(onlyOpen = false): InquiryRecord[] {
+    return onlyOpen ? this.inquiries.filter((i) => i.status === 'open') : [...this.inquiries];
+  }
+
+  async resolveInquiries(opts: { id?: string; phoneKey?: string; nameHint?: string; note?: string }): Promise<InquiryRecord[]> {
+    await this.init();
+    const now = new Date().toISOString();
+    const matched: InquiryRecord[] = [];
+    for (const inq of this.inquiries) {
+      if (inq.status === 'resolved') continue;
+      const byId = Boolean(opts.id && inq.id === opts.id);
+      const byPhone = Boolean(opts.phoneKey && inq.phoneKey === opts.phoneKey);
+      const byName = Boolean(
+        opts.nameHint && inq.displayName.toLowerCase().includes(opts.nameHint.toLowerCase()),
+      );
+      if (byId || byPhone || byName) {
+        inq.status = 'resolved';
+        inq.resolvedAt = now;
+        inq.resolutionNote = String(opts.note || 'Resolved').slice(0, 400);
+        matched.push(inq);
+      }
+    }
+    if (matched.length > 0) {
+      await this.flush();
+      this.broadcast('inquiries_resolved', { ids: matched.map((m) => m.id) });
+    }
+    return matched;
+  }
+
+  closeAllSseClients(): void {
+    for (const res of Array.from(this.sseClients)) {
+      try {
+        res.end();
+      } catch {
+        // Ignore already-closed streams.
+      }
+    }
+    this.sseClients.clear();
+  }
+
+  stats() {
+    return {
+      monitors: this.monitors.length,
+      openMonitors: this.monitors.filter((m) => !m.resolved).length,
+      messages: this.messages.length,
+      openInquiries: this.inquiries.filter((i) => i.status === 'open').length,
+      sseClients: this.sseClients.size,
+    };
+  }
+
+  async flush(): Promise<void> {
+    await writeJsonAtomic(this.filePath, {
+      version: 2,
+      monitors: this.monitors,
+      messages: this.messages,
+      inquiries: this.inquiries,
+    } satisfies PersistedMonitorState);
+  }
+}
