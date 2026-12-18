@@ -302,6 +302,9 @@ export interface BrainLoopResult {
   toolCallsExecuted: Array<{ tool: string; ok: boolean; error?: string }>;
   blocked: boolean;
   reason?: string;
+  aiFailed?: boolean;
+  fallbackUsed?: boolean;
+  retryAttempts?: number;
 }
 
 export interface LiveConfigState {

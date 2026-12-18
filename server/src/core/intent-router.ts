@@ -1,6 +1,7 @@
 import type { ContactCircle } from '../types/index.ts';
 
 export type DetectedIntent =
+  | 'capabilities_report'
   | 'daily_report'
   | 'task_command'
   | 'order_request'
@@ -17,6 +18,13 @@ export function routeIntent(text: string, circle: ContactCircle): IntentRouteRes
   const clean = String(text || '').trim();
   if (!clean || circle === 'blocked') {
     return { intent: 'general_chat', suggestedTools: [] };
+  }
+
+  if (/(הציגי.*יכולות|כל היכולות|רשימת יכולות|מה היכולות|איזה כלים יש|מה את יודעת לעשות|capabilities)/i.test(clean)) {
+    return {
+      intent: 'capabilities_report',
+      suggestedTools: [],
+    };
   }
 
   if (circle === 'owner' && /דוח יומי|סיכום יומי|מה המצב/.test(clean)) {

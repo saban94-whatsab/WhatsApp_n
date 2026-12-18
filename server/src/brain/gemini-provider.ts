@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import type { BrainProviderResponse, BrainToolCall, ServerConfig, ToolSchema } from '../types/index.ts';
+import { runWithRetry, type RetryOptions } from './resilience.ts';
 
 export interface ProviderTurnRequest {
   systemPrompt: string;
@@ -9,15 +10,28 @@ export interface ProviderTurnRequest {
   toolResults?: Array<{ id?: string; name: string; result: unknown }>;
 }
 
+export interface GeminiProviderOptions {
+  retry?: Omit<RetryOptions, 'provider'>;
+  createInteractionFn?: (params: Record<string, unknown>) => Promise<{ steps?: unknown[] }>;
+}
+
 export class GeminiBrainProvider {
   readonly name = 'gemini' as const;
   private readonly apiKey: string;
   readonly model: string;
   private client: GoogleGenAI | null = null;
+  private readonly retryOptions: Omit<RetryOptions, 'provider'>;
+  private readonly createInteractionFn?: (params: Record<string, unknown>) => Promise<{ steps?: unknown[] }>;
+  lastRetryCount = 0;
 
-  constructor(config: Pick<ServerConfig, 'geminiApiKey' | 'geminiModel'>) {
+  constructor(
+    config: Pick<ServerConfig, 'geminiApiKey' | 'geminiModel'>,
+    options: GeminiProviderOptions = {},
+  ) {
     this.apiKey = config.geminiApiKey;
     this.model = config.geminiModel || 'gemini-4-hydrogen';
+    this.retryOptions = options.retry || {};
+    this.createInteractionFn = options.createInteractionFn;
     if (this.apiKey) {
       this.client = new GoogleGenAI({
         apiKey: this.apiKey,
@@ -27,11 +41,11 @@ export class GeminiBrainProvider {
   }
 
   isAvailable(): boolean {
-    return Boolean(this.client);
+    return Boolean(this.client || this.createInteractionFn);
   }
 
   async generate(req: ProviderTurnRequest): Promise<BrainProviderResponse> {
-    if (!this.client) {
+    if (!this.isAvailable()) {
       throw new Error('Gemini API key not configured');
     }
 
@@ -65,13 +79,33 @@ export class GeminiBrainProvider {
       },
     }));
 
-    const interaction = await this.client.interactions.create({
+    const payload = {
       model: this.model,
       system_instruction: req.systemPrompt,
       input: composedInput,
       store: false,
       ...(interactionTools.length > 0 ? { tools: interactionTools } : {}),
-    });
+    };
+
+    const { result: interaction, attempts } = await runWithRetry(
+      async () => {
+        if (this.createInteractionFn) {
+          return this.createInteractionFn(payload);
+        }
+        return this.client!.interactions.create(payload);
+      },
+      {
+        provider: 'gemini',
+        maxRetries: this.retryOptions.maxRetries ?? 2,
+        baseDelayMs: this.retryOptions.baseDelayMs ?? 400,
+        maxDelayMs: this.retryOptions.maxDelayMs ?? 6000,
+        timeoutMs: this.retryOptions.timeoutMs ?? 15_000,
+        sleepFn: this.retryOptions.sleepFn,
+        randomFn: this.retryOptions.randomFn,
+        onLog: this.retryOptions.onLog,
+      },
+    );
+    this.lastRetryCount = Math.max(0, attempts - 1);
 
     const steps = Array.isArray(interaction.steps) ? interaction.steps : [];
     const textParts: string[] = [];

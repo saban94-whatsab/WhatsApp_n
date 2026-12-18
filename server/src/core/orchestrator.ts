@@ -84,7 +84,15 @@ export class NoaOrchestrator {
     });
 
     const routed = routeIntent(input.text, circle);
-    const deterministicTools = input.requestedTools?.length ? input.requestedTools : routed.suggestedTools;
+    // When an AI provider is active, avoid firing side-effecting business pre-tools before reasoning succeeds
+    // (explicit requestedTools from owner/tests still run through normal permission checks).
+    const deterministicTools = input.requestedTools?.length
+      ? input.requestedTools
+      : this.router.getActiveProviderName() === 'local'
+        ? routed.suggestedTools
+        : routed.intent === 'capabilities_report'
+          ? []
+          : [];
 
     const result = await runBrainLoop({
       input: {
@@ -99,6 +107,7 @@ export class NoaOrchestrator {
         isGroup,
         maxRounds: this.config.maxBrainToolRounds,
         sourceMessageId: input.sourceMessageId,
+        intent: routed.intent,
       },
       router: this.router,
       registry: this.registry,

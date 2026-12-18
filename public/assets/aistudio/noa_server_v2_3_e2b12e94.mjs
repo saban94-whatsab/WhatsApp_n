@@ -7266,9 +7266,79 @@ function activeBrainProvider() {
   return String(process.env.BRAIN_PROVIDER || LIVE_CONFIG.brainProvider || 'gemini').toLowerCase();
 }
 
+function hasGeminiConfigured() {
+  return (RAW_GEMINI_KEYS.length > 0) || Boolean(GEMINI_API_KEY || GEMINI_BACKUP_KEY);
+}
+function hasClaudeConfigured() {
+  return Boolean(process.env.ANTHROPIC_API_KEY);
+}
 function brainAvailable() {
-  if (activeBrainProvider() === 'claude') return !!process.env.ANTHROPIC_API_KEY;
-  return RAW_GEMINI_KEYS.length > 0;
+  return hasGeminiConfigured() || hasClaudeConfigured();
+}
+const brainToolHealth = new Map();
+let lastBrainFailureInfo = null;
+const processedInboundWaIds = new Set();
+
+function parseRetryAfterMsNoa(headerValue, maxMs = 15000) {
+  if (!headerValue) return null;
+  const raw = String(headerValue).trim();
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const ms = Math.ceil(Number(raw) * 1000);
+    return Number.isFinite(ms) && ms > 0 ? Math.min(maxMs, ms) : null;
+  }
+  const ts = Date.parse(raw);
+  if (Number.isFinite(ts)) {
+    const delta = ts - Date.now();
+    return delta > 0 ? Math.min(maxMs, delta) : null;
+  }
+  return null;
+}
+
+function computeBackoffMsNoa(retryIndex, retryAfterMs, baseMs = 450, maxMs = 6000) {
+  if (typeof retryAfterMs === 'number' && retryAfterMs > 0) {
+    return Math.min(maxMs, Math.ceil(retryAfterMs));
+  }
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, retryIndex));
+  return Math.max(100, Math.min(maxMs, Math.floor(exp * (0.5 + Math.random() * 0.5))));
+}
+
+function isRetryableHttpStatusNoa(status, bodyText) {
+  const txt = String(bodyText || '').toUpperCase();
+  if (status === 503 || txt.includes('UNAVAILABLE') || txt.includes('OVERLOADED')) return true;
+  if (status === 429 || txt.includes('RESOURCE_EXHAUSTED') || txt.includes('QUOTA')) return true;
+  if (status >= 500 && status <= 599) return true;
+  return false;
+}
+
+function buildRealCapabilitiesReportNoa(circle) {
+  const { tools, toolsets } = getBrainToolsRegistry();
+  const registered = Object.keys(tools || {});
+  const allowedSet = new Set(toolsets[circle] || []);
+  const available = [];
+  const failed = [];
+  const requiresPermission = [];
+  const untested = [];
+  for (const name of registered) {
+    if (!allowedSet.has(name)) {
+      requiresPermission.push(name);
+      continue;
+    }
+    const st = brainToolHealth.get(name);
+    if (!st) untested.push(name);
+    else if (st.status === 'failed') failed.push(name + ' (' + st.error + ')');
+    else if (st.status === 'ok') available.push(name);
+    else untested.push(name);
+  }
+  const lines = [
+    '📋 *דוח יכולות אמיתי ממאגר הכלים (ללא הצהרות שווא):*',
+    '• *כלים רשומים (' + registered.length + '):* ' + (registered.join(', ') || 'אין'),
+    '• *כלים זמינים שאומתו בריצה (' + available.length + '):* ' + (available.join(', ') || 'אין כלים שאומתו עדיין'),
+    '• *כלים שנכשלו (' + failed.length + '):* ' + (failed.join(', ') || 'אין'),
+    '• *כלים הדורשים הרשאה (' + requiresPermission.length + '):* ' + (requiresPermission.join(', ') || 'אין'),
+    '• *כלים שטרם נבדקו בריצה (' + untested.length + '):* ' + (untested.join(', ') || 'אין'),
+    '• *ספקי AI:* מועדף=' + activeBrainProvider() + ' | Gemini=' + (hasGeminiConfigured() ? 'מוגדר' : 'לא מוגדר') + ' | Claude=' + (hasClaudeConfigured() ? 'מוגדר' : 'לא מוגדר') + (lastBrainFailureInfo ? (' | כשל אחרון: ' + lastBrainFailureInfo.provider + ' (' + lastBrainFailureInfo.status + ')') : '')
+  ];
+  return lines.join('\n');
 }
 
 async function runBrainTool(name, input, ctx) {
@@ -7629,9 +7699,14 @@ async function geminiLoop({ system, toolNames, history, userText, ctx }) {
           break;
         }
         const errBody = await res.text().catch(() => '');
-        console.warn('❌ Gemini brain HTTP', res.status, errBody.slice(0, 240));
-        if (res.status === 429 && retry === 0) {
-          await new Promise((r) => setTimeout(r, 900));
+        const retryAfterMs = parseRetryAfterMsNoa(res.headers.get('retry-after'));
+        const retryable = isRetryableHttpStatusNoa(res.status, errBody);
+        lastBrainFailureInfo = { provider: 'gemini', status: res.status, retryable, at: new Date().toISOString(), detail: errBody.slice(0, 140) };
+        console.warn('❌ Gemini brain HTTP', res.status, 'retry=' + (retry + 1) + '/2 retryable=' + retryable, errBody.slice(0, 200));
+        if (retryable && retry < 1) {
+          const delayMs = computeBackoffMsNoa(retry, retryAfterMs, 500, 6000);
+          console.warn('⏳ Gemini backoff retry in ' + delayMs + 'ms (retryAfter=' + (retryAfterMs ?? 'none') + ')');
+          await new Promise((r) => setTimeout(r, delayMs));
           continue;
         }
         break;
@@ -7645,7 +7720,14 @@ async function geminiLoop({ system, toolNames, history, userText, ctx }) {
     contents.push({ role: 'model', parts });
     const responses = [];
     for (const p of calls) {
+      const fp = p.functionCall.name + ':' + JSON.stringify(p.functionCall.args || {});
+      if (ctx._executedToolFingerprints && ctx._executedToolFingerprints.has(fp)) {
+        responses.push({ functionResponse: { name: p.functionCall.name, response: { result: { ok: true, skipped: true, reason: 'already_executed_in_turn' } } } });
+        continue;
+      }
+      if (ctx._executedToolFingerprints) ctx._executedToolFingerprints.add(fp);
       const result = await runBrainTool(p.functionCall.name, p.functionCall.args || {}, ctx);
+      brainToolHealth.set(p.functionCall.name, result?.ok === false ? { status: 'failed', error: String(result.error || 'failed').slice(0, 80) } : { status: 'ok' });
       responses.push({ functionResponse: { name: p.functionCall.name, response: { result } } });
     }
     contents.push({ role: 'user', parts: responses });
@@ -7666,16 +7748,40 @@ async function claudeLoop({ system, toolNames, history, userText, ctx }) {
   const maxRounds = Number(LIVE_CONFIG.maxRounds || 6);
 
   for (let round = 0; round < maxRounds; round++) {
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'x-api-key': process.env.ANTHROPIC_API_KEY,
-        'anthropic-version': '2023-06-01',
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({ model, max_tokens: 1000, system, ...(tools.length ? { tools } : {}), messages: msgs })
-    });
-    if (!res.ok) return null;
+    let res = null;
+    for (let retry = 0; retry < 2; retry++) {
+      try {
+        const candidate = await fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          headers: {
+            'x-api-key': process.env.ANTHROPIC_API_KEY,
+            'anthropic-version': '2023-06-01',
+            'content-type': 'application/json'
+          },
+          signal: AbortSignal.timeout(20000),
+          body: JSON.stringify({ model, max_tokens: 1000, system, ...(tools.length ? { tools } : {}), messages: msgs })
+        });
+        if (candidate.ok) { res = candidate; break; }
+        const errBody = await candidate.text().catch(() => '');
+        const retryAfterMs = parseRetryAfterMsNoa(candidate.headers.get('retry-after'));
+        const retryable = isRetryableHttpStatusNoa(candidate.status, errBody);
+        lastBrainFailureInfo = { provider: 'claude', status: candidate.status, retryable, at: new Date().toISOString(), detail: errBody.slice(0, 140) };
+        console.warn('❌ Claude brain HTTP', candidate.status, 'retry=' + (retry + 1) + '/2 retryable=' + retryable, errBody.slice(0, 180));
+        if (retryable && retry < 1) {
+          await new Promise((r) => setTimeout(r, computeBackoffMsNoa(retry, retryAfterMs, 500, 5000)));
+          continue;
+        }
+        break;
+      } catch (err) {
+        lastBrainFailureInfo = { provider: 'claude', status: 'TIMEOUT_OR_NET', retryable: true, at: new Date().toISOString(), detail: String(err?.message || err).slice(0, 140) };
+        console.warn('❌ Claude brain network/timeout retry=' + (retry + 1) + '/2:', err?.message || err);
+        if (retry < 1) {
+          await new Promise((r) => setTimeout(r, computeBackoffMsNoa(retry, null, 500, 4000)));
+          continue;
+        }
+      }
+    }
+    if (!res) return null;
     const data = await res.json();
     msgs.push({ role: 'assistant', content: data.content });
     if (data.stop_reason !== 'tool_use') {
@@ -7683,7 +7789,15 @@ async function claudeLoop({ system, toolNames, history, userText, ctx }) {
     }
     const results = [];
     for (const b of data.content.filter((x) => x.type === 'tool_use')) {
-      results.push({ type: 'tool_result', tool_use_id: b.id, content: JSON.stringify(await runBrainTool(b.name, b.input || {}, ctx)) });
+      const fp = b.name + ':' + JSON.stringify(b.input || {});
+      if (ctx._executedToolFingerprints && ctx._executedToolFingerprints.has(fp)) {
+        results.push({ type: 'tool_result', tool_use_id: b.id, content: JSON.stringify({ ok: true, skipped: true, reason: 'already_executed_in_turn' }) });
+        continue;
+      }
+      if (ctx._executedToolFingerprints) ctx._executedToolFingerprints.add(fp);
+      const toolOut = await runBrainTool(b.name, b.input || {}, ctx);
+      brainToolHealth.set(b.name, toolOut?.ok === false ? { status: 'failed', error: String(toolOut.error || 'failed').slice(0, 80) } : { status: 'ok' });
+      results.push({ type: 'tool_result', tool_use_id: b.id, content: JSON.stringify(toolOut) });
     }
     msgs.push({ role: 'user', content: results });
   }
@@ -7695,9 +7809,28 @@ async function runBrainLoop({ system, circle, historyKey, userText, ctx }) {
   const maxHistory = Number(LIVE_CONFIG.maxHistory || 16);
   const hist = brainHistories.get(historyKey) || [];
   const toolNames = Array.isArray(ctx.allowedToolsOverride) ? ctx.allowedToolsOverride : (toolsets[circle] || []);
-  const args = { system, toolNames, history: hist.slice(-maxHistory), userText, ctx: { ...ctx, circle } };
-  const reply = activeBrainProvider() === 'claude' ? await claudeLoop(args) : await geminiLoop(args);
+  const sharedToolFingerprints = new Set();
+  const args = { system, toolNames, history: hist.slice(-maxHistory), userText, ctx: { ...ctx, circle, _executedToolFingerprints: sharedToolFingerprints } };
+  const preferred = activeBrainProvider();
+  const order = preferred === 'claude' ? ['claude', 'gemini'] : ['gemini', 'claude'];
+  let reply = null;
+  for (const prov of order) {
+    if (prov === 'gemini' && !hasGeminiConfigured()) continue;
+    if (prov === 'claude' && !hasClaudeConfigured()) continue;
+    try {
+      reply = prov === 'claude' ? await claudeLoop(args) : await geminiLoop(args);
+    } catch (provErr) {
+      lastBrainFailureInfo = { provider: prov, status: 'EXCEPTION', retryable: true, at: new Date().toISOString(), detail: String(provErr?.message || provErr).slice(0, 140) };
+      console.warn('❌ Brain provider ' + prov + ' threw:', provErr?.message || provErr);
+      reply = null;
+    }
+    if (reply) break;
+    if (prov !== order[order.length - 1]) {
+      console.warn('🔄 [BrainFallback] ' + prov + ' failed — trying secondary provider');
+    }
+  }
   if (reply) {
+    lastBrainFailureInfo = null;
     hist.push({ role: 'user', text: userText }, { role: 'assistant', text: reply });
     brainHistories.set(historyKey, hist.slice(-maxHistory));
   }
@@ -8635,6 +8768,13 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
   }
 
   const sessFallback = getCustomerSessionState(msg.from, contactDoc);
+  if (brainAvailable() && lastBrainFailureInfo) {
+    const outageMsg = 'מצטערת, מנוע ה-AI אינו זמין כרגע עקב תקלה זמנית. ההודעה נשמרה ולא בוצעה פעולה עסקית אוטומטית מהשיחה — נסה שוב בעוד מספר רגעים.';
+    await sendAsNoa(msg.from, outageMsg, msg);
+    commitTurn(outageMsg, personalOnly ? 'PERSONAL' : currentStage, 'AI_OUTAGE_NOTICE');
+    return;
+  }
+
   if (sessFallback.lastProduct && (currentStage === 'NEW_ORDER' || currentStage === 'SCHEDULE_DELIVERY' || (currentStage === 'PRODUCT_CARD' && /\d/.test(text)))) {
     const prod = sessFallback.lastProduct;
     const storedLoc = customerLocationContext.get(msg.from) || contactDoc?.conversation_state?.sharedLocation;
@@ -8887,9 +9027,13 @@ async function handleRamiControlCommand(msg) {
     return true;
   }
 
+  if (/(הציגי.*יכולות|כל היכולות|רשימת יכולות|מה היכולות|איזה כלים יש)/.test(textNorm)) {
+    await replyTarget(buildRealCapabilitiesReportNoa('owner'));
+    return true;
+  }
+
   if (textNorm === 'מצב' || textNorm === 'סטטוס' || textNorm === 'נועה מצב' || textNorm === 'בדיקת בעלים') {
-    const { tools, toolsets } = getBrainToolsRegistry();
-    await replyTarget(`🫡 *סטטוס נועה AI (v${LIVE_CONFIG.version}):*\n• ערוץ בעלים פעיל: ${getOwnerPhone()} / ${onlyDigits(getOwnerLidJid())}\n• מצב פיקוד: ${agentState.commandMode} (${LIVE_CONFIG.agentHours})\n• מודל פעיל: ${activeBrainProvider()} / ${LIVE_CONFIG.brainModel}\n• כלים פתוחים לבעלים (${toolsets.owner.length}): ${toolsets.owner.join(', ')}\n• סימולציה: שלח "זיקית קבלן" / "ממתינים" / "דוח יומי"`);
+    await replyTarget(`🫡 *סטטוס נועה AI (v${LIVE_CONFIG.version}):*\n• ערוץ בעלים פעיל: ${getOwnerPhone()} / ${onlyDigits(getOwnerLidJid())}\n• מצב פיקוד: ${agentState.commandMode} (${LIVE_CONFIG.agentHours})\n• מודל מועדף: ${activeBrainProvider()} / ${LIVE_CONFIG.brainModel}\n\n${buildRealCapabilitiesReportNoa('owner')}`);
     return true;
   }
 
@@ -8929,7 +9073,9 @@ async function handleRamiControlCommand(msg) {
     }
   }
 
-  await replyTarget('🫡 קיבלתי, ראמי. כל הכלים פעילים — אפשר לבקש "דוח יומי", "מצב", "זיקית קבלן" או כל פקודה חופשית.');
+  await replyTarget(lastBrainFailureInfo
+    ? '⚠️ מנוע ה-AI אינו זמין כרגע (' + lastBrainFailureInfo.provider + ' / ' + lastBrainFailureInfo.status + '). ההודעה נשמרה ולא בוצעה פעולה אוטומטית. אפשר לשלוח "הציגי לי את כל היכולות שלך" או "מצב".'
+    : '🫡 קיבלתי, ראמי. לבדיקת מצב הכלים בפועל שלח "הציגי לי את כל היכולות שלך" או "מצב".');
   return true;
 }
 
@@ -10087,6 +10233,18 @@ function initWhatsAppClients() {
       if (bodyStr && isBotMenuOrSystemMessage(bodyStr)) {
         console.log('⏭️ [דולג - הודעת תפריט בוט] ' + msg.from);
         return;
+      }
+      const inboundWaId = String(msg?.id?._serialized || '').trim();
+      if (inboundWaId) {
+        if (processedInboundWaIds.has(inboundWaId)) {
+          console.log('⏭️ [דולג - הודעה כפולה] ' + inboundWaId);
+          return;
+        }
+        processedInboundWaIds.add(inboundWaId);
+        if (processedInboundWaIds.size > 3000) {
+          const oldest = processedInboundWaIds.values().next().value;
+          if (oldest) processedInboundWaIds.delete(oldest);
+        }
       }
 
       // תיעוד ושידור חי מיידי לממשק של כל הודעה נכנסת (כולל @lid כגון 140901368230048@lid)
