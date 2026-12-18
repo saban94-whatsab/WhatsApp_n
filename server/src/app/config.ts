@@ -76,6 +76,7 @@ export function loadServerConfig(overrides: Partial<ServerConfig> = {}): ServerC
     whatsappPhoneNumberId: String(process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim(),
     whatsappBusinessAccountId: String(process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || '').trim(),
     whatsappVerifyToken: String(process.env.WHATSAPP_VERIFY_TOKEN || '').trim(),
+    whatsappAppSecret: String(process.env.WHATSAPP_APP_SECRET || '').trim(),
     whatsappApiVersion: String(process.env.WHATSAPP_API_VERSION || 'v21.0').trim(),
     oneSignalAppId: String(process.env.ONESIGNAL_APP_ID || '').trim(),
     oneSignalRestApiKey: String(process.env.ONESIGNAL_REST_API_KEY || '').trim(),

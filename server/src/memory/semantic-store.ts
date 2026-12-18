@@ -123,7 +123,27 @@ export class SemanticMemoryStore {
   async init(): Promise<void> {
     if (this.initialized) return;
     const loaded = await readJsonFile<PersistedSemanticStore>(this.filePath, { version: 2, entries: [] });
-    this.entries = Array.isArray(loaded.entries) ? loaded.entries.slice(-MAX_ENTRIES) : [];
+    const rawEntries = Array.isArray(loaded.entries) ? loaded.entries.slice(-MAX_ENTRIES) : [];
+    let quarantinedAny = false;
+    this.entries = rawEntries.map((entry) => {
+      const cleanOwner = String(entry?.phoneKey || '').replace(/[^a-zA-Z0-9_@-]/g, '').trim();
+      if (!cleanOwner && entry?.category !== 'system') {
+        if (!entry.quarantined || !entry.legacyNoOwner) {
+          quarantinedAny = true;
+        }
+        return {
+          ...entry,
+          phoneKey: '',
+          quarantined: true,
+          legacyNoOwner: true,
+        };
+      }
+      return entry;
+    });
+    if (quarantinedAny) {
+      // Persist quarantine flags WITHOUT deleting historical records.
+      await this.flush();
+    }
     this.initialized = true;
   }
 
@@ -148,7 +168,11 @@ export class SemanticMemoryStore {
   async save(input: {
     text: string;
     category?: MemoryCategory;
-    phoneKey?: string;
+    phoneKey: string;
+    chatId?: string;
+    senderName?: string;
+    role?: string;
+    replyText?: string;
     tags?: string[];
     source?: string;
   }): Promise<Omit<SemanticMemoryEntry, 'embedding'>> {
@@ -161,13 +185,20 @@ export class SemanticMemoryStore {
       input.category === 'personal' || input.category === 'system' ? input.category : 'business';
     const normalizedText = normalizeMultilingualText(cleanText);
     const phoneKey = String(input.phoneKey || '').replace(/[^a-zA-Z0-9_@-]/g, '').slice(0, 80);
+    if (!phoneKey) {
+      throw new Error('Verified owner phoneKey is required to save semantic memory');
+    }
     const tags = Array.isArray(input.tags)
       ? Array.from(new Set(input.tags.map((t) => String(t || '').trim().slice(0, 40)).filter(Boolean))).slice(0, 12)
       : [];
 
-    // Deduplicate identical text inside the same category and phone scope.
+    // Deduplicate identical text inside the same category and verified phone scope.
     const existing = this.entries.find(
-      (e) => e.category === category && e.phoneKey === phoneKey && e.normalizedText === normalizedText,
+      (e) =>
+        !e.quarantined &&
+        e.category === category &&
+        e.phoneKey === phoneKey &&
+        e.normalizedText === normalizedText,
     );
     if (existing) {
       const { embedding: _emb, ...rest } = existing;
@@ -181,6 +212,10 @@ export class SemanticMemoryStore {
       normalizedText,
       category,
       phoneKey,
+      ...(input.chatId ? { chatId: String(input.chatId).slice(0, 120) } : {}),
+      ...(input.senderName ? { senderName: String(input.senderName).slice(0, 120) } : {}),
+      ...(input.role ? { role: String(input.role).slice(0, 32) } : {}),
+      ...(input.replyText ? { replyText: String(input.replyText).slice(0, 2000) } : {}),
       tags,
       embedding: vector,
       embeddingModel: model,
@@ -214,14 +249,22 @@ export class SemanticMemoryStore {
     const targetCategory = input.category;
     const targetPhone = String(input.phoneKey || '').replace(/[^a-zA-Z0-9_@-]/g, '').slice(0, 80);
 
+    // Never allow global cross-user search in personal or business (or unscoped) categories.
+    if (!targetPhone) {
+      return [];
+    }
+
     const { vector: remoteVec, model: queryModel } = await this.embed(normalizedQuery);
     const localQueryVec = queryModel === 'local-ngram-v2' ? remoteVec : computeLocalEmbedding(normalizedQuery);
 
     const scored: SemanticSearchResult[] = [];
     for (const entry of this.entries) {
+      // Quarantined legacy records without verified owner identity are never returned.
+      if (entry.quarantined || !entry.phoneKey) continue;
       // Strict category isolation: never cross personal/business boundaries.
       if (targetCategory && entry.category !== targetCategory) continue;
-      if (targetPhone && entry.phoneKey && entry.phoneKey !== targetPhone) continue;
+      // Strict owner isolation: exact canonical phoneKey match only.
+      if (entry.phoneKey !== targetPhone) continue;
 
       const vecScore =
         entry.embeddingModel === queryModel && entry.embedding.length === remoteVec.length
@@ -244,6 +287,10 @@ export class SemanticMemoryStore {
 
   count(): number {
     return this.entries.length;
+  }
+
+  quarantinedCount(): number {
+    return this.entries.filter((e) => Boolean(e.quarantined)).length;
   }
 
   async flush(): Promise<void> {

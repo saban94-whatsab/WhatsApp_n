@@ -1,5 +1,5 @@
 import type { MemoryCategory } from '../types/index.ts';
-import type { ContactMemoryStore } from '../memory/contact-memory.ts';
+import { isHarelIdentifier, type ContactMemoryStore } from '../memory/contact-memory.ts';
 import type { OrderMonitorStore } from '../memory/order-monitor-store.ts';
 import type { SemanticMemoryStore } from '../memory/semantic-store.ts';
 import type { TaskStore } from '../memory/task-store.ts';
@@ -114,6 +114,7 @@ export function createBuiltinToolRegistry(deps: BuiltinToolsDeps): BrainToolRegi
           address: normalized.address,
           unloadingType: normalized.unloadingType,
           requestedTime: normalized.requestedTime,
+          sourceMessageId: ctx.sourceMessageId,
         });
         return { normalized, monitorId: monitor.id };
       }
@@ -136,16 +137,22 @@ export function createBuiltinToolRegistry(deps: BuiltinToolsDeps): BrainToolRegi
     async (input, ctx) => {
       const requestedCategory = input.category as MemoryCategory | undefined;
       const enforcedCategory: MemoryCategory =
-        ctx.circle === 'family' || ctx.circle === 'friend'
+        ctx.circle === 'family' || ctx.circle === 'friend' || ctx.contactDoc?.identity.isPersonalOnly
           ? 'personal'
           : ctx.circle === 'customer'
             ? 'business'
             : requestedCategory || 'business';
-      const enforcedPhone = ctx.circle === 'owner' ? undefined : ctx.phoneKey;
+      const targetPhone =
+        ctx.circle === 'owner'
+          ? String((input as Record<string, unknown>).phoneKey || ctx.phoneKey).trim()
+          : ctx.phoneKey;
+      if (!targetPhone) {
+        return { category: enforcedCategory, count: 0, results: [] };
+      }
       const results = await deps.semanticMemory.search({
         query: String(input.query || ''),
         category: enforcedCategory,
-        phoneKey: enforcedPhone,
+        phoneKey: targetPhone,
         limit: Math.min(10, Math.max(1, Number(input.limit || 5))),
       });
       return { category: enforcedCategory, count: results.length, results };
@@ -159,17 +166,27 @@ export function createBuiltinToolRegistry(deps: BuiltinToolsDeps): BrainToolRegi
       properties: {
         text: { type: 'string', description: 'Knowledge text to store' },
         category: { type: 'string', description: 'Category', enum: ['business', 'personal', 'system'] },
-        phoneKey: { type: 'string', description: 'Optional associated contact phoneKey' },
+        phoneKey: { type: 'string', description: 'Verified contact phoneKey (defaults to current owner)' },
       },
       required: ['text'],
       allowedCircles: ['owner'],
     },
-    async (input) => {
-      const category = (input.category as MemoryCategory) || 'business';
+    async (input, ctx) => {
+      const targetPhone = String(input.phoneKey || ctx.phoneKey || '').trim();
+      if (!targetPhone) {
+        throw new Error('Verified owner phoneKey is required');
+      }
+      const targetDoc = deps.contacts.find(targetPhone);
+      if (isHarelIdentifier(targetPhone) || targetDoc?.identity.role === 'blocked' || targetDoc?.identity.isHarel) {
+        throw new Error('Cannot save memory for blocked contact');
+      }
+      const category: MemoryCategory = targetDoc?.identity.isPersonalOnly
+        ? 'personal'
+        : ((input.category as MemoryCategory) || 'business');
       const saved = await deps.semanticMemory.save({
         text: String(input.text || ''),
         category,
-        phoneKey: input.phoneKey ? String(input.phoneKey) : '',
+        phoneKey: targetDoc?.phoneKey || targetPhone,
         source: 'brain_tool',
       });
       return { saved };
@@ -257,11 +274,22 @@ export function createBuiltinToolRegistry(deps: BuiltinToolsDeps): BrainToolRegi
       required: ['text'],
       allowedCircles: ['owner'],
     },
-    async (input) => {
+    async (input, ctx) => {
+      const targetPhone = String(input.phoneKey || ctx.phoneKey || '').trim();
+      if (!targetPhone) {
+        throw new Error('Verified owner phoneKey is required');
+      }
+      const targetDoc = deps.contacts.find(targetPhone);
+      if (isHarelIdentifier(targetPhone) || targetDoc?.identity.role === 'blocked' || targetDoc?.identity.isHarel) {
+        throw new Error('Cannot inject knowledge for blocked contact');
+      }
+      const category: MemoryCategory = targetDoc?.identity.isPersonalOnly
+        ? 'personal'
+        : ((input.category as MemoryCategory) || 'business');
       const saved = await deps.semanticMemory.save({
         text: String(input.text || ''),
-        category: (input.category as MemoryCategory) || 'business',
-        phoneKey: input.phoneKey ? String(input.phoneKey) : '',
+        category,
+        phoneKey: targetDoc?.phoneKey || targetPhone,
         tags: ['owner_knowledge'],
         source: 'inject_knowledge',
       });

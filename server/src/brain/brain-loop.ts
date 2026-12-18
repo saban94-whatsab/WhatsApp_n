@@ -22,6 +22,7 @@ export interface BrainLoopInput {
   groupId?: string;
   isGroup: boolean;
   maxRounds?: number;
+  sourceMessageId?: string;
 }
 
 function buildLocalFallbackReply(params: {
@@ -78,18 +79,20 @@ export async function runBrainLoop(params: {
   }
 
   const memoryCategory: MemoryCategory =
-    input.circle === 'family' || input.circle === 'friend'
+    input.circle === 'family' || input.circle === 'friend' || input.contactDoc?.identity.isPersonalOnly
       ? 'personal'
       : input.circle === 'customer'
         ? 'business'
         : 'business';
 
-  const memories = await semanticMemory.search({
-    query: input.userMessage,
-    category: memoryCategory,
-    phoneKey: input.circle === 'owner' ? undefined : input.phoneKey,
-    limit: 5,
-  });
+  const memories = input.phoneKey
+    ? await semanticMemory.search({
+        query: input.userMessage,
+        category: memoryCategory,
+        phoneKey: input.phoneKey,
+        limit: 5,
+      })
+    : [];
 
   const systemPrompt = buildSystemPrompt({
     circle: input.circle,
@@ -107,6 +110,7 @@ export async function runBrainLoop(params: {
     groupId: input.groupId,
     isGroup: input.isGroup,
     requestId: input.requestId,
+    sourceMessageId: input.sourceMessageId,
   };
 
   const history = (input.contactDoc?.recent_turns || []).slice(-8).map((t) => ({

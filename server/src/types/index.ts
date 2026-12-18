@@ -71,11 +71,17 @@ export interface SemanticMemoryEntry {
   normalizedText: string;
   category: MemoryCategory;
   phoneKey: string;
+  chatId?: string;
+  senderName?: string;
+  role?: string;
+  replyText?: string;
   tags: string[];
   embedding: number[];
   embeddingModel: string;
   source: string;
   createdAt: string;
+  quarantined?: boolean;
+  legacyNoOwner?: boolean;
 }
 
 export interface SemanticSearchResult {
@@ -168,6 +174,7 @@ export interface OrderMonitorRecord {
   requestedTime: string;
   comaxOrderNumber: string;
   inquiryNote: string;
+  sourceMessageId?: string;
   resolved: boolean;
   createdAt: string;
   updatedAt: string;
@@ -222,6 +229,7 @@ export interface ServerConfig {
   whatsappPhoneNumberId: string;
   whatsappBusinessAccountId: string;
   whatsappVerifyToken: string;
+  whatsappAppSecret: string;
   whatsappApiVersion: string;
   oneSignalAppId: string;
   oneSignalRestApiKey: string;
@@ -244,6 +252,7 @@ export interface ToolContext {
   groupId?: string;
   isGroup: boolean;
   requestId: string;
+  sourceMessageId?: string;
 }
 
 export interface ToolSchema {
@@ -305,5 +314,7 @@ export interface LiveConfigState {
   friendsList: string[];
   mutedChats: Record<string, boolean>;
   routes: Array<{ id: string; groupId: string; label: string; enabled: boolean }>;
+  menuConfig?: Record<string, unknown>;
+  mediaPool?: unknown[];
   updatedAt: string;
 }

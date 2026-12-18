@@ -79,11 +79,17 @@ export class OrderMonitorStore {
     id?: string;
     comaxOrderNumber?: string;
     inquiryNote?: string;
+    sourceMessageId?: string;
     resolved?: boolean;
   }): Promise<OrderMonitorRecord> {
     await this.init();
     const now = new Date().toISOString();
-    const existing = input.id ? this.monitors.find((m) => m.id === input.id) : null;
+    const existingById = input.id ? this.monitors.find((m) => m.id === input.id) : null;
+    const existingBySource =
+      !existingById && input.sourceMessageId
+        ? this.monitors.find((m) => m.sourceMessageId === input.sourceMessageId)
+        : null;
+    const existing = existingById || existingBySource;
     if (existing) {
       Object.assign(existing, input, { updatedAt: now });
       await this.flush();
@@ -108,6 +114,7 @@ export class OrderMonitorStore {
       requestedTime: input.requestedTime,
       comaxOrderNumber: input.comaxOrderNumber || '',
       inquiryNote: input.inquiryNote || '',
+      sourceMessageId: input.sourceMessageId,
       resolved: Boolean(input.resolved),
       createdAt: now,
       updatedAt: now,
@@ -247,29 +254,110 @@ export class OrderMonitorStore {
     return onlyOpen ? this.inquiries.filter((i) => i.status === 'open') : [...this.inquiries];
   }
 
-  async resolveInquiries(opts: { id?: string; phoneKey?: string; nameHint?: string; note?: string }): Promise<InquiryRecord[]> {
+  async resolveInquiries(opts: {
+    id?: string;
+    inquiryIds?: string[];
+    phoneKey?: string;
+    phoneKeys?: string[];
+    nameHint?: string;
+    note?: string;
+    targetStatus?: 'done' | 'resolved' | 'open';
+  }): Promise<InquiryRecord[]> {
     await this.init();
     const now = new Date().toISOString();
+    const idSet = new Set<string>([
+      ...(opts.id ? [opts.id] : []),
+      ...(Array.isArray(opts.inquiryIds) ? opts.inquiryIds.filter(Boolean) : []),
+    ]);
+    const phoneSet = new Set<string>([
+      ...(opts.phoneKey ? [opts.phoneKey] : []),
+      ...(Array.isArray(opts.phoneKeys) ? opts.phoneKeys.filter(Boolean) : []),
+    ]);
+    const nextStatus: 'open' | 'resolved' = opts.targetStatus === 'open' ? 'open' : 'resolved';
     const matched: InquiryRecord[] = [];
     for (const inq of this.inquiries) {
-      if (inq.status === 'resolved') continue;
-      const byId = Boolean(opts.id && inq.id === opts.id);
-      const byPhone = Boolean(opts.phoneKey && inq.phoneKey === opts.phoneKey);
+      if (nextStatus === 'resolved' && inq.status === 'resolved') continue;
+      const byId = idSet.size > 0 && idSet.has(inq.id);
+      const byPhone = phoneSet.size > 0 && phoneSet.has(inq.phoneKey);
       const byName = Boolean(
         opts.nameHint && inq.displayName.toLowerCase().includes(opts.nameHint.toLowerCase()),
       );
       if (byId || byPhone || byName) {
-        inq.status = 'resolved';
-        inq.resolvedAt = now;
-        inq.resolutionNote = String(opts.note || 'Resolved').slice(0, 400);
+        inq.status = nextStatus;
+        if (nextStatus === 'resolved') {
+          inq.resolvedAt = now;
+          inq.resolutionNote = String(opts.note || 'Resolved').slice(0, 400);
+        } else {
+          delete inq.resolvedAt;
+        }
         matched.push(inq);
       }
     }
     if (matched.length > 0) {
       await this.flush();
-      this.broadcast('inquiries_resolved', { ids: matched.map((m) => m.id) });
+      this.broadcast('inquiries_resolved', { ids: matched.map((m) => m.id), status: nextStatus });
     }
     return matched;
+  }
+
+  buildChatSummariesAndRecent(limit = 80): {
+    chatSummaries: Array<{
+      chatId: string;
+      phoneKey: string;
+      displayName: string;
+      lastMessage: string;
+      lastTimestamp: string;
+      messageCount: number;
+    }>;
+    recentMessages: ChatMessageRecord[];
+  } {
+    const safeLimit = Math.min(200, Math.max(1, limit));
+    const recentMessages = this.messages.slice(-safeLimit);
+    const summaryMap = new Map<
+      string,
+      {
+        chatId: string;
+        phoneKey: string;
+        displayName: string;
+        lastMessage: string;
+        lastTimestamp: string;
+        messageCount: number;
+      }
+    >();
+    for (const msg of this.messages) {
+      const key = msg.chatId || msg.phoneKey;
+      if (!key) continue;
+      const existing = summaryMap.get(key);
+      if (!existing) {
+        summaryMap.set(key, {
+          chatId: msg.chatId,
+          phoneKey: msg.phoneKey,
+          displayName: msg.senderName || msg.phoneKey || msg.chatId,
+          lastMessage: msg.text.slice(0, 200),
+          lastTimestamp: msg.timestamp,
+          messageCount: 1,
+        });
+      } else {
+        existing.messageCount += 1;
+        if (msg.timestamp >= existing.lastTimestamp) {
+          existing.lastMessage = msg.text.slice(0, 200);
+          existing.lastTimestamp = msg.timestamp;
+          if (msg.role === 'user' && msg.senderName) existing.displayName = msg.senderName;
+        }
+      }
+    }
+    const chatSummaries = Array.from(summaryMap.values())
+      .sort((a, b) => b.lastTimestamp.localeCompare(a.lastTimestamp))
+      .slice(0, safeLimit);
+    return { chatSummaries, recentMessages };
+  }
+
+  chatsCount(): number {
+    const ids = new Set<string>();
+    for (const m of this.messages) {
+      if (m.chatId) ids.add(m.chatId);
+    }
+    return ids.size;
   }
 
   closeAllSseClients(): void {

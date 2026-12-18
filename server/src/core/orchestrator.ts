@@ -18,6 +18,7 @@ export interface OrchestrateMessageInput {
   text: string;
   groupId?: string;
   allowGroupIngest?: boolean;
+  sourceMessageId?: string;
   requestedTools?: Array<{ name: string; input: Record<string, unknown> }>;
 }
 
@@ -97,6 +98,7 @@ export class NoaOrchestrator {
         groupId: input.groupId,
         isGroup,
         maxRounds: this.config.maxBrainToolRounds,
+        sourceMessageId: input.sourceMessageId,
       },
       router: this.router,
       registry: this.registry,

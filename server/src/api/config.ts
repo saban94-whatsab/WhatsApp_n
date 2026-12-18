@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import type { NoaEngine } from '../core/noa-engine.ts';
 import type { LiveConfigState } from '../types/index.ts';
-import { validateExternalHttpsUrl } from '../integrations/dynamic-config.ts';
+import { safeHttpsFetchJson } from '../integrations/dynamic-config.ts';
 
 export function createConfigRouter(engine: NoaEngine): Router {
   const router = Router();
@@ -63,9 +63,33 @@ export function createConfigRouter(engine: NoaEngine): Router {
   router.post('/api/routes/update', async (req, res, next) => {
     try {
       const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-      const routes = Array.isArray(body.routes) ? (body.routes as LiveConfigState['routes']) : [];
-      const state = await engine.dynamicConfig.updateRoutes(routes);
-      res.json({ ok: true, routes: state.routes });
+      if (body.menuConfig && typeof body.menuConfig === 'object' && !Array.isArray(body.menuConfig)) {
+        const state = await engine.dynamicConfig.updateMenuConfig({
+          menuConfig: body.menuConfig as Record<string, unknown>,
+          mediaPool: Array.isArray(body.mediaPool) ? body.mediaPool : undefined,
+          version: typeof body.version === 'number' ? body.version : undefined,
+        });
+        res.json({
+          ok: true,
+          routes: state.routes,
+          routesCount: state.routes.length,
+          version: state.version,
+          updatedAt: state.updatedAt,
+        });
+        return;
+      }
+      if (!Array.isArray(body.routes)) {
+        res.status(400).json({ ok: false, error: 'menuConfig object or routes array is required' });
+        return;
+      }
+      const state = await engine.dynamicConfig.updateRoutes(body.routes as LiveConfigState['routes']);
+      res.json({
+        ok: true,
+        routes: state.routes,
+        routesCount: state.routes.length,
+        version: state.version,
+        updatedAt: state.updatedAt,
+      });
     } catch (err) {
       next(err);
     }
@@ -89,18 +113,17 @@ export function createConfigRouter(engine: NoaEngine): Router {
       res.json({ ok: false, configured: false, error: 'ITURAN_API_URL is not configured' });
       return;
     }
-    const safeUrl = validateExternalHttpsUrl(engine.config.ituranUrl);
-    if (!safeUrl) {
-      res.status(400).json({ ok: false, error: 'Invalid ITURAN_API_URL' });
+    const result = await safeHttpsFetchJson(engine.config.ituranUrl, { timeoutMs: 8000 });
+    if (result.reason && result.status === 0) {
+      res.status(result.reason.startsWith('blocked') ? 400 : 502).json({
+        ok: false,
+        error: result.reason.startsWith('blocked')
+          ? 'Invalid or blocked ITURAN_API_URL'
+          : 'Failed to reach Ituran endpoint',
+      });
       return;
     }
-    try {
-      const response = await fetch(safeUrl.toString(), { redirect: 'error', signal: AbortSignal.timeout(8000) });
-      const data = await response.json().catch(() => null);
-      res.status(response.ok ? 200 : 502).json({ ok: response.ok, data });
-    } catch {
-      res.status(502).json({ ok: false, error: 'Failed to reach Ituran endpoint' });
-    }
+    res.status(result.ok ? 200 : 502).json({ ok: result.ok, data: result.data });
   });
 
   const buildReport = () => {

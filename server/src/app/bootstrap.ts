@@ -43,7 +43,14 @@ export async function bootstrapServer(
       maxRequests: config.rateLimitMaxRequests,
     }),
   );
-  app.use(express.json({ limit: config.maxBodyBytes }));
+  app.use(
+    express.json({
+      limit: config.maxBodyBytes,
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
+      },
+    }),
+  );
   app.use(express.urlencoded({ extended: false, limit: config.maxBodyBytes }));
 
   registerApiRoutes(app, engine);

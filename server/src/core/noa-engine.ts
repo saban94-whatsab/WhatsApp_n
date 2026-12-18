@@ -3,6 +3,7 @@ import { ContactMemoryStore } from '../memory/contact-memory.ts';
 import { OrderMonitorStore } from '../memory/order-monitor-store.ts';
 import { SemanticMemoryStore } from '../memory/semantic-store.ts';
 import { TaskStore } from '../memory/task-store.ts';
+import { WebhookIdempotencyStore } from '../memory/webhook-idempotency-store.ts';
 import { CatalogMatcher } from '../integrations/catalog-matcher.ts';
 import { OrderNormalizer } from '../integrations/order-normalizer.ts';
 import { DynamicConfigManager } from '../integrations/dynamic-config.ts';
@@ -20,6 +21,7 @@ export class NoaEngine {
   readonly semanticMemory: SemanticMemoryStore;
   readonly tasks: TaskStore;
   readonly monitors: OrderMonitorStore;
+  readonly webhookIdempotency: WebhookIdempotencyStore;
   readonly catalog: CatalogMatcher;
   readonly normalizer: OrderNormalizer;
   readonly dynamicConfig: DynamicConfigManager;
@@ -40,6 +42,7 @@ export class NoaEngine {
     });
     this.tasks = new TaskStore({ dataDir: config.dataDir });
     this.monitors = new OrderMonitorStore({ dataDir: config.dataDir });
+    this.webhookIdempotency = new WebhookIdempotencyStore({ dataDir: config.dataDir });
     this.catalog = new CatalogMatcher();
     this.normalizer = new OrderNormalizer(this.catalog);
     this.dynamicConfig = new DynamicConfigManager(config);
@@ -73,6 +76,7 @@ export class NoaEngine {
       this.semanticMemory.init(),
       this.tasks.init(),
       this.monitors.init(),
+      this.webhookIdempotency.init(),
       this.dynamicConfig.init(),
     ]);
   }
@@ -84,6 +88,7 @@ export class NoaEngine {
       this.semanticMemory.flush(),
       this.tasks.flush(),
       this.monitors.flush(),
+      this.webhookIdempotency.flush(),
       this.dynamicConfig.flush(),
     ]);
   }
