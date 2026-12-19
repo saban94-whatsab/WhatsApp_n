@@ -1,0 +1,114 @@
+{
+  "version": 1,
+  "commandMode": "auto",
+  "allMuted": false,
+  "ownerPhone": "",
+  "dispatchGroupId": "",
+  "brainProvider": "local",
+  "friendsList": [],
+  "mutedChats": {},
+  "routes": [
+    {
+      "id": "grp_dniv",
+      "groupId": "120363134593065960@g.us",
+      "label": "ד.ניב הזמנות",
+      "enabled": true
+    },
+    {
+      "id": "grp_sidur_purch",
+      "groupId": "972505227724-1495359481@g.us",
+      "label": "סידור+רכש ₪₪₪",
+      "enabled": true
+    },
+    {
+      "id": "grp_sidur_tamir",
+      "groupId": "120363425596690234@g.us",
+      "label": "סידור+תמיר",
+      "enabled": true
+    },
+    {
+      "id": "grp_sidur_itzik",
+      "groupId": "972505227724-1444274028@g.us",
+      "label": "סידור+איציק",
+      "enabled": true
+    },
+    {
+      "id": "grp_saban_customers",
+      "groupId": "120363390702096083@g.us",
+      "label": "הזמנות לקוחות בלבד ח.סבן",
+      "enabled": true
+    },
+    {
+      "id": "grp_orders",
+      "groupId": "120363151639755211@g.us",
+      "label": "הזמנות",
+      "enabled": true
+    },
+    {
+      "id": "grp_zvoulon",
+      "groupId": "120363239019649670@g.us",
+      "label": "זבולון עדירן הזמנות",
+      "enabled": true
+    },
+    {
+      "id": "grp_docs",
+      "groupId": "120363029681391313@g.us",
+      "label": "שיתוף /נסיעה צילום תעודה",
+      "enabled": true
+    }
+  ],
+  "menuConfig": {
+    "routes": [
+      {
+        "id": "grp_dniv",
+        "groupId": "120363134593065960@g.us",
+        "label": "ד.ניב הזמנות",
+        "enabled": true
+      },
+      {
+        "id": "grp_sidur_purch",
+        "groupId": "972505227724-1495359481@g.us",
+        "label": "סידור+רכש ₪₪₪",
+        "enabled": true
+      },
+      {
+        "id": "grp_sidur_tamir",
+        "groupId": "120363425596690234@g.us",
+        "label": "סידור+תמיר",
+        "enabled": true
+      },
+      {
+        "id": "grp_sidur_itzik",
+        "groupId": "972505227724-1444274028@g.us",
+        "label": "סידור+איציק",
+        "enabled": true
+      },
+      {
+        "id": "grp_saban_customers",
+        "groupId": "120363390702096083@g.us",
+        "label": "הזמנות לקוחות בלבד ח.סבן",
+        "enabled": true
+      },
+      {
+        "id": "grp_orders",
+        "groupId": "120363151639755211@g.us",
+        "label": "הזמנות",
+        "enabled": true
+      },
+      {
+        "id": "grp_zvoulon",
+        "groupId": "120363239019649670@g.us",
+        "label": "זבולון עדירן הזמנות",
+        "enabled": true
+      },
+      {
+        "id": "grp_docs",
+        "groupId": "120363029681391313@g.us",
+        "label": "שיתוף /נסיעה צילום תעודה",
+        "enabled": true
+      }
+    ]
+  },
+  "mediaPool": [],
+  "updatedAt": "2026-12-19T04:06:30.895Z"
+}

@@ -80,6 +80,9 @@ export interface SemanticMemoryEntry {
   embeddingModel: string;
   source: string;
   createdAt: string;
+  ruleId?: string;
+  scopeLabel?: string;
+  metadata?: Record<string, unknown>;
   quarantined?: boolean;
   legacyNoOwner?: boolean;
 }
@@ -148,10 +151,16 @@ export interface NormalizedOrderPayload {
   requestedTime: string;
   timestampIl: string;
   isSelfEcho: boolean;
+  orderAction?: 'new' | 'append_update';
+  delegatedBy?: string;
+  accountNote?: string;
+  needsApproval?: boolean;
+  approvalReason?: string;
 }
 
 export type OrderMonitorStatus =
   | 'pending_rami_approval'
+  | 'needs_approval'
   | 'approved'
   | 'comax_recorded'
   | 'inquiry_only'
@@ -175,6 +184,11 @@ export interface OrderMonitorRecord {
   comaxOrderNumber: string;
   inquiryNote: string;
   sourceMessageId?: string;
+  orderAction?: 'new' | 'append_update';
+  delegatedBy?: string;
+  accountNote?: string;
+  needsApproval?: boolean;
+  approvalReason?: string;
   resolved: boolean;
   createdAt: string;
   updatedAt: string;

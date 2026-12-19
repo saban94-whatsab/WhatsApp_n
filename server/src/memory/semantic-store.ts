@@ -165,7 +165,7 @@ export class SemanticMemoryStore {
     return { vector: computeLocalEmbedding(normalizedText), model: 'local-ngram-v2' };
   }
 
-  async save(input: {
+  async saveWithStatus(input: {
     text: string;
     category?: MemoryCategory;
     phoneKey: string;
@@ -175,7 +175,10 @@ export class SemanticMemoryStore {
     replyText?: string;
     tags?: string[];
     source?: string;
-  }): Promise<Omit<SemanticMemoryEntry, 'embedding'>> {
+    ruleId?: string;
+    scopeLabel?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<{ entry: Omit<SemanticMemoryEntry, 'embedding'>; action: 'inserted' | 'updated' | 'skipped_duplicate' }> {
     await this.init();
     const cleanText = String(input.text || '').trim().slice(0, 4000);
     if (!cleanText) {
@@ -188,11 +191,45 @@ export class SemanticMemoryStore {
     if (!phoneKey) {
       throw new Error('Verified owner phoneKey is required to save semantic memory');
     }
+    const ruleId = input.ruleId ? String(input.ruleId).trim().replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 120) : '';
+    const scopeLabel = input.scopeLabel ? String(input.scopeLabel).trim().slice(0, 160) : '';
     const tags = Array.isArray(input.tags)
       ? Array.from(new Set(input.tags.map((t) => String(t || '').trim().slice(0, 40)).filter(Boolean))).slice(0, 12)
       : [];
 
-    // Deduplicate identical text inside the same category and verified phone scope.
+    // Primary idempotency key: exact ruleId inside the same category and verified scope.
+    if (ruleId) {
+      const byRule = this.entries.find(
+        (e) =>
+          !e.quarantined &&
+          e.category === category &&
+          e.phoneKey === phoneKey &&
+          e.ruleId === ruleId,
+      );
+      if (byRule) {
+        const sameContent = byRule.normalizedText === normalizedText;
+        const sameScope = (byRule.scopeLabel || '') === scopeLabel;
+        const sameMeta = JSON.stringify(byRule.metadata || null) === JSON.stringify(input.metadata || null);
+        if (sameContent && sameScope && sameMeta) {
+          const { embedding: _emb, ...rest } = byRule;
+          return { entry: rest, action: 'skipped_duplicate' };
+        }
+        const { vector, model } = await this.embed(normalizedText);
+        byRule.text = cleanText;
+        byRule.normalizedText = normalizedText;
+        byRule.tags = tags;
+        byRule.embedding = vector;
+        byRule.embeddingModel = model;
+        if (scopeLabel) byRule.scopeLabel = scopeLabel;
+        if (input.metadata) byRule.metadata = input.metadata;
+        if (input.source) byRule.source = String(input.source).slice(0, 64);
+        await this.flush();
+        const { embedding: _emb, ...rest } = byRule;
+        return { entry: rest, action: 'updated' };
+      }
+    }
+
+    // Fallback deduplication: identical normalized text inside the same category and verified phone scope.
     const existing = this.entries.find(
       (e) =>
         !e.quarantined &&
@@ -202,7 +239,7 @@ export class SemanticMemoryStore {
     );
     if (existing) {
       const { embedding: _emb, ...rest } = existing;
-      return rest;
+      return { entry: rest, action: 'skipped_duplicate' };
     }
 
     const { vector, model } = await this.embed(normalizedText);
@@ -216,6 +253,9 @@ export class SemanticMemoryStore {
       ...(input.senderName ? { senderName: String(input.senderName).slice(0, 120) } : {}),
       ...(input.role ? { role: String(input.role).slice(0, 32) } : {}),
       ...(input.replyText ? { replyText: String(input.replyText).slice(0, 2000) } : {}),
+      ...(ruleId ? { ruleId } : {}),
+      ...(scopeLabel ? { scopeLabel } : {}),
+      ...(input.metadata ? { metadata: input.metadata } : {}),
       tags,
       embedding: vector,
       embeddingModel: model,
@@ -230,7 +270,25 @@ export class SemanticMemoryStore {
     await this.flush();
 
     const { embedding: _emb, ...publicEntry } = entry;
-    return publicEntry;
+    return { entry: publicEntry, action: 'inserted' };
+  }
+
+  async save(input: {
+    text: string;
+    category?: MemoryCategory;
+    phoneKey: string;
+    chatId?: string;
+    senderName?: string;
+    role?: string;
+    replyText?: string;
+    tags?: string[];
+    source?: string;
+    ruleId?: string;
+    scopeLabel?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<Omit<SemanticMemoryEntry, 'embedding'>> {
+    const { entry } = await this.saveWithStatus(input);
+    return entry;
   }
 
   async search(input: {

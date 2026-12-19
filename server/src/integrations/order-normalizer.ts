@@ -85,6 +85,42 @@ function extractRequestedTime(text: string): string {
   return m ? m[0].trim() : '';
 }
 
+function extractOrderAction(text: string): 'new' | 'append_update' {
+  if (/(?:להוסיף|תוסיף|תוסיפו|לעדכן|עדכון\s+להזמנה|הוספה\s+להזמנה|להזמנה\s+הקיימת)/i.test(text)) {
+    return 'append_update';
+  }
+  return 'new';
+}
+
+function extractDelegatedBy(text: string): string {
+  const m = text.match(/(?:מטעם|בהוראת|אצל|בשם)\s+(אבא|אבי|[^\n,;|]{2,40})/i);
+  if (m) return m[1].trim();
+  if (/\b(?:אבא\s*\/\s*אבי|אבא\s+שלי|אבי\s+הזמין)\b/i.test(text)) return 'אבא / אבי';
+  return '';
+}
+
+function extractAccountNote(text: string): string {
+  const m = text.match(/(?:לחשבון|על\s+חשבון|פרויקט|שיוך\s+חשבון)\s*[:\-]?\s*([^\n,;|]{2,60})/i);
+  return m ? m[1].trim() : '';
+}
+
+function detectNeedsApproval(text: string): { needsApproval: boolean; approvalReason: string } {
+  const reasons: string[] = [];
+  if (/(?:במקום|תחליף|תחליפי|להחליף\s+ל)/i.test(text)) {
+    reasons.push('בקשת תחליף ("במקום") — דורש אישור ראמי');
+  }
+  if (/(?:חוסר\s*מלאי|אין\s+במלאי|אזל\s+מהמלאי|אזל)/i.test(text)) {
+    reasons.push('חוסר מלאי — דורש אישור ראמי');
+  }
+  if (/ספייסר.*2\s*מ["״']?מ/i.test(text) && /(?:במקום|תחליף|מידה\s+אחרת|אחר)/i.test(text)) {
+    reasons.push('ספייסר צלב 2 ממ — אסור להחליף במידה אחרת ללא אישור ראמי');
+  }
+  return {
+    needsApproval: reasons.length > 0,
+    approvalReason: reasons.join(' | '),
+  };
+}
+
 export class OrderNormalizer {
   private readonly matcher: CatalogMatcher;
 
@@ -169,9 +205,11 @@ export class OrderNormalizer {
       lineNumber += 1;
 
       if (match) {
+        const KNOWN_DEPOSIT_SKUS = new Set(['60002', '60004', '60006', '60060']);
+        const hasCatalogDepositSku = Boolean(match.product.depositSku && KNOWN_DEPOSIT_SKUS.has(match.product.depositSku));
         const unitOrDeposit = match.product.isDeposit
           ? `פיקדון (${match.product.sku})`
-          : match.product.depositSku
+          : hasCatalogDepositSku
             ? `${match.product.unit} + פקדון ${match.product.depositSku}`
             : match.product.unit;
         const normalizedLine: NormalizedOrderLine = {
@@ -185,20 +223,23 @@ export class OrderNormalizer {
           confidence: match.confidence,
         };
         lines.push(normalizedLine);
-        if (match.product.isDeposit) {
+        // Compute deposits strictly from verified dictionary classification (never free-text words).
+        if (match.product.isDeposit && KNOWN_DEPOSIT_SKUS.has(match.product.sku)) {
           deposits.push(`${quantity}x ${match.product.name} (${match.product.sku})`);
+        } else if (hasCatalogDepositSku && match.product.depositSku) {
+          deposits.push(`${match.product.name} → פקדון ${match.product.depositSku}`);
         }
         if (match.product.isTransport) {
           transports.push(`${quantity}x ${match.product.name} (${match.product.sku})`);
         }
       } else {
-        // Keep unrecognized non-metadata item lines for review, preserving duplicates.
+        // Never guess SKUs for unverified items: mark explicitly as ❌ לא נמצא for review.
         lines.push({
           lineNumber,
           sku: '',
           productName: rawLine,
           quantity,
-          unitOrDeposit: '',
+          unitOrDeposit: '❌ לא נמצא',
           rawLine,
           matched: false,
           confidence: 0,
@@ -208,26 +249,34 @@ export class OrderNormalizer {
     }
 
     const hasMatchedProduct = lines.some((l) => l.matched);
-    const looksLikeOrder = hasMatchedProduct || /הזמנה|להזמין|לשלוח|תביא|צריך\s+\d|אספקה/.test(rawText);
+    const looksLikeOrder = hasMatchedProduct || /הזמנה|להזמין|לשלוח|תביא|צריך\s+\d|אספקה|להוסיף|תוסיף/.test(rawText);
     const kind: NormalizedOrderPayload['kind'] = looksLikeOrder ? 'order' : 'inquiry';
 
     const address = input.address || extractAddress(rawText);
     const unloadingType = input.unloadingType || extractUnloading(rawText);
     const requestedTime = input.requestedTime || extractRequestedTime(rawText);
     const comaxCustomerNo = extractComaxCustomerNo(rawText);
+    const orderAction = extractOrderAction(rawText);
+    const delegatedBy = extractDelegatedBy(rawText);
+    const accountNote = extractAccountNote(rawText);
+    const { needsApproval, approvalReason } = detectNeedsApproval(rawText);
 
     const formattedLines = lines.map((l) => {
-      const skuPart = l.sku ? `[${l.sku}] ` : '[לבדיקה] ';
-      const unitPart = l.unitOrDeposit ? ` (${l.unitOrDeposit})` : '';
+      const skuPart = l.sku ? `[${l.sku}] ` : '[❌ לא נמצא] ';
+      const unitPart = l.unitOrDeposit && l.unitOrDeposit !== '❌ לא נמצא' ? ` (${l.unitOrDeposit})` : '';
       return `${l.lineNumber}. ${skuPart}${l.productName} × ${l.quantity}${unitPart}`;
     });
 
     const headerParts = [
       `כרטיס הזמנה מנורמל · ${timestampIl} (Asia/Jerusalem)`,
+      orderAction === 'append_update' ? 'סוג פעולה: להוסיף/לעדכן להזמנה פעילה' : '',
       senderPhone ? `טלפון: ${senderPhone}` : '',
+      delegatedBy ? `מזמין חלופי (delegatedBy): ${delegatedBy}` : '',
+      accountNote ? `שיוך חשבון/פרויקט (accountNote): ${accountNote}` : '',
       comaxCustomerNo ? `מס׳ לקוח קומקס: ${comaxCustomerNo}` : '',
       address ? `יעד: ${address}` : '',
       unloadingType ? `פריקה: ${unloadingType}` : '',
+      needsApproval ? `סטטוס: needs_approval (${approvalReason})` : '',
     ].filter(Boolean);
 
     const normalizedText = [...headerParts, ...formattedLines].join('\n');
@@ -248,6 +297,11 @@ export class OrderNormalizer {
       requestedTime,
       timestampIl,
       isSelfEcho: false,
+      orderAction,
+      ...(delegatedBy ? { delegatedBy } : {}),
+      ...(accountNote ? { accountNote } : {}),
+      needsApproval,
+      ...(approvalReason ? { approvalReason } : {}),
     };
   }
 }

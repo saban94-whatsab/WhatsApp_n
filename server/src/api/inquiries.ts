@@ -45,18 +45,24 @@ export function createInquiriesRouter(engine: NoaEngine): Router {
     }
   });
 
+  const BUSINESS_KNOWLEDGE_NAMESPACE = 'biz_h_saban_1994';
+
   router.post('/api/knowledge/inject', async (req, res, next) => {
     try {
       const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
       const rawPhone = String(body.phoneKey || body.phone || '').trim();
-      const phoneKey = normalizePhoneKey(rawPhone);
+      const isBusinessNamespace = rawPhone === BUSINESS_KNOWLEDGE_NAMESPACE;
+      const phoneKey = isBusinessNamespace ? BUSINESS_KNOWLEDGE_NAMESPACE : normalizePhoneKey(rawPhone);
       if (!phoneKey) {
         res.status(400).json({ ok: false, error: 'Valid phoneKey is required for knowledge injection' });
         return;
       }
 
-      const existingContact = engine.contacts.find(phoneKey);
-      if (isHarelIdentifier(phoneKey) || existingContact?.identity.role === 'blocked' || existingContact?.identity.isHarel) {
+      const existingContact = isBusinessNamespace ? null : engine.contacts.find(phoneKey);
+      if (
+        !isBusinessNamespace &&
+        (isHarelIdentifier(phoneKey) || existingContact?.identity.role === 'blocked' || existingContact?.identity.isHarel)
+      ) {
         res.status(403).json({ ok: false, error: 'Cannot inject knowledge for blocked contact' });
         return;
       }
@@ -69,53 +75,106 @@ export function createInquiriesRouter(engine: NoaEngine): Router {
         return;
       }
 
-      const scopeRaw = String(body.scope || body.category || '').trim().toLowerCase();
+      const scopeInput = String(body.scope || body.category || '').trim();
+      const scopeRaw = scopeInput.toLowerCase();
       const isPersonalContact = Boolean(
-        existingContact?.identity.isPersonalOnly ||
-          existingContact?.identity.role === 'family' ||
-          existingContact?.identity.role === 'friend',
+        !isBusinessNamespace &&
+          (existingContact?.identity.isPersonalOnly ||
+            existingContact?.identity.role === 'family' ||
+            existingContact?.identity.role === 'friend'),
       );
-      const category: MemoryCategory = isPersonalContact
-        ? 'personal'
-        : scopeRaw === 'personal' || scopeRaw === 'system'
-          ? (scopeRaw as MemoryCategory)
-          : 'business';
+      const category: MemoryCategory = isBusinessNamespace
+        ? 'business'
+        : isPersonalContact
+          ? 'personal'
+          : scopeRaw === 'personal' || scopeRaw === 'system'
+            ? (scopeRaw as MemoryCategory)
+            : 'business';
+
+      const ruleId = body.ruleId ? String(body.ruleId).trim().slice(0, 120) : undefined;
+      const scopeLabel = isBusinessNamespace
+        ? scopeInput || 'business ח.סבן חומרי בנין 1994 בעמ'
+        : scopeInput
+          ? scopeInput.slice(0, 160)
+          : undefined;
+      const delegatedBy = body.delegatedBy ? String(body.delegatedBy).trim().slice(0, 120) : undefined;
+      const accountNote = body.accountNote ? String(body.accountNote).trim().slice(0, 240) : undefined;
+      const extraMeta =
+        body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+          ? (body.metadata as Record<string, unknown>)
+          : undefined;
+      const metadata: Record<string, unknown> | undefined =
+        delegatedBy || accountNote || extraMeta
+          ? {
+              ...(extraMeta || {}),
+              ...(delegatedBy ? { delegatedBy } : {}),
+              ...(accountNote ? { accountNote } : {}),
+            }
+          : undefined;
 
       const displayName = body.displayName ? String(body.displayName).trim().slice(0, 120) : undefined;
       const site = body.site ? String(body.site).trim().slice(0, 160) : '';
       const customerNo = body.customerNo ? String(body.customerNo).trim().slice(0, 64) : '';
+      const existingCustomerNo = existingContact?.business_context.customerNo || '';
+      const confirmCustomerOverwrite = body.confirmCustomerOverwrite === true;
+      const customerOverwriteBlocked = Boolean(
+        !isBusinessNamespace &&
+          !isPersonalContact &&
+          customerNo &&
+          existingCustomerNo &&
+          existingCustomerNo !== customerNo &&
+          !confirmCustomerOverwrite,
+      );
 
-      // Update contact card while strictly respecting personal-only isolation.
-      const canonicalPhone = existingContact?.phoneKey || phoneKey;
-      const contactDoc = await engine.contacts.upsert({
-        phoneKey: canonicalPhone,
-        ...(displayName ? { displayName } : {}),
-        ...(isPersonalContact
-          ? {
-              personal_context: {
-                preferences: content.slice(0, 1000),
-              },
-            }
-          : customerNo || site
+      // Update contact card while strictly respecting personal-only isolation and never overwriting existing Comax customerNo unapproved.
+      let contactDoc = null;
+      if (!isBusinessNamespace) {
+        const canonicalPhone = existingContact?.phoneKey || phoneKey;
+        contactDoc = await engine.contacts.upsert({
+          phoneKey: canonicalPhone,
+          ...(displayName ? { displayName } : {}),
+          ...(isPersonalContact
             ? {
-                business_context: {
-                  ...(customerNo ? { customerNo } : {}),
-                  ...(site ? { sites: [site] } : {}),
+                personal_context: {
+                  preferences: content.slice(0, 1000),
                 },
               }
-            : {}),
-      });
+            : (customerNo && !customerOverwriteBlocked) || site
+              ? {
+                  business_context: {
+                    ...(customerNo && !customerOverwriteBlocked ? { customerNo } : {}),
+                    ...(site ? { sites: [site] } : {}),
+                  },
+                }
+              : {}),
+        });
+      }
 
-      const entry = await engine.semanticMemory.save({
+      const rawTags = Array.isArray(body.tags) ? body.tags.map((t) => String(t || '').trim()).filter(Boolean) : [];
+      const savedResult = await engine.semanticMemory.saveWithStatus({
         text,
         category,
-        phoneKey: contactDoc.phoneKey,
-        chatId: contactDoc.phoneKey,
-        senderName: displayName || contactDoc.identity.displayName || contactDoc.phoneKey,
-        tags: ['knowledge_inject', ...(category === 'personal' ? ['personal'] : [])],
+        phoneKey: contactDoc ? contactDoc.phoneKey : BUSINESS_KNOWLEDGE_NAMESPACE,
+        chatId: contactDoc ? contactDoc.phoneKey : BUSINESS_KNOWLEDGE_NAMESPACE,
+        senderName: displayName || contactDoc?.identity.displayName || (isBusinessNamespace ? 'ח. סבן חומרי בניין (1994) בע״מ' : phoneKey),
+        tags: ['knowledge_inject', ...(category === 'personal' ? ['personal'] : []), ...rawTags],
         source: body.source ? String(body.source).slice(0, 64) : 'api_knowledge_inject',
+        ruleId,
+        scopeLabel,
+        metadata: customerOverwriteBlocked
+          ? { ...(metadata || {}), customerOverwriteBlocked: true, proposedCustomerNo: customerNo }
+          : metadata,
       });
-      res.status(201).json({ ok: true, entry, contact: contactDoc });
+
+      const statusCode = savedResult.action === 'inserted' ? 201 : 200;
+      res.status(statusCode).json({
+        ok: true,
+        action: savedResult.action,
+        ...(ruleId ? { ruleId } : {}),
+        ...(customerOverwriteBlocked ? { warning: 'existing_comax_customer_preserved_pending_owner_approval' } : {}),
+        entry: savedResult.entry,
+        contact: contactDoc,
+      });
     } catch (err) {
       next(err);
     }

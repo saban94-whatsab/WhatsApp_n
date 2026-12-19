@@ -101,7 +101,7 @@ export function createBuiltinToolRegistry(deps: BuiltinToolsDeps): BrainToolRegi
       });
       if (!normalized.isSelfEcho && normalized.kind === 'order') {
         const monitor = await deps.monitors.upsertMonitor({
-          status: 'pending_rami_approval',
+          status: normalized.needsApproval ? 'needs_approval' : 'pending_rami_approval',
           kind: normalized.kind,
           customerPhone: normalized.senderPhone || ctx.phoneKey,
           customerName: ctx.contactName || normalized.senderName,
@@ -115,6 +115,11 @@ export function createBuiltinToolRegistry(deps: BuiltinToolsDeps): BrainToolRegi
           unloadingType: normalized.unloadingType,
           requestedTime: normalized.requestedTime,
           sourceMessageId: ctx.sourceMessageId,
+          orderAction: normalized.orderAction,
+          delegatedBy: normalized.delegatedBy,
+          accountNote: normalized.accountNote,
+          needsApproval: normalized.needsApproval,
+          approvalReason: normalized.approvalReason,
         });
         return { normalized, monitorId: monitor.id };
       }
