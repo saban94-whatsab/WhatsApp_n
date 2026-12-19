@@ -5,6 +5,7 @@ import { SemanticMemoryStore } from '../memory/semantic-store.ts';
 import { TaskStore } from '../memory/task-store.ts';
 import { WebhookIdempotencyStore } from '../memory/webhook-idempotency-store.ts';
 import { CatalogMatcher } from '../integrations/catalog-matcher.ts';
+import { CustomerSiteRegistry } from '../integrations/customer-site-registry.ts';
 import { OrderNormalizer } from '../integrations/order-normalizer.ts';
 import { DynamicConfigManager } from '../integrations/dynamic-config.ts';
 import { OneSignalClient } from '../integrations/onesignal.ts';
@@ -23,6 +24,7 @@ export class NoaEngine {
   readonly monitors: OrderMonitorStore;
   readonly webhookIdempotency: WebhookIdempotencyStore;
   readonly catalog: CatalogMatcher;
+  readonly customerRegistry: CustomerSiteRegistry;
   readonly normalizer: OrderNormalizer;
   readonly dynamicConfig: DynamicConfigManager;
   readonly oneSignal: OneSignalClient;
@@ -43,8 +45,9 @@ export class NoaEngine {
     this.tasks = new TaskStore({ dataDir: config.dataDir });
     this.monitors = new OrderMonitorStore({ dataDir: config.dataDir });
     this.webhookIdempotency = new WebhookIdempotencyStore({ dataDir: config.dataDir });
-    this.catalog = new CatalogMatcher();
-    this.normalizer = new OrderNormalizer(this.catalog);
+    this.catalog = new CatalogMatcher(undefined, config.dataDir);
+    this.customerRegistry = new CustomerSiteRegistry({ dataDir: config.dataDir });
+    this.normalizer = new OrderNormalizer(this.catalog, this.customerRegistry);
     this.dynamicConfig = new DynamicConfigManager(config);
     this.oneSignal = new OneSignalClient(config);
     this.whatsappCloud = new WhatsappCloudClient(config);
@@ -78,6 +81,8 @@ export class NoaEngine {
       this.monitors.init(),
       this.webhookIdempotency.init(),
       this.dynamicConfig.init(),
+      this.catalog.init(),
+      this.customerRegistry.init(),
     ]);
   }
 
@@ -90,6 +95,7 @@ export class NoaEngine {
       this.monitors.flush(),
       this.webhookIdempotency.flush(),
       this.dynamicConfig.flush(),
+      this.customerRegistry.flush(),
     ]);
   }
 }

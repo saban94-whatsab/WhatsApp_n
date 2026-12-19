@@ -124,6 +124,68 @@ export interface CatalogProduct {
   isDeposit?: boolean;
 }
 
+export interface UnifiedComaxCustomer {
+  comaxPrimaryNo: string;
+  customerNameUnified: string;
+  originalNamesAliases: string[];
+  phones: string[];
+  comaxLinkedIds: Array<{ id: string; label?: string }>;
+  siteAddresses: string[];
+  depositExempt: boolean;
+  keyContractor: string;
+  preferredSite: string;
+  updatedAt?: string;
+}
+
+export interface CustomerSiteRecord {
+  siteKey: string;
+  address: string;
+  customers: string[];
+  comaxSiteNo?: string;
+  updatedAt?: string;
+}
+
+export interface CustomerResolutionResult {
+  matched: boolean;
+  registryPopulated: boolean;
+  customerStatus: 'matched' | 'unknown' | 'registry_empty';
+  matchReason?: 'phone' | 'comax_id' | 'name_alias';
+  comaxPrimaryNo: string;
+  customerNameUnified: string;
+  selectedSiteComaxNo: string;
+  selectedSiteAddress: string;
+  depositExempt: boolean;
+  keyContractor: string;
+  preferredSite: string;
+  needsSiteVerification: boolean;
+  siteWarning: string;
+  missingFields: string[];
+  availableSitesCount: number;
+  candidateSites: Array<{ address: string; comaxSiteNo: string; siteKey?: string }>;
+}
+
+export interface OrdersSheetDraft {
+  comaxCustomerNo: string;
+  comaxPrimaryNo: string;
+  customerOrProjectName: string;
+  contactAndPhone: string;
+  deliveryAddress: string;
+  originWarehouse: string;
+  driverOrTruck: string;
+  normalizedProducts: string;
+  totalWeightKg: number;
+  totalWeightTons: number;
+  baleDeposit60002: number;
+  palletDeposit60060: number;
+  palletDeposit60006: number;
+  deposit60004: number;
+  depositExempt: boolean;
+  wazeLink: string;
+  readyForInjection: boolean;
+  approvalGate: 'awaiting_rami_approval' | 'blocked_unknown_customer' | 'approved_for_injection';
+  blockers: string[];
+}
+
 export interface NormalizedOrderLine {
   lineNumber: number;
   sku: string;
@@ -133,6 +195,11 @@ export interface NormalizedOrderLine {
   rawLine: string;
   matched: boolean;
   confidence: number;
+  weightKg?: number;
+  lineWeightKg?: number;
+  warehouse?: string;
+  driver?: string;
+  depositSku?: string;
 }
 
 export interface NormalizedOrderPayload {
@@ -156,11 +223,15 @@ export interface NormalizedOrderPayload {
   accountNote?: string;
   needsApproval?: boolean;
   approvalReason?: string;
+  customerResolution?: CustomerResolutionResult;
+  ordersSheetDraft?: OrdersSheetDraft;
+  blockedUnknownCustomer?: boolean;
 }
 
 export type OrderMonitorStatus =
   | 'pending_rami_approval'
   | 'needs_approval'
+  | 'blocked_unknown_customer'
   | 'approved'
   | 'comax_recorded'
   | 'inquiry_only'

@@ -1,4 +1,5 @@
 import type { CatalogProduct } from '../types/index.ts';
+import { readJsonFile, resolveSafePath, writeJsonAtomic } from '../memory/json-atomic.ts';
 import { normalizeMultilingualText } from '../memory/semantic-store.ts';
 
 export const DEFAULT_LOGISTICS_CATALOG: CatalogProduct[] = [
@@ -129,6 +130,65 @@ export const DEFAULT_LOGISTICS_CATALOG: CatalogProduct[] = [
     warehouse: 'סניף 4 החרש 10 הוד השרון',
     keywords: ['לוח גבס', 'לוחות גבס', 'גבס ירוק', 'גבס לבן', '10615'],
   },
+  // Verified entries from attached לוג_שאלות_ותשובות CSV (AD603 / 14603 intentionally excluded as unverified).
+  {
+    sku: '19108',
+    name: 'SikaTop 107',
+    category: 'איטום צמנטי',
+    unit: 'סט',
+    weightKg: 25,
+    deposit: 'ללא',
+    keywords: ['sikatop 107', 'sikatop', 'סיקהטופ 107', 'סיקה טופ 107', '19108'],
+  },
+  {
+    sku: '15699',
+    name: 'מולטיסיל 10 סמ SIKAי 10מ.א.',
+    category: 'איטום',
+    unit: 'גליל',
+    weightKg: 1.0,
+    deposit: 'ללא',
+    keywords: ['מולטיסיל', 'sika multiseal', 'multiseal', 'מולטיסיל 10', '15699'],
+  },
+  {
+    sku: '76799',
+    name: 'סנדל ייצוב למשקוף 2 מ"מ',
+    category: 'ברגים ופרזול',
+    unit: "יח'",
+    weightKg: 0.25,
+    deposit: 'ללא',
+    warehouse: '4️⃣(החרש)',
+    keywords: ['סנדל ייצוב', 'סנדל למשקוף', 'סנדל ייצוב למשקוף', '76799'],
+  },
+  {
+    sku: '16601063',
+    name: 'חיבור בזק 12 T מ"מ בין צנורות',
+    category: 'אינסטלציה וצנרת',
+    unit: "יח'",
+    weightKg: 0.05,
+    deposit: 'ללא',
+    warehouse: '1️⃣(התלמיד)',
+    keywords: ['חיבור בזק 12 t', 'חיבור בזק t', '16601063'],
+  },
+  {
+    sku: '16601061',
+    name: "חיבור בזק ישר 12 מ\"מ בין צנור'",
+    category: 'אינסטלציה וצנרת',
+    unit: "יח'",
+    weightKg: 0.035,
+    deposit: 'ללא',
+    warehouse: '1️⃣(התלמיד)',
+    keywords: ['חיבור בזק ישר 12', 'חיבור בזק ישר', '16601061'],
+  },
+  {
+    sku: '16601064',
+    name: 'חיבור בזק 1/4 * 12 מ"מ ישר זכר',
+    category: 'אינסטלציה וצנרת',
+    unit: "יח'",
+    weightKg: 0.04,
+    deposit: 'ללא',
+    warehouse: '4️⃣(החרש)',
+    keywords: ['חיבור בזק 1/4', 'בזק ישר זכר', '16601064'],
+  },
 ];
 
 export interface CatalogMatchResult {
@@ -138,12 +198,76 @@ export interface CatalogMatchResult {
 }
 
 export class CatalogMatcher {
-  private readonly products: CatalogProduct[];
+  private products: CatalogProduct[];
+  private readonly filePath: string | null;
 
-  constructor(customCatalog?: CatalogProduct[]) {
+  constructor(customCatalog?: CatalogProduct[], dataDir?: string) {
     this.products = Array.isArray(customCatalog) && customCatalog.length > 0
-      ? customCatalog
-      : DEFAULT_LOGISTICS_CATALOG;
+      ? [...customCatalog]
+      : [...DEFAULT_LOGISTICS_CATALOG];
+    this.filePath = dataDir ? resolveSafePath(dataDir, 'logistics_catalog.json') : null;
+  }
+
+  async init(): Promise<void> {
+    if (!this.filePath) return;
+    const loaded = await readJsonFile<{ products?: CatalogProduct[] }>(this.filePath, {});
+    if (Array.isArray(loaded.products) && loaded.products.length > 0) {
+      const merged = new Map<string, CatalogProduct>(this.products.map((p) => [p.sku, p]));
+      for (const p of loaded.products) {
+        if (p && p.sku && p.name) merged.set(p.sku, p);
+      }
+      this.products = Array.from(merged.values());
+    }
+  }
+
+  async importCatalogRows(rows: Array<Record<string, unknown>>): Promise<{ imported: number; updated: number; total: number }> {
+    const merged = new Map<string, CatalogProduct>(this.products.map((p) => [p.sku, p]));
+    let imported = 0;
+    let updated = 0;
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const sku = String(row.sku ?? row['מק״ט'] ?? row['מק"ט'] ?? '').trim();
+      const name = String(row.name ?? row['שם מוצר רשמי'] ?? row['שם רשמי קומקס'] ?? row['שם מוצר'] ?? '').trim();
+      if (!sku || !name) continue;
+      const rawWeight = Number(row.weightKg ?? row['משקל ק"ג'] ?? row['משקל'] ?? 0);
+      const depositSkuRaw = String(row.depositSku ?? row['מקט פקדון'] ?? '').trim();
+      const depositText = String(row.deposit ?? row['פקדונות'] ?? row['פקדון'] ?? '').trim();
+      const inferredDepositSku =
+        depositSkuRaw ||
+        depositText.match(/\b(60002|60004|60006|60060)\b/)?.[1] ||
+        '';
+      const rawKw = row.keywords ?? row['מילות מפתח'] ?? row['כינויים'] ?? [];
+      const keywords = Array.isArray(rawKw)
+        ? rawKw.map((k) => String(k || '').trim()).filter(Boolean)
+        : String(rawKw || '')
+            .split(/[,;|]+/)
+            .map((k) => k.trim())
+            .filter(Boolean);
+      const product: CatalogProduct = {
+        sku,
+        name,
+        category: String(row.category ?? row['קטגוריה'] ?? 'כללי').trim(),
+        unit: String(row.unit ?? row['יחידה'] ?? "יח'").trim(),
+        ...(Number.isFinite(rawWeight) && rawWeight > 0 ? { weightKg: rawWeight } : {}),
+        ...(depositText ? { deposit: depositText } : {}),
+        ...(inferredDepositSku && !/ללא/i.test(depositText) ? { depositSku: inferredDepositSku } : {}),
+        ...(row.warehouse || row['מחסן מוצא'] ? { warehouse: String(row.warehouse ?? row['מחסן מוצא']).trim() } : {}),
+        ...(row.driver || row['נהג/משאית ברירת מחדל'] || row['נהג']
+          ? { driver: String(row.driver ?? row['נהג/משאית ברירת מחדל'] ?? row['נהג']).trim() }
+          : {}),
+        keywords: Array.from(new Set([sku, name, ...keywords])),
+        isDeposit: Boolean(row.isDeposit || ['60002', '60004', '60006', '60060'].includes(sku)),
+        isTransport: Boolean(row.isTransport || /הובל|מנוף/.test(name)),
+      };
+      if (merged.has(sku)) updated += 1;
+      else imported += 1;
+      merged.set(sku, product);
+    }
+    this.products = Array.from(merged.values());
+    if (this.filePath) {
+      await writeJsonAtomic(this.filePath, { version: 1, products: this.products, updatedAt: new Date().toISOString() });
+    }
+    return { imported, updated, total: this.products.length };
   }
 
   list(): CatalogProduct[] {

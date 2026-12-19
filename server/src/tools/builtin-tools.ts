@@ -99,9 +99,27 @@ export function createBuiltinToolRegistry(deps: BuiltinToolsDeps): BrainToolRegi
         address: input.address ? String(input.address) : undefined,
         unloadingType: input.unloadingType ? String(input.unloadingType) : undefined,
       });
+      if (normalized.blockedUnknownCustomer) {
+        const inquiry = await deps.monitors.createInquiry({
+          phoneKey: normalized.senderPhone || ctx.phoneKey,
+          displayName: ctx.contactName || normalized.senderName || ctx.phoneKey,
+          reason: 'unknown_customer_order_blocked',
+          summary: `לקוח לא נמצא במאגר_לקוחות_מאוחד. פרטים חסרים: ${(normalized.customerResolution?.missingFields || ['שם', 'טלפון', 'כתובת אתר']).join(', ')}`,
+          privateForRami: false,
+        });
+        return {
+          blocked: true,
+          reason: 'unknown_customer_blocked',
+          missingFields: normalized.customerResolution?.missingFields || ['שם', 'טלפון', 'כתובת אתר'],
+          inquiryId: inquiry.id,
+          normalized,
+        };
+      }
       if (!normalized.isSelfEcho && normalized.kind === 'order') {
         const monitor = await deps.monitors.upsertMonitor({
-          status: normalized.needsApproval ? 'needs_approval' : 'pending_rami_approval',
+          status: normalized.needsApproval || normalized.customerResolution?.needsSiteVerification
+            ? 'needs_approval'
+            : 'pending_rami_approval',
           kind: normalized.kind,
           customerPhone: normalized.senderPhone || ctx.phoneKey,
           customerName: ctx.contactName || normalized.senderName,
@@ -118,8 +136,8 @@ export function createBuiltinToolRegistry(deps: BuiltinToolsDeps): BrainToolRegi
           orderAction: normalized.orderAction,
           delegatedBy: normalized.delegatedBy,
           accountNote: normalized.accountNote,
-          needsApproval: normalized.needsApproval,
-          approvalReason: normalized.approvalReason,
+          needsApproval: Boolean(normalized.needsApproval || normalized.customerResolution?.needsSiteVerification),
+          approvalReason: [normalized.approvalReason, normalized.customerResolution?.siteWarning].filter(Boolean).join(' | ') || undefined,
         });
         return { normalized, monitorId: monitor.id };
       }

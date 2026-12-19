@@ -34,11 +34,36 @@ export function createOrdersRouter(engine: NoaEngine): Router {
         return;
       }
 
+      // Stage A hard block: if מאגר_לקוחות_מאוחד is loaded and sender is unknown, block order injection and route to Rami approval only.
+      if (normalized.blockedUnknownCustomer) {
+        const inquiry = await engine.monitors.createInquiry({
+          phoneKey: normalized.senderPhone || senderPhone || 'unknown',
+          displayName: senderName || normalized.senderPhone || 'לקוח לא מזוהה',
+          reason: 'unknown_customer_order_blocked',
+          summary: `לקוח לא נמצא במאגר_לקוחות_מאוחד. נאספו פרטים: שם=${senderName || 'חסר'}, טלפון=${normalized.senderPhone || 'חסר'}, כתובת=${normalized.address || 'חסר'}`,
+          privateForRami: false,
+        });
+        res.status(403).json({
+          ok: false,
+          blocked: true,
+          reason: 'unknown_customer_blocked',
+          missingFields: normalized.customerResolution?.missingFields || ['שם', 'טלפון', 'כתובת אתר'],
+          inquiry,
+          normalized,
+        });
+        return;
+      }
+
       const monitor = await engine.monitors.upsertMonitor({
-        status: normalized.kind === 'order' ? 'pending_rami_approval' : 'inquiry_only',
+        status:
+          normalized.kind === 'order'
+            ? normalized.needsApproval || normalized.customerResolution?.needsSiteVerification
+              ? 'needs_approval'
+              : 'pending_rami_approval'
+            : 'inquiry_only',
         kind: normalized.kind,
         customerPhone: normalized.senderPhone || senderPhone,
-        customerName: senderName,
+        customerName: normalized.customerResolution?.customerNameUnified || senderName,
         chatId: String(body.chatId || sourceGroupId || normalized.senderPhone || ''),
         sourceGroupId,
         rawRequestText: text.slice(0, 4000),
@@ -48,6 +73,11 @@ export function createOrdersRouter(engine: NoaEngine): Router {
         address: normalized.address,
         unloadingType: normalized.unloadingType,
         requestedTime: normalized.requestedTime,
+        orderAction: normalized.orderAction,
+        delegatedBy: normalized.delegatedBy,
+        accountNote: normalized.accountNote,
+        needsApproval: Boolean(normalized.needsApproval || normalized.customerResolution?.needsSiteVerification),
+        approvalReason: [normalized.approvalReason, normalized.customerResolution?.siteWarning].filter(Boolean).join(' | ') || undefined,
       });
 
       res.status(201).json({ ok: true, normalized, monitor });
@@ -156,6 +186,106 @@ export function createOrdersRouter(engine: NoaEngine): Router {
     }
     const products = engine.catalog.list();
     res.json({ ok: true, count: products.length, products });
+  });
+
+  // Explicit Rami approval gate ("אישור") before releasing an order draft for "הזמנות" sheet injection.
+  router.post('/api/order-monitors/:id/inject-orders', async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const approvalText = String(body.approvalText || '').trim();
+      if (approvalText !== 'אישור') {
+        res.status(403).json({
+          ok: false,
+          error: 'explicit_rami_approval_required',
+          message: 'לא ניתן להזריק ללשונית "הזמנות" לפני אישור מפורש של ראמי ("אישור").',
+        });
+        return;
+      }
+      const monitor = engine.monitors.getMonitor(String(req.params.id));
+      if (!monitor) {
+        res.status(404).json({ ok: false, error: 'Order monitor not found' });
+        return;
+      }
+      if (monitor.status === 'blocked_unknown_customer') {
+        res.status(403).json({ ok: false, error: 'unknown_customer_blocked' });
+        return;
+      }
+      const approved = await engine.monitors.approveMonitor(monitor.id);
+      const reNormalized = engine.normalizer.normalize({
+        text: monitor.rawRequestText,
+        senderPhone: monitor.customerPhone,
+        senderName: monitor.customerName,
+        address: monitor.address,
+        unloadingType: monitor.unloadingType,
+        requestedTime: monitor.requestedTime,
+      });
+      res.json({
+        ok: true,
+        monitor: approved,
+        ordersSheetPayload: reNormalized.ordersSheetDraft
+          ? {
+              ...reNormalized.ordersSheetDraft,
+              readyForInjection: true,
+              approvalGate: 'approved_for_injection',
+            }
+          : null,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/api/comax/status', (_req, res) => {
+    res.json({
+      ok: true,
+      ...engine.customerRegistry.counts(),
+      catalogProducts: engine.catalog.list().length,
+    });
+  });
+
+  router.post('/api/comax/sync-customers', async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const rows = Array.isArray(body.rows) ? (body.rows as Array<Record<string, unknown>>) : [];
+      if (!rows.length) {
+        res.status(400).json({ ok: false, error: 'rows array is required' });
+        return;
+      }
+      const result = await engine.customerRegistry.importUnifiedCustomers(rows);
+      res.json({ ok: true, ...result, ...engine.customerRegistry.counts() });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/api/comax/sync-sites', async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const rows = Array.isArray(body.rows) ? (body.rows as Array<Record<string, unknown>>) : [];
+      if (!rows.length) {
+        res.status(400).json({ ok: false, error: 'rows array is required' });
+        return;
+      }
+      const result = await engine.customerRegistry.importCustomerSites(rows);
+      res.json({ ok: true, ...result, ...engine.customerRegistry.counts() });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/api/comax/sync-catalog', async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const rows = Array.isArray(body.rows) ? (body.rows as Array<Record<string, unknown>>) : [];
+      if (!rows.length) {
+        res.status(400).json({ ok: false, error: 'rows array is required' });
+        return;
+      }
+      const result = await engine.catalog.importCatalogRows(rows);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      next(err);
+    }
   });
 
   return router;
