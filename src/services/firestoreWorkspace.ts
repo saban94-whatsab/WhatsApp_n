@@ -1083,6 +1083,8 @@ interface BridgeEndpointHealthCache {
   tasksAuthDenied: boolean;
   historyUnsupported: boolean;
   streamUnsupported: boolean;
+  liveSnapshotUnsupported: boolean;
+  statusOnlyMode: boolean;
   consecutiveFailures: number;
   lastErrorStatus?: number;
 }
@@ -1097,6 +1099,8 @@ function getOrCreateBridgeHealth(baseUrl: string): BridgeEndpointHealthCache {
       tasksAuthDenied: false,
       historyUnsupported: false,
       streamUnsupported: false,
+      liveSnapshotUnsupported: false,
+      statusOnlyMode: false,
       consecutiveFailures: 0,
     };
     bridgeHealthCache.set(key, entry);
@@ -1104,12 +1108,21 @@ function getOrCreateBridgeHealth(baseUrl: string): BridgeEndpointHealthCache {
   return entry;
 }
 
-export function resetBridgeHealthCache(baseUrl?: string): void {
+export function resetBridgeHealthCache(baseUrl?: string, preserveMode = false): void {
   if (!baseUrl) {
     bridgeHealthCache.clear();
     return;
   }
-  bridgeHealthCache.delete(normalizeBridgeUrlInput(baseUrl));
+  const key = normalizeBridgeUrlInput(baseUrl);
+  if (preserveMode) {
+    const existing = bridgeHealthCache.get(key);
+    if (existing) {
+      existing.consecutiveFailures = 0;
+      existing.lastErrorStatus = undefined;
+      return;
+    }
+  }
+  bridgeHealthCache.delete(key);
 }
 
 export function getBridgeConsecutiveFailures(baseUrl?: string): number {
@@ -1152,7 +1165,7 @@ export function normalizeBridgeUrlInput(raw?: string): string {
   let cleaned = String(raw || '').trim();
   if (!cleaned) return '';
   cleaned = cleaned.replace(
-    /\/(api\/send|api\/live-snapshot|api\/messages(?:\/(?:history|stream))?|api\/contacts|api\/order-monitors|api\/health|health)(?:\?.*)?\/?$/i,
+    /\/(api\/send|api\/live-snapshot|api\/messages(?:\/(?:history|stream))?|api\/contacts|api\/order-monitors|api\/health|health|status)(?:\?.*)?\/?$/i,
     '',
   );
   cleaned = cleaned.replace(/\/+$/, '');
@@ -1271,7 +1284,54 @@ export async function fetchLocalBridgeSnapshot(
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   const reqHeaders = buildBridgeHeaders(trimmed, false);
 
+  const buildStatusOnlySnapshot = (s: Record<string, unknown>): BridgeLiveSnapshot => {
+    const waObj = s.whatsapp && typeof s.whatsapp === 'object' ? (s.whatsapp as Record<string, unknown>) : null;
+    const waReady = Boolean(
+      s.isNoaReady ??
+        s.whatsappConnected ??
+        waObj?.ready ??
+        (typeof waObj?.state === 'string' && waObj.state.toUpperCase() === 'READY'),
+    );
+    const serviceName = typeof s.service === 'string' && s.service.trim() ? s.service.trim() : 'status-only';
+    return {
+      reachable: true,
+      checkedAt,
+      isNoaReady: waReady,
+      allMuted: Boolean(s.allMuted),
+      commandMode: String(s.commandMode || serviceName),
+      contacts: [],
+      inquiries: [],
+      chatMutes: {},
+      chatSummaries: [],
+      recentMessages: [],
+      orderMonitors: [],
+      tasks: [],
+    };
+  };
+
   try {
+    const healthCache = getOrCreateBridgeHealth(trimmed);
+    if (healthCache.statusOnlyMode) {
+      const statusRes = await fetch(`${trimmed}/status`, {
+        signal: controller.signal,
+        headers: reqHeaders,
+        cache: 'no-store',
+      });
+      const statusCt = statusRes.headers.get('content-type') || '';
+      if (statusRes.ok && statusCt.includes('application/json')) {
+        const statusJson = (await statusRes.json()) as Record<string, unknown>;
+        healthCache.consecutiveFailures = 0;
+        healthCache.lastErrorStatus = undefined;
+        return buildStatusOnlySnapshot(statusJson);
+      }
+      if (statusRes.status === 404) {
+        healthCache.statusOnlyMode = false;
+        healthCache.liveSnapshotUnsupported = false;
+      }
+      healthCache.lastErrorStatus = statusRes.status;
+      throw new Error(`HTTP ${statusRes.status}`);
+    }
+
     const res = await fetch(`${trimmed}/api/live-snapshot?limit=80`, {
       signal: controller.signal,
       headers: reqHeaders,
@@ -1365,7 +1425,6 @@ export async function fetchLocalBridgeSnapshot(
         .map((t, idx) => normalizeBridgeTaskItem(t, idx))
         .filter((t): t is NoaTaskItem => Boolean(t));
 
-      const healthCache = getOrCreateBridgeHealth(trimmed);
       healthCache.consecutiveFailures = 0;
       healthCache.lastErrorStatus = undefined;
 
@@ -1388,7 +1447,6 @@ export async function fetchLocalBridgeSnapshot(
       };
     }
 
-    const healthCache = getOrCreateBridgeHealth(trimmed);
     healthCache.lastErrorStatus = res.status;
 
     // Dead tunnel / gateway / auth failures: fail fast instead of flooding 6 more endpoints!
@@ -1411,10 +1469,31 @@ export async function fetchLocalBridgeSnapshot(
       }).catch(() => null);
       if (legacyHealthRes && legacyHealthRes.ok) {
         healthRes = legacyHealthRes;
-      } else if (!apiHealthRes && !legacyHealthRes) {
-        throw new Error('Failed to fetch');
+      } else if (!legacyHealthRes || legacyHealthRes.status === 404) {
+        // Standalone noa_server_2.mjs compatibility: probe GET /status before giving up
+        const statusRes = await fetch(`${trimmed}/status`, {
+          signal: controller.signal,
+          headers: reqHeaders,
+          cache: 'no-store',
+        }).catch(() => null);
+        const statusCt = statusRes?.headers.get('content-type') || '';
+        if (statusRes && statusRes.ok && statusCt.includes('application/json')) {
+          const statusJson = (await statusRes.json().catch(() => ({}))) as Record<string, unknown>;
+          healthCache.statusOnlyMode = true;
+          healthCache.liveSnapshotUnsupported = true;
+          healthCache.streamUnsupported = true;
+          healthCache.historyUnsupported = true;
+          healthCache.tasksAuthDenied = true;
+          healthCache.consecutiveFailures = 0;
+          healthCache.lastErrorStatus = undefined;
+          return buildStatusOnlySnapshot(statusJson);
+        }
+        if (!apiHealthRes && !legacyHealthRes && !statusRes) {
+          throw new Error('Failed to fetch');
+        }
+        throw new Error(`HTTP ${statusRes?.status || legacyHealthRes?.status || apiHealthRes?.status || res.status || 404}`);
       } else {
-        throw new Error(`HTTP ${legacyHealthRes?.status || apiHealthRes?.status || res.status || 404}`);
+        throw new Error(`HTTP ${legacyHealthRes.status}`);
       }
     } else if (!healthRes) {
       throw new Error(`HTTP ${apiHealthRes?.status || res.status || 503}`);

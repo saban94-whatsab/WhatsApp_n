@@ -47,6 +47,10 @@ export function createHealthRouter(engine: NoaEngine, authMiddleware: ReturnType
     res.json(buildHealthPayload());
   });
 
+  router.get('/status', (_req, res) => {
+    res.json(buildHealthPayload());
+  });
+
   router.get('/api/qr', authMiddleware, (_req, res) => {
     const qr = engine.whatsappBridge.getQrCode();
     const connected = Boolean(engine.whatsappBridge.getStatus().connected);

@@ -632,27 +632,30 @@ export default function App() {
       }, delayMs);
     };
 
-    const wakeAndRefresh = () => {
+    const wakeAndRefresh = (preserveMode = false) => {
       if (cancelled || isEditingPausedRef.current) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      resetBridgeHealthCache(resolvedBridgeUrl);
+      resetBridgeHealthCache(resolvedBridgeUrl, preserveMode);
       void refreshBridge(resolvedBridgeUrl).then(() => {
         scheduleNext(getBridgeConsecutiveFailures(resolvedBridgeUrl) === 0);
       });
     };
 
+    const handleOnline = () => wakeAndRefresh(false);
+    const handleVisibilityChange = () => wakeAndRefresh(true);
+
     void refreshBridge(resolvedBridgeUrl).then(() => {
       scheduleNext(getBridgeConsecutiveFailures(resolvedBridgeUrl) === 0);
     });
 
-    window.addEventListener('online', wakeAndRefresh);
-    document.addEventListener('visibilitychange', wakeAndRefresh);
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
-      window.removeEventListener('online', wakeAndRefresh);
-      document.removeEventListener('visibilitychange', wakeAndRefresh);
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       bridgeAbortRef.current?.abort();
     };
   }, [authReady, uid, noaConfigLoaded, resolvedBridgeUrl, refreshBridge, isEditingPaused, bridgeStreamConnected]);

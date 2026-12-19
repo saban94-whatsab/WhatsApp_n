@@ -402,11 +402,22 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 8000);
       let res: Response | null = null;
+      let usedStatusEndpoint = false;
       try {
         res = await fetch(`${base}/api/health`, {headers, signal: controller.signal, cache: 'no-store'}).catch(() => null);
         if (!res || res.status === 404) {
           const legacyRes = await fetch(`${base}/health`, {headers, signal: controller.signal, cache: 'no-store'}).catch(() => null);
-          if (legacyRes) res = legacyRes;
+          if (legacyRes && legacyRes.status !== 404) {
+            res = legacyRes;
+          } else {
+            const statusRes = await fetch(`${base}/status`, {headers, signal: controller.signal, cache: 'no-store'}).catch(() => null);
+            if (statusRes) {
+              res = statusRes;
+              usedStatusEndpoint = statusRes.ok;
+            } else if (legacyRes) {
+              res = legacyRes;
+            }
+          }
         }
       } finally {
         clearTimeout(timeout);
@@ -448,13 +459,26 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
         return;
       }
       const data = (await res.json()) as {
+        service?: string;
+        version?: string;
         isNoaReady?: boolean;
+        whatsappConnected?: boolean;
+        whatsapp?: {state?: string; ready?: boolean; pupAvailable?: boolean};
+        learnedRules?: {aliases?: number; customSkus?: number};
         toolsCount?: number;
         mediaPoolCount?: number;
       };
 
+      const isStandaloneStatus = usedStatusEndpoint || data.service === 'noa_server_2';
+      const isReady = Boolean(
+        data.isNoaReady ??
+          data.whatsappConnected ??
+          data.whatsapp?.ready ??
+          (typeof data.whatsapp?.state === 'string' && data.whatsapp.state.toUpperCase() === 'READY'),
+      );
+
       let qrDataUrl: string | undefined;
-      if (!data.isNoaReady) {
+      if (!isReady && !isStandaloneStatus) {
         try {
           const qrRes = await fetch(`${base}/api/qr`, {headers, cache: 'no-store'});
           if (qrRes.ok) {
@@ -466,12 +490,19 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
         }
       }
 
+      const waStateLabel = data.whatsapp?.state || (isReady ? 'READY' : 'WAITING');
+      const rulesSummary = data.learnedRules
+        ? ` · ${data.learnedRules.aliases || 0} כינויים · ${data.learnedRules.customSkus || 0} מק״טים מותאמים`
+        : '';
+
       setBridgeStatus({
         checked: true,
         ok: true,
-        detail: data.isNoaReady
-          ? `נשמר ומחובר (${base}) — שרת נועה מחובר לוואטסאפ (${data.toolsCount || 0} כלים · ${data.mediaPoolCount || 0} פריטי מדיה)`
-          : `נשמר ומחובר (${base}) — השרת פעיל וממתין לסריקת QR לוואטסאפ`,
+        detail: isStandaloneStatus
+          ? `נשמר ומחובר (${base}) — שרת ${data.service || 'noa_server_2'} פעיל${data.version ? ` (v${data.version})` : ''} · WhatsApp: ${waStateLabel}${rulesSummary}`
+          : isReady
+            ? `נשמר ומחובר (${base}) — שרת נועה מחובר לוואטסאפ (${data.toolsCount || 0} כלים · ${data.mediaPoolCount || 0} פריטי מדיה)`
+            : `נשמר ומחובר (${base}) — השרת פעיל וממתין לסריקת QR לוואטסאפ`,
         qrDataUrl,
       });
     } catch {
