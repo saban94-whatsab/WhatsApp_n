@@ -8,6 +8,7 @@ import { CatalogMatcher } from '../integrations/catalog-matcher.ts';
 import { CustomerSiteRegistry } from '../integrations/customer-site-registry.ts';
 import { OrderNormalizer } from '../integrations/order-normalizer.ts';
 import { DynamicConfigManager } from '../integrations/dynamic-config.ts';
+import { GoogleSheetsOrdersClient } from '../integrations/google-sheets-orders.ts';
 import { OneSignalClient } from '../integrations/onesignal.ts';
 import { DetachedWhatsappBridge, type WhatsappBridgeAdapter } from '../integrations/whatsapp-bridge.ts';
 import { WhatsappCloudClient } from '../integrations/whatsapp-cloud.ts';
@@ -26,6 +27,7 @@ export class NoaEngine {
   readonly catalog: CatalogMatcher;
   readonly customerRegistry: CustomerSiteRegistry;
   readonly normalizer: OrderNormalizer;
+  readonly googleSheetsOrders: GoogleSheetsOrdersClient;
   readonly dynamicConfig: DynamicConfigManager;
   readonly oneSignal: OneSignalClient;
   readonly whatsappCloud: WhatsappCloudClient;
@@ -48,6 +50,7 @@ export class NoaEngine {
     this.catalog = new CatalogMatcher(undefined, config.dataDir);
     this.customerRegistry = new CustomerSiteRegistry({ dataDir: config.dataDir });
     this.normalizer = new OrderNormalizer(this.catalog, this.customerRegistry);
+    this.googleSheetsOrders = new GoogleSheetsOrdersClient();
     this.dynamicConfig = new DynamicConfigManager(config);
     this.oneSignal = new OneSignalClient(config);
     this.whatsappCloud = new WhatsappCloudClient(config);

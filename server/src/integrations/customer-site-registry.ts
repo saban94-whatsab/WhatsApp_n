@@ -415,7 +415,7 @@ export class CustomerSiteRegistry {
         comaxPrimaryNo: matchedCustomer.comaxPrimaryNo,
         customerNameUnified: matchedCustomer.customerNameUnified,
         selectedSiteComaxNo: preferredCandidate?.comaxSiteNo || '',
-        selectedSiteAddress: input.explicitAddress || matchedCustomer.preferredSite || '',
+        selectedSiteAddress: input.explicitAddress || '',
         depositExempt: matchedCustomer.depositExempt,
         keyContractor: matchedCustomer.keyContractor,
         preferredSite: matchedCustomer.preferredSite,

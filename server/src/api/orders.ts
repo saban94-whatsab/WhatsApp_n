@@ -27,6 +27,10 @@ export function createOrdersRouter(engine: NoaEngine): Router {
         address: body.address ? String(body.address) : undefined,
         unloadingType: body.unloadingType ? String(body.unloadingType) : undefined,
         requestedTime: body.requestedTime ? String(body.requestedTime) : undefined,
+        comaxApprovedDeposits: body.comaxApprovedDeposits === true,
+        deliveryDate: body.deliveryDate ? String(body.deliveryDate) : undefined,
+        orderNumber: body.orderNumber ? String(body.orderNumber) : undefined,
+        deliveryNoteNumber: body.deliveryNoteNumber ? String(body.deliveryNoteNumber) : undefined,
       });
 
       if (normalized.isSelfEcho) {
@@ -218,10 +222,19 @@ export function createOrdersRouter(engine: NoaEngine): Router {
         address: monitor.address,
         unloadingType: monitor.unloadingType,
         requestedTime: monitor.requestedTime,
+        comaxApprovedDeposits: body.comaxApprovedDeposits === true,
+        deliveryDate: body.deliveryDate ? String(body.deliveryDate) : undefined,
+        orderNumber: body.orderNumber ? String(body.orderNumber) : monitor.comaxOrderNumber || undefined,
+        deliveryNoteNumber: body.deliveryNoteNumber ? String(body.deliveryNoteNumber) : undefined,
       });
+      const rowObject = reNormalized.ordersSheetDraft?.rowObject;
+      const sheetsResult = rowObject && body.skipLiveSheets !== true
+        ? await engine.googleSheetsOrders.appendOrderRow(rowObject)
+        : null;
       res.json({
         ok: true,
         monitor: approved,
+        summaryLine: reNormalized.summaryLine || '',
         ordersSheetPayload: reNormalized.ordersSheetDraft
           ? {
               ...reNormalized.ordersSheetDraft,
@@ -229,6 +242,7 @@ export function createOrdersRouter(engine: NoaEngine): Router {
               approvalGate: 'approved_for_injection',
             }
           : null,
+        sheetsInjection: sheetsResult,
       });
     } catch (err) {
       next(err);

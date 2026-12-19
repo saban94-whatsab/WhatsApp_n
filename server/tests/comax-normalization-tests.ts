@@ -152,7 +152,8 @@ async function run() {
     // Weight: 10*25 + 4*25 + 2*0.25 = 350.5 kg -> Number((350.5 / 1000).toFixed(3)) === 0.35
     assert.equal(norm1.ordersSheetDraft.totalWeightKg, 350.5);
     assert.equal(norm1.ordersSheetDraft.totalWeightTons, 0.35);
-    assert.equal(norm1.ordersSheetDraft.palletDeposit60060, 1);
+    // Strict rule: do NOT attach pallet deposit to sacks without Comax approval!
+    assert.equal(norm1.ordersSheetDraft.palletDeposit60060, '');
     assert.ok(norm1.ordersSheetDraft.originWarehouse.includes('החרש'));
     assert.equal(norm1.ordersSheetDraft.driverOrTruck, 'חכמת');
     assert.ok(norm1.ordersSheetDraft.wazeLink.startsWith('https://waze.com/ul?q='));
@@ -233,9 +234,100 @@ async function run() {
     };
     assert.equal(payload.readyForInjection, true);
     assert.equal(payload.approvalGate, 'approved_for_injection');
-    console.log('COMAX_TEST_5_PASS: Explicit "אישור" gate enforced before "הזמנות" injection');
+    assert.equal(typeof approvedInject.body.summaryLine, 'string');
+    const sheetsInj = approvedInject.body.sheetsInjection as { sheetId: string; sheetTab: string; injected: boolean; mode: string; headers: string[] };
+    assert.equal(sheetsInj.sheetId, '1FsLseQrKbIj_AvlE6-dW4J12Gr88P3uaoFVBjEcUjsw');
+    assert.equal(sheetsInj.sheetTab, 'הזמנות');
+    assert.equal(sheetsInj.headers.length, 18);
+    assert.equal(sheetsInj.injected, false);
+    assert.equal(sheetsInj.mode, 'not_configured');
+    console.log('COMAX_TEST_5_PASS: Explicit "אישור" gate + exact 18-col sheet mapping + honest not_configured');
 
-    console.log('ALL_5_COMAX_NORMALIZATION_TESTS_PASSED');
+    // TEST 6: Strict guardrails (no-guess qty, keyword mismatch, bale 1:1 & pallet Comax approval, empty address)
+    const guardrailRes = await jsonReq(baseUrl, '/api/order-monitors/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        senderPhone: '052-111-2233',
+        senderName: 'אלון',
+        comaxApprovedDeposits: false,
+        text: [
+          'מלט אפור [כמות?]',
+          '2 מלט שחור',
+          'מלט אפור x',
+          '3 קזנובה',
+          'רשת לבנה ?',
+          '2 פינות טיח',
+        ].join('\n'),
+      }),
+    });
+    assert.equal(guardrailRes.status, 201);
+    const gNorm = guardrailRes.body.normalized as {
+      hasManualReview: boolean;
+      address: string;
+      lines: Array<{
+        raw_match: string;
+        sku: string | null;
+        normalized_desc: string;
+        qty: number | null;
+        unit: string;
+        confidence: number;
+        status: string;
+      }>;
+      ordersSheetDraft: {
+        sheetId: string;
+        sheetTab: string;
+        wazeLink: string;
+        rowObject: Record<string, unknown>;
+        rowValues: Array<string | number>;
+      };
+    };
+    assert.equal(gNorm.hasManualReview, true);
+    assert.equal(gNorm.address, '');
+    assert.equal(gNorm.ordersSheetDraft.wazeLink, '');
+    assert.equal(gNorm.ordersSheetDraft.rowObject['כתובת אספקה'], '');
+    assert.equal(gNorm.ordersSheetDraft.rowObject['סטטוס סידור'], 'ממתין לאישור רמי');
+    assert.equal(gNorm.ordersSheetDraft.rowValues.length, 18);
+    assert.equal(gNorm.ordersSheetDraft.rowObject['פקדון בלות (60002)'], '');
+    assert.equal(gNorm.ordersSheetDraft.rowObject['פקדון משטחים (60060/60006)'], '');
+    // Verify EVERY line has the locked strict schema and status === MANUAL_REVIEW
+    for (const l of gNorm.lines) {
+      assert.ok('raw_match' in l && 'sku' in l && 'normalized_desc' in l && 'qty' in l && 'unit' in l && 'confidence' in l && 'status' in l);
+      assert.equal(l.status, 'MANUAL_REVIEW');
+    }
+    assert.equal(gNorm.lines[0].qty, null); // מלט אפור [כמות?] -> null
+    assert.equal(gNorm.lines[0].sku, '10101');
+    assert.equal(gNorm.lines[1].sku, null); // מלט שחור -> keyword mismatch -> null SKU!
+    assert.equal(gNorm.lines[2].qty, null); // מלט אפור x -> null
+    assert.equal(gNorm.lines[3].sku, null); // קזנובה -> null
+    assert.equal(gNorm.lines[4].qty, null); // רשת לבנה ? -> null
+    assert.equal(gNorm.lines[4].sku, null);
+    assert.equal(gNorm.lines[5].sku, null); // פינות טיח -> null
+
+    // Approved full pallet & bale 1:1 calculation
+    const approvedDepRes = await jsonReq(baseUrl, '/api/order-monitors/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        senderPhone: '052-111-2233',
+        senderName: 'אלון',
+        comaxApprovedDeposits: true,
+        text: '3 בלה חול\n2 משטח סבן פקדון 60060\nכתובת: מגדל איילון תל אביב',
+      }),
+    });
+    assert.equal(approvedDepRes.status, 201);
+    const adNorm = approvedDepRes.body.normalized as {
+      ordersSheetDraft: {
+        baleDeposit60002: number | '';
+        palletDeposit60060: number | '';
+        rowObject: Record<string, unknown>;
+      };
+    };
+    assert.equal(adNorm.ordersSheetDraft.baleDeposit60002, 3);
+    assert.equal(adNorm.ordersSheetDraft.palletDeposit60060, 2);
+    assert.equal(adNorm.ordersSheetDraft.rowObject['פקדון בלות (60002)'], 3);
+    assert.equal(adNorm.ordersSheetDraft.rowObject['פקדון משטחים (60060/60006)'], '60060:2');
+    console.log('COMAX_TEST_6_PASS: Strict qty null, keyword guard, bale 1:1 & approved pallet deposits, empty address');
+
+    console.log('ALL_6_COMAX_NORMALIZATION_TESTS_PASSED');
   } finally {
     await booted.stop();
     await fs.rm(tempDataDir, { recursive: true, force: true });

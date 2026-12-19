@@ -1,12 +1,19 @@
 import type {
   CustomerResolutionResult,
+  NormalizedLineStatus,
   NormalizedOrderLine,
   NormalizedOrderPayload,
   OrdersSheetDraft,
+  OrdersSheetRowMap,
 } from '../types/index.ts';
 import { normalizePhoneKey } from '../memory/contact-memory.ts';
 import { CatalogMatcher } from './catalog-matcher.ts';
 import type { CustomerSiteRegistry } from './customer-site-registry.ts';
+import {
+  DEFAULT_ORDERS_SHEET_ID,
+  DEFAULT_ORDERS_SHEET_TAB,
+  toOrderedRowValues,
+} from './google-sheets-orders.ts';
 
 const SELF_ECHO_PATTERNS = [
   /מס['׳]?\s*לקוח\s*קומקס\s*:/i,
@@ -52,21 +59,65 @@ export function isMetadataLine(rawLine: string, senderNameHint = ''): boolean {
   return false;
 }
 
-function extractQuantity(line: string): number {
+const STRICT_PRIMARY_KEYWORDS = [
+  'קזנובה',
+  'רשת לבנה',
+  'פינות טיח',
+  'מלט שחור',
+];
+
+function extractQuantityStrict(line: string): { qty: number | null; reason?: string } {
+  const s = line.trim();
+  // Block guessing whenever ambiguous markers appear
+  if (/\[\s*כמות\s*\?\s*\]|\?|כמות\s+לא\s+ברורה|בערך|לברר\s+כמות/i.test(s)) {
+    return { qty: null, reason: 'כמות לא חד-משמעית (?) — חובה לאמת' };
+  }
+  // Bare multiplication marker without a following number (e.g. "מלט x")
+  if (/(?:^|\s)[xX×]\s*(?:$|\s|[^\d])/.test(s) && !/(?:^|\s)[xX×]\s*\d/.test(s)) {
+    return { qty: null, reason: 'מופיע x ללא כמות מספרית — חובה לאמת' };
+  }
   const patterns = [
     /(?:^|\s)[xX×]\s*(\d+(?:\.\d+)?)/,
-    /(\d+(?:\.\d+)?)\s*(?:שק|שקים|משטח|משטחים|בלה|בלות|יח['׳]?|יחידות|לוח|לוחות|הובלה|הובלות|מ['׳]?ק)/,
+    /(\d+(?:\.\d+)?)\s*(?:שק|שקים|משטח|משטחים|בלה|בלות|יח['׳]?|יחידות|לוח|לוחות|הובלה|הובלות|מ['׳]?ק|דלי|דליים|סט|סטים|גליל|גלילים)/,
     /^\s*(\d+(?:\.\d+)?)\s+/,
     /\s+(\d+(?:\.\d+)?)\s*$/,
   ];
   for (const re of patterns) {
-    const m = line.match(re);
+    const m = s.match(re);
     if (m) {
       const val = Number(m[1]);
-      if (Number.isFinite(val) && val > 0 && val <= 10_000) return val;
+      if (Number.isFinite(val) && val > 0 && val <= 10_000) return { qty: val };
     }
   }
-  return 1;
+  // NEVER default missing quantity to 1!
+  return { qty: null, reason: 'חסרה כמות מפורשת — אסור לנחש 1' };
+}
+
+function checkPrimaryKeywordMismatch(rawLine: string, normalizedDesc: string): string | null {
+  const rawLower = rawLine.toLowerCase();
+  const descLower = normalizedDesc.toLowerCase();
+  for (const kw of STRICT_PRIMARY_KEYWORDS) {
+    if (rawLower.includes(kw) && !descLower.includes(kw)) {
+      return `מילת המפתח הראשית "${kw}" אינה תואמת לתיאור המנורמל ("${normalizedDesc}")`;
+    }
+  }
+  return null;
+}
+
+function extractDatePartsIl(date = new Date()): { receiptDate: string; time: string } {
+  const receiptDate = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Jerusalem',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+  const time = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Jerusalem',
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
+  return { receiptDate, time };
 }
 
 function extractAddress(text: string): string {
@@ -147,12 +198,17 @@ export class OrderNormalizer {
     unloadingType?: string;
     requestedTime?: string;
     explicitComaxNo?: string;
+    comaxApprovedDeposits?: boolean;
+    deliveryDate?: string;
+    orderNumber?: string;
+    deliveryNoteNumber?: string;
   }): NormalizedOrderPayload {
     const rawText = String(input.text || '').trim();
     const senderPhone = normalizePhoneKey(input.senderPhone || '');
     const senderName = String(input.senderName || '').trim();
     const sourceGroupId = String(input.sourceGroupId || '').trim();
     const timestampIl = formatIsraelTimestamp();
+    const { receiptDate, time: receiptTime } = extractDatePartsIl();
 
     if (isSelfNormalizedEcho(rawText)) {
       return {
@@ -230,90 +286,156 @@ export class OrderNormalizer {
     const lines: NormalizedOrderLine[] = [];
     const unrecognizedItems: string[] = [];
     const deposits: string[] = [];
+    const pendingDepositNotes: string[] = [];
     const transports: string[] = [];
     const warehouses = new Set<string>();
     const drivers = new Set<string>();
+    const comaxApprovedDeposits = Boolean(input.comaxApprovedDeposits);
     let totalWeightKg = 0;
-    let baleDeposit60002 = 0;
-    let palletDeposit60060 = 0;
-    let palletDeposit60006 = 0;
-    let deposit60004 = 0;
+    let baleDepositCount = 0;
+    let palletDeposit60060Count = 0;
+    let palletDeposit60006Count = 0;
+    let deposit60004Count = 0;
+    let hasBaleDeposit = false;
+    let hasPalletDeposit60060 = false;
+    let hasPalletDeposit60006 = false;
+    let hasDeposit60004 = false;
     let lineNumber = 0;
 
-    // Stage B: Full product normalization against מילון_לוגסטי (deposits ONLY after checking פטור מפקדון)
+    // Stage B: Full product normalization against מילון_לוגסטי with strict schema & guardrails
     for (const rawLine of rawLines) {
       if (isMetadataLine(rawLine, senderName)) {
         continue;
       }
       const match = this.matcher.matchProductFromCatalog(rawLine);
-      const quantity = extractQuantity(rawLine);
+      const qtyResult = extractQuantityStrict(rawLine);
+      const qty = qtyResult.qty;
       lineNumber += 1;
 
       if (match) {
         const KNOWN_DEPOSIT_SKUS = new Set(['60002', '60004', '60006', '60060']);
-        const hasCatalogDepositSku = Boolean(match.product.depositSku && KNOWN_DEPOSIT_SKUS.has(match.product.depositSku));
+        const kwMismatch = checkPrimaryKeywordMismatch(rawLine, match.product.name);
+        const lowConfidence = match.confidence < 0.85;
+        const missingQty = qty === null;
+        const reviewReasons: string[] = [];
+        if (kwMismatch) reviewReasons.push(kwMismatch);
+        if (lowConfidence) reviewReasons.push(`ביטחון התאמה נמוך (${match.confidence} < 0.85)`);
+        if (missingQty && qtyResult.reason) reviewReasons.push(qtyResult.reason);
+
+        const isOk = !kwMismatch && !lowConfidence && !missingQty;
+        const status: NormalizedLineStatus = isOk ? 'OK' : 'MANUAL_REVIEW';
+        // Never present unverified / low-confidence / mismatched SKU as verified!
+        const verifiedSku = kwMismatch || lowConfidence ? null : match.product.sku;
         const weightKg = typeof match.product.weightKg === 'number' ? match.product.weightKg : undefined;
-        const lineWeightKg = weightKg !== undefined ? Number((weightKg * quantity).toFixed(3)) : undefined;
-        if (lineWeightKg !== undefined) totalWeightKg += lineWeightKg;
-        if (match.product.warehouse) warehouses.add(match.product.warehouse);
-        if (match.product.driver) drivers.add(match.product.driver);
+        const lineWeightKg = weightKg !== undefined && qty !== null ? Number((weightKg * qty).toFixed(3)) : undefined;
+        if (status === 'OK' && lineWeightKg !== undefined) totalWeightKg += lineWeightKg;
+        if (verifiedSku && match.product.warehouse) warehouses.add(match.product.warehouse);
+        if (verifiedSku && match.product.driver) drivers.add(match.product.driver);
 
-        const activeDepositSku = match.product.isDeposit && KNOWN_DEPOSIT_SKUS.has(match.product.sku)
-          ? match.product.sku
-          : hasCatalogDepositSku
-            ? match.product.depositSku
-            : undefined;
-
-        const unitOrDeposit = depositExempt && activeDepositSku
-          ? `${match.product.unit} (פטור מפקדון)`
-          : match.product.isDeposit
-            ? `פיקדון (${match.product.sku})`
+        const hasCatalogDepositSku = Boolean(
+          verifiedSku && match.product.depositSku && KNOWN_DEPOSIT_SKUS.has(match.product.depositSku),
+        );
+        const activeDepositSku =
+          verifiedSku && match.product.isDeposit && KNOWN_DEPOSIT_SKUS.has(verifiedSku)
+            ? verifiedSku
             : hasCatalogDepositSku
-              ? `${match.product.unit} + פקדון ${match.product.depositSku}`
+              ? match.product.depositSku
+              : undefined;
+
+        const isBaleLine = match.product.unit === 'בלה' || verifiedSku === '60002';
+        const isFullPalletLine = match.product.unit === 'משטח' || verifiedSku === '60060' || verifiedSku === '60006';
+
+        // Strict Deposit Rules:
+        // - 60002: ONLY on lines of type "בלה" (1:1 ratio)
+        // - 60060 / 60006: ONLY on full pallets approved in Comax (never attach to 1 sack or single item)
+        // - Without Comax approval -> leave sheet deposit columns empty and note in הערות
+        if (!depositExempt && status === 'OK' && qty !== null && (activeDepositSku || isBaleLine)) {
+          if (isBaleLine && (activeDepositSku === '60002' || !activeDepositSku || activeDepositSku === '60060')) {
+            if (comaxApprovedDeposits) {
+              baleDepositCount += qty;
+              hasBaleDeposit = true;
+            } else {
+              pendingDepositNotes.push(`פיקדון בלה 60002 (1:1 = ${qty}) ממתין לאישור קומקס`);
+            }
+            deposits.push(`${qty}x ${match.product.name} (60002)`);
+          } else if ((activeDepositSku === '60060' || activeDepositSku === '60006') && isFullPalletLine) {
+            if (comaxApprovedDeposits) {
+              if (activeDepositSku === '60060') {
+                palletDeposit60060Count += qty;
+                hasPalletDeposit60060 = true;
+              } else {
+                palletDeposit60006Count += qty;
+                hasPalletDeposit60006 = true;
+              }
+            } else {
+              pendingDepositNotes.push(`פיקדון משטח ${activeDepositSku} (×${qty}) ממתין לאישור קומקס`);
+            }
+            deposits.push(`${qty}x ${match.product.name} (${activeDepositSku})`);
+          } else if (activeDepositSku === '60004' && isFullPalletLine && comaxApprovedDeposits) {
+            deposit60004Count += qty;
+            hasDeposit60004 = true;
+            deposits.push(`${qty}x ${match.product.name} (60004)`);
+          } else if (activeDepositSku === '60060' || activeDepositSku === '60006') {
+            // Do NOT attach pallet deposit to a sack or single item without Comax approval!
+            pendingDepositNotes.push(`לא הוצמד פיקדון משטח (${activeDepositSku}) לשורת "${match.product.name}" (יחידה: ${match.product.unit}) — לבדיקה בקומקס`);
+          }
+        }
+
+        const unitOrDeposit = status === 'MANUAL_REVIEW'
+          ? `MANUAL_REVIEW${reviewReasons.length ? ` (${reviewReasons.join('; ')})` : ''}`
+          : depositExempt && activeDepositSku
+            ? `${match.product.unit} (פטור מפקדון)`
+            : match.product.isDeposit
+              ? `פיקדון (${verifiedSku})`
               : match.product.unit;
 
         lines.push({
           lineNumber,
-          sku: match.product.sku,
-          productName: match.product.name,
-          quantity,
+          raw_match: rawLine,
+          sku: verifiedSku,
+          normalized_desc: kwMismatch || lowConfidence ? rawLine : match.product.name,
+          qty,
+          unit: match.product.unit,
+          confidence: match.confidence,
+          status,
+          ...(reviewReasons.length ? { reviewReason: reviewReasons.join('; ') } : {}),
+          productName: kwMismatch || lowConfidence ? rawLine : match.product.name,
+          quantity: qty,
           unitOrDeposit,
           rawLine,
-          matched: true,
-          confidence: match.confidence,
+          matched: status === 'OK',
           ...(weightKg !== undefined ? { weightKg } : {}),
           ...(lineWeightKg !== undefined ? { lineWeightKg } : {}),
-          ...(match.product.warehouse ? { warehouse: match.product.warehouse } : {}),
-          ...(match.product.driver ? { driver: match.product.driver } : {}),
+          ...(verifiedSku && match.product.warehouse ? { warehouse: match.product.warehouse } : {}),
+          ...(verifiedSku && match.product.driver ? { driver: match.product.driver } : {}),
           ...(activeDepositSku ? { depositSku: activeDepositSku } : {}),
         });
 
-        // Compute deposits strictly from verified dictionary classification AND only if NOT deposit-exempt
-        if (!depositExempt && activeDepositSku) {
-          if (activeDepositSku === '60002') baleDeposit60002 += match.product.isDeposit ? quantity : 1;
-          if (activeDepositSku === '60060') palletDeposit60060 += match.product.isDeposit ? quantity : 1;
-          if (activeDepositSku === '60006') palletDeposit60006 += match.product.isDeposit ? quantity : 1;
-          if (activeDepositSku === '60004') deposit60004 += match.product.isDeposit ? quantity : 1;
-          deposits.push(
-            match.product.isDeposit
-              ? `${quantity}x ${match.product.name} (${activeDepositSku})`
-              : `${match.product.name} → פקדון ${activeDepositSku}`,
-          );
+        if (status === 'MANUAL_REVIEW') {
+          unrecognizedItems.push(rawLine);
         }
-        if (match.product.isTransport) {
-          transports.push(`${quantity}x ${match.product.name} (${match.product.sku})`);
+        if (status === 'OK' && qty !== null && match.product.isTransport) {
+          transports.push(`${qty}x ${match.product.name} (${verifiedSku})`);
         }
       } else {
-        // Never guess SKUs for unverified items: mark explicitly as ❌ לא נמצא for review.
+        const reviewReason = qty === null
+          ? `❌ לא נמצא במילון; ${qtyResult.reason || 'חסרה כמות'}`
+          : '❌ לא נמצא במילון הלוגיסטי';
         lines.push({
           lineNumber,
-          sku: '',
+          raw_match: rawLine,
+          sku: null,
+          normalized_desc: rawLine,
+          qty,
+          unit: '',
+          confidence: 0,
+          status: 'MANUAL_REVIEW',
+          reviewReason,
           productName: rawLine,
-          quantity,
+          quantity: qty,
           unitOrDeposit: '❌ לא נמצא',
           rawLine,
           matched: false,
-          confidence: 0,
         });
         unrecognizedItems.push(rawLine);
       }
@@ -323,6 +445,7 @@ export class OrderNormalizer {
       ? 'פטור מפקדון (כן) — לפי כרטיס לקוח'
       : deposits.join(', ');
 
+    const hasManualReview = lines.some((l) => l.status === 'MANUAL_REVIEW');
     const hasMatchedProduct = lines.some((l) => l.matched);
     const looksLikeOrder = hasMatchedProduct || /הזמנה|להזמין|לשלוח|תביא|צריך\s+\d|אספקה|להוסיף|תוסיף/.test(rawText);
     const kind: NormalizedOrderPayload['kind'] = looksLikeOrder ? 'order' : 'inquiry';
@@ -330,33 +453,99 @@ export class OrderNormalizer {
     const totalWeightTons = Number((totalWeightKg / 1000).toFixed(3));
     const originWarehouse = Array.from(warehouses).join(' | ');
     const driverOrTruck = Array.from(drivers).join(' | ');
-    const wazeLink = effectiveAddress
-      ? `https://waze.com/ul?q=${encodeURIComponent(effectiveAddress)}&navigate=yes`
+    // Rule: if delivery address was NOT mentioned in message, leave empty (NEVER invent an address!)
+    const deliveryAddressForSheet = effectiveAddress || '';
+    const wazeLink = deliveryAddressForSheet
+      ? `https://waze.com/ul?q=${encodeURIComponent(deliveryAddressForSheet)}&navigate=yes`
       : '';
 
     const formattedLines = lines.map((l) => {
+      const qtyDisplay = l.qty === null ? 'null' : String(l.qty);
       const skuPart = l.sku ? `[${l.sku}] ` : '[❌ לא נמצא] ';
       const weightPart = l.lineWeightKg !== undefined ? ` | ${l.lineWeightKg} ק"ג` : '';
       const whPart = l.warehouse ? ` | מחסן: ${l.warehouse}` : '';
-      const unitPart = l.unitOrDeposit && l.unitOrDeposit !== '❌ לא נמצא' ? ` (${l.unitOrDeposit})` : '';
-      return `${l.lineNumber}. ${skuPart}${l.productName} × ${l.quantity}${unitPart}${weightPart}${whPart}`;
+      const statusPart = l.status === 'MANUAL_REVIEW' ? ` [MANUAL_REVIEW${l.reviewReason ? `: ${l.reviewReason}` : ''}]` : ' [OK]';
+      return `${l.lineNumber}. ${skuPart}${l.normalized_desc} × ${qtyDisplay}${l.unit ? ` ${l.unit}` : ''}${weightPart}${whPart}${statusPart}`;
     });
 
-    // Stage C: Build target payload for "הזמנות" (NEVER inject before explicit Rami "אישור")
+    // Strict deposit sheet columns: empty "" unless approved in Comax!
+    const baleDeposit60002: number | '' = depositExempt ? 0 : hasBaleDeposit ? baleDepositCount : '';
+    const palletDeposit60060: number | '' = depositExempt ? 0 : hasPalletDeposit60060 ? palletDeposit60060Count : '';
+    const palletDeposit60006: number | '' = depositExempt ? 0 : hasPalletDeposit60006 ? palletDeposit60006Count : '';
+    const deposit60004: number | '' = depositExempt ? 0 : hasDeposit60004 ? deposit60004Count : '';
+
+    const palletSheetCell: string | number = depositExempt
+      ? 0
+      : hasPalletDeposit60060 || hasPalletDeposit60006
+        ? [
+            hasPalletDeposit60060 ? `60060:${palletDeposit60060Count}` : '',
+            hasPalletDeposit60006 ? `60006:${palletDeposit60006Count}` : '',
+          ]
+            .filter(Boolean)
+            .join(' | ')
+        : '';
+
+    // Stage C: Build target payload for Google Sheets tab "הזמנות" (exact 18 columns)
+    const dispatchStatus =
+      hasManualReview || blockedUnknownCustomer || customerResolution?.needsSiteVerification || needsApproval
+        ? 'ממתין לאישור רמי'
+        : 'מוכן לאישור רמי';
+
+    const noteParts: string[] = [];
+    if (hasManualReview) {
+      const reviewItems = lines
+        .filter((l) => l.status === 'MANUAL_REVIEW')
+        .map((l) => `"${l.raw_match}" (${l.reviewReason || 'MANUAL_REVIEW'})`);
+      noteParts.push(`שורות לבדיקה ידנית: ${reviewItems.join(' | ')}`);
+    }
+    if (pendingDepositNotes.length > 0) {
+      noteParts.push(`פקדונות לבדיקה: ${pendingDepositNotes.join(' | ')}`);
+    }
+    if (customerResolution?.siteWarning) noteParts.push(customerResolution.siteWarning);
+    if (needsApproval && approvalReason) noteParts.push(approvalReason);
+    if (delegatedBy) noteParts.push(`מזמין חלופי: ${delegatedBy}`);
+    if (accountNote) noteParts.push(`שיוך חשבון/פרויקט: ${accountNote}`);
+    if (orderAction === 'append_update') noteParts.push('עדכון/הוספה להזמנה פעילה');
+    if (unloadingType) noteParts.push(`פריקה: ${unloadingType}`);
+    const notes = noteParts.join(' · ');
+
     const blockers: string[] = [];
     if (blockedUnknownCustomer) blockers.push('לקוח לא נמצא במאגר_לקוחות_מאוחד (unknown)');
     if (customerResolution?.needsSiteVerification) blockers.push('⚠️ נדרש אימות פרויקט/אתר');
     if (needsApproval) blockers.push(`needs_approval: ${approvalReason}`);
-    if (unrecognizedItems.length > 0) blockers.push(`${unrecognizedItems.length} פריטים לא מזוהים (❌ לא נמצא)`);
+    if (hasManualReview) blockers.push(`${lines.filter((l) => l.status === 'MANUAL_REVIEW').length} שורות ב-MANUAL_REVIEW`);
+
+    const rowObject: OrdersSheetRowMap = {
+      'תאריך קליטה': receiptDate,
+      'תאריך אספקה': input.deliveryDate || requestedTime || '',
+      'שעה': receiptTime,
+      "מס' הזמנה": input.orderNumber || '',
+      "מס' לקוח": blockedUnknownCustomer ? '' : comaxCustomerNo,
+      'שם לקוח': blockedUnknownCustomer
+        ? ''
+        : [customerResolution?.customerNameUnified || senderName, deliveryAddressForSheet].filter(Boolean).join(' — '),
+      'איש קשר וטלפון': [senderName, senderPhone].filter(Boolean).join(' · '),
+      'כתובת אספקה': deliveryAddressForSheet,
+      'מחסן מוצא': originWarehouse,
+      'נהג / משאית': driverOrTruck,
+      'פירוט מוצרים': formattedLines.join('\n'),
+      'משקל (טון)': totalWeightTons,
+      'פקדון בלות (60002)': baleDeposit60002,
+      'פקדון משטחים (60060/60006)': palletSheetCell,
+      "מס' תעודת משלוח": input.deliveryNoteNumber || '',
+      'סטטוס סידור': dispatchStatus,
+      'קישור Waze': wazeLink,
+      'הערות': notes,
+    };
+
+    const rowValues = toOrderedRowValues(rowObject);
 
     const ordersSheetDraft: OrdersSheetDraft = {
       comaxCustomerNo: blockedUnknownCustomer ? '' : comaxCustomerNo,
       comaxPrimaryNo: customerResolution?.comaxPrimaryNo || '',
-      customerOrProjectName: blockedUnknownCustomer
-        ? ''
-        : [customerResolution?.customerNameUnified || senderName, effectiveAddress].filter(Boolean).join(' — '),
-      contactAndPhone: [senderName, senderPhone].filter(Boolean).join(' · '),
-      deliveryAddress: effectiveAddress,
+      customerOrProjectName: rowObject['שם לקוח'],
+      contactAndPhone: rowObject['איש קשר וטלפון'],
+      deliveryAddress: deliveryAddressForSheet,
       originWarehouse,
       driverOrTruck,
       normalizedProducts: formattedLines.join('\n'),
@@ -368,10 +557,20 @@ export class OrderNormalizer {
       deposit60004,
       depositExempt,
       wazeLink,
-      readyForInjection: false, // Always requires explicit Rami "אישור"
+      readyForInjection: false,
       approvalGate: blockedUnknownCustomer ? 'blocked_unknown_customer' : 'awaiting_rami_approval',
       blockers,
+      sheetId: DEFAULT_ORDERS_SHEET_ID,
+      sheetTab: DEFAULT_ORDERS_SHEET_TAB,
+      dispatchStatus,
+      notes,
+      rowObject,
+      rowValues,
     };
+
+    const okCount = lines.filter((l) => l.status === 'OK').length;
+    const reviewCount = lines.filter((l) => l.status === 'MANUAL_REVIEW').length;
+    const summaryLine = `סיכום לאישור: ${okCount} תקינות (OK), ${reviewCount} לבדיקה (MANUAL_REVIEW) | משקל: ${totalWeightTons} טון | סטטוס: ${dispatchStatus}${deliveryAddressForSheet ? '' : ' | ללא כתובת אספקה'}`;
 
     const stageAHeader = customerResolution?.matched
       ? [
@@ -396,15 +595,15 @@ export class OrderNormalizer {
       senderPhone ? `טלפון: ${senderPhone}` : '',
       delegatedBy ? `מזמין חלופי (delegatedBy): ${delegatedBy}` : '',
       accountNote ? `שיוך חשבון/פרויקט (accountNote): ${accountNote}` : '',
-      effectiveAddress ? `יעד: ${effectiveAddress}` : '',
+      deliveryAddressForSheet ? `יעד: ${deliveryAddressForSheet}` : '',
       unloadingType ? `פריקה: ${unloadingType}` : '',
-      needsApproval ? `סטטוס: needs_approval (${approvalReason})` : '',
       `משקל כולל: ${totalWeightTons} טון (${totalWeightKg.toFixed(2)} ק"ג)`,
       originWarehouse ? `מחסן מוצא: ${originWarehouse}` : '',
       driverOrTruck ? `נהג/משאית: ${driverOrTruck}` : '',
-      `פקדונות: בלות 60002=${baleDeposit60002} | משטחים 60060=${palletDeposit60060} | 60006=${palletDeposit60006} | 60004=${deposit60004}${depositExempt ? ' (פטור)' : ''}`,
+      `סטטוס סידור: ${dispatchStatus}`,
+      notes ? `הערות: ${notes}` : '',
       wazeLink ? `Waze: ${wazeLink}` : '',
-      'אישור להזרקה ל"הזמנות": ממתין לאישור מפורש של ראמי ("אישור")',
+      summaryLine,
     ].filter(Boolean);
 
     const normalizedText = [...headerParts, ...formattedLines].join('\n');
@@ -420,7 +619,7 @@ export class OrderNormalizer {
       depositsSummary,
       transportSummary: transports.join(', '),
       comaxCustomerNo: blockedUnknownCustomer ? '' : comaxCustomerNo,
-      address: effectiveAddress,
+      address: deliveryAddressForSheet,
       unloadingType,
       requestedTime,
       timestampIl,
@@ -433,6 +632,8 @@ export class OrderNormalizer {
       ...(customerResolution ? { customerResolution } : {}),
       ordersSheetDraft,
       blockedUnknownCustomer,
+      summaryLine,
+      hasManualReview,
     };
   }
 }

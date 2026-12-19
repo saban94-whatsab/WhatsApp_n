@@ -164,6 +164,27 @@ export interface CustomerResolutionResult {
   candidateSites: Array<{ address: string; comaxSiteNo: string; siteKey?: string }>;
 }
 
+export interface OrdersSheetRowMap {
+  'תאריך קליטה': string;
+  'תאריך אספקה': string;
+  'שעה': string;
+  "מס' הזמנה": string;
+  "מס' לקוח": string;
+  'שם לקוח': string;
+  'איש קשר וטלפון': string;
+  'כתובת אספקה': string;
+  'מחסן מוצא': string;
+  'נהג / משאית': string;
+  'פירוט מוצרים': string;
+  'משקל (טון)': string | number;
+  'פקדון בלות (60002)': string | number;
+  'פקדון משטחים (60060/60006)': string | number;
+  "מס' תעודת משלוח": string;
+  'סטטוס סידור': string;
+  'קישור Waze': string;
+  'הערות': string;
+}
+
 export interface OrdersSheetDraft {
   comaxCustomerNo: string;
   comaxPrimaryNo: string;
@@ -175,26 +196,42 @@ export interface OrdersSheetDraft {
   normalizedProducts: string;
   totalWeightKg: number;
   totalWeightTons: number;
-  baleDeposit60002: number;
-  palletDeposit60060: number;
-  palletDeposit60006: number;
-  deposit60004: number;
+  baleDeposit60002: number | '';
+  palletDeposit60060: number | '';
+  palletDeposit60006: number | '';
+  deposit60004: number | '';
   depositExempt: boolean;
   wazeLink: string;
   readyForInjection: boolean;
   approvalGate: 'awaiting_rami_approval' | 'blocked_unknown_customer' | 'approved_for_injection';
   blockers: string[];
+  sheetId?: string;
+  sheetTab?: string;
+  dispatchStatus?: string;
+  notes?: string;
+  rowObject?: OrdersSheetRowMap;
+  rowValues?: Array<string | number>;
 }
+
+export type NormalizedLineStatus = 'OK' | 'MANUAL_REVIEW';
 
 export interface NormalizedOrderLine {
   lineNumber: number;
-  sku: string;
+  // Locked strict schema required for every output line
+  raw_match: string;
+  sku: string | null;
+  normalized_desc: string;
+  qty: number | null;
+  unit: string;
+  confidence: number;
+  status: NormalizedLineStatus;
+  reviewReason?: string;
+  // Existing fields kept for backward compatibility
   productName: string;
-  quantity: number;
+  quantity: number | null;
   unitOrDeposit: string;
   rawLine: string;
   matched: boolean;
-  confidence: number;
   weightKg?: number;
   lineWeightKg?: number;
   warehouse?: string;
@@ -226,6 +263,8 @@ export interface NormalizedOrderPayload {
   customerResolution?: CustomerResolutionResult;
   ordersSheetDraft?: OrdersSheetDraft;
   blockedUnknownCustomer?: boolean;
+  summaryLine?: string;
+  hasManualReview?: boolean;
 }
 
 export type OrderMonitorStatus =
