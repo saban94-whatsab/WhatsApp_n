@@ -30,6 +30,7 @@ import {
 import {generateFullNoaServerMjs} from '../data/noaServerGenerator';
 import {
   buildBridgeHeaders,
+  clearStoredBridgeUrls,
   normalizeBridgeUrlInput,
   resolveLocalBridgeUrl,
   setStoredBridgeUrl,
@@ -57,6 +58,8 @@ interface NoaServerStudioViewProps {
   onUpdateBridgeUrl?: (rawUrl: string) => Promise<void>;
   onEditingStateChange?: (isEditing: boolean) => void;
   bridgeReachable?: boolean;
+  bridgeStatusOnly?: boolean;
+  bridgeServiceName?: string;
   bridgeUrlResolved?: string;
   taskChannelMode?: TaskChannelMode;
   onTaskChannelModeChange?: (mode: TaskChannelMode) => void;
@@ -95,6 +98,8 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
   onUpdateBridgeUrl,
   onEditingStateChange,
   bridgeReachable = false,
+  bridgeStatusOnly = false,
+  bridgeServiceName,
   bridgeUrlResolved,
   taskChannelMode = 'auto',
   onTaskChannelModeChange,
@@ -499,7 +504,7 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
         checked: true,
         ok: true,
         detail: isStandaloneStatus
-          ? `נשמר ומחובר (${base}) — שרת ${data.service || 'noa_server_2'} פעיל${data.version ? ` (v${data.version})` : ''} · WhatsApp: ${waStateLabel}${rulesSummary}`
+          ? `נשמר ומחובר (${base}) — שרת ${data.service || 'noa_server_2'} פעיל${data.version ? ` (v${data.version})` : ''} · WhatsApp: ${waStateLabel}${rulesSummary} · שרת נרמול/הזמנות (ללא /api/live-snapshot ו-/api/messages)`
           : isReady
             ? `נשמר ומחובר (${base}) — שרת נועה מחובר לוואטסאפ (${data.toolsCount || 0} כלים · ${data.mediaPoolCount || 0} פריטי מדיה)`
             : `נשמר ומחובר (${base}) — השרת פעיל וממתין לסריקת QR לוואטסאפ`,
@@ -2333,7 +2338,30 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
                   />
                   <span>{probingBridge ? 'שומר ובודק...' : 'שמור ובדוק חיבור'}</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearStoredBridgeUrls();
+                    updateDraft((p) => ({...p, bridgeUrl: ''}));
+                    setBridgeStatus({
+                      checked: true,
+                      ok: true,
+                      detail: 'נוקה קאש כתובות המנהרה הישנות מ-localStorage ו-sessionStorage. הדבק כעת את הכתובת הפעילה ולחץ ״שמור ובדוק חיבור״.',
+                    });
+                  }}
+                  disabled={probingBridge}
+                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>נקה קאש כתובות</span>
+                </button>
               </div>
+
+              {bridgeStatusOnly && (
+                <div className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-xs text-sky-950">
+                  מחובר לשרת נרמול והזמנות (<code dir="ltr" className="font-mono">{bridgeServiceName || 'noa_server_2'}</code>) דרך <code dir="ltr" className="font-mono">/status</code> בלבד. ה-UI השבית אוטומטית קריאות ל-<code dir="ltr" className="font-mono">/api/live-snapshot</code> ו-<code dir="ltr" className="font-mono">/api/messages</code> כדי למנוע שגיאות 404; לשיחות וואטסאפ חיות יש להפנות לשרת הגשר שמחזיק בהיסטוריית ההודעות.
+                </div>
+              )}
 
               {bridgeStatus && (
                 <div

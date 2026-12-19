@@ -246,6 +246,8 @@ export interface BridgeLiveSnapshot {
   recentMessages?: BridgeChatMessage[];
   orderMonitors?: OrderMonitorDoc[];
   tasks?: NoaTaskItem[];
+  statusOnlyMode?: boolean;
+  serviceName?: string;
 }
 
 export interface UnifiedChatSummary {

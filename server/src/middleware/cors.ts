@@ -3,7 +3,7 @@ import type { ServerConfig } from '../types/index.ts';
 
 const ALLOWED_METHODS = 'GET,POST,PUT,PATCH,DELETE,OPTIONS';
 const ALLOWED_HEADERS =
-  'Content-Type,Authorization,Accept,Last-Event-ID,X-Request-Id,X-Noa-Secret,X-API-Key,Cache-Control,Pragma,ngrok-skip-browser-warning,bypass-tunnel-reminder';
+  'Content-Type,Authorization,Accept,Last-Event-ID,X-Request-Id,X-Requested-With,X-Noa-Secret,X-API-Key,Cache-Control,Pragma,ngrok-skip-browser-warning,bypass-tunnel-reminder';
 
 function isAllowedOrigin(origin: string, config: ServerConfig): boolean {
   if (!origin) return false;
@@ -30,7 +30,7 @@ export function createCorsMiddleware(config: ServerConfig) {
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', ALLOWED_METHODS);
       res.setHeader('Access-Control-Allow-Headers', ALLOWED_HEADERS);
-      res.setHeader('Access-Control-Max-Age', '600');
+      res.setHeader('Access-Control-Max-Age', '86400');
       if (req.headers['access-control-request-private-network'] === 'true') {
         res.setHeader('Access-Control-Allow-Private-Network', 'true');
       }

@@ -8238,9 +8238,12 @@ app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, Accept, Last-Event-ID, ngrok-skip-browser-warning, bypass-tunnel-reminder'
+    'Content-Type, Authorization, Accept, Last-Event-ID, X-Requested-With, X-API-Key, Cache-Control, Pragma, ngrok-skip-browser-warning, bypass-tunnel-reminder'
   );
-  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  res.setHeader('Access-Control-Max-Age', '86400');
+  if (req.headers['access-control-request-private-network'] === 'true') {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
   res.charset = 'utf-8';
   if (req.method === 'OPTIONS') {
     return res.status(204).end();
@@ -8310,6 +8313,10 @@ app.get('/health', (_req, res) => {
 });
 
 app.get('/api/health', (_req, res) => {
+  res.json(buildHealthPayload());
+});
+
+app.get('/status', (_req, res) => {
   res.json(buildHealthPayload());
 });
 

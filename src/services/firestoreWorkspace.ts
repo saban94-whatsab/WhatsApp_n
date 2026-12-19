@@ -1077,6 +1077,7 @@ export {sanitizeFirestorePayload};
 
 export const DEFAULT_LOCAL_BRIDGE_URL = 'http://localhost:3001';
 export const BRIDGE_URL_STORAGE_KEY = 'noa_bridge_url';
+export const BRIDGE_URL_UPDATED_AT_KEY = 'noa_bridge_url_updated_at';
 export const BRIDGE_TOKEN_STORAGE_KEY = 'noa_bridge_token';
 
 interface BridgeEndpointHealthCache {
@@ -1189,16 +1190,36 @@ export function getStoredBridgeUrl(): string {
   }
 }
 
-export function setStoredBridgeUrl(raw?: string): string {
+export function getStoredBridgeUrlUpdatedAt(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const raw = Number(localStorage.getItem(BRIDGE_URL_UPDATED_AT_KEY) || 0);
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setStoredBridgeUrl(raw?: string, updatedAtMs?: number): string {
   const normalized = normalizeBridgeUrlInput(raw);
   if (typeof window !== 'undefined') {
     try {
       if (normalized) {
+        const ts = Number.isFinite(updatedAtMs) && Number(updatedAtMs) > 0 ? Number(updatedAtMs) : Date.now();
         localStorage.setItem(BRIDGE_URL_STORAGE_KEY, normalized);
         localStorage.setItem('NOA_PUBLIC_URL', normalized);
+        localStorage.setItem(BRIDGE_URL_UPDATED_AT_KEY, String(ts));
       } else {
         localStorage.removeItem(BRIDGE_URL_STORAGE_KEY);
         localStorage.removeItem('NOA_PUBLIC_URL');
+        localStorage.removeItem(BRIDGE_URL_UPDATED_AT_KEY);
+      }
+      try {
+        sessionStorage.removeItem(BRIDGE_URL_STORAGE_KEY);
+        sessionStorage.removeItem('NOA_PUBLIC_URL');
+        sessionStorage.removeItem(BRIDGE_URL_UPDATED_AT_KEY);
+      } catch {
+        // Ignore sessionStorage restrictions
       }
     } catch {
       // Ignore storage quota/privacy restrictions
@@ -1206,6 +1227,25 @@ export function setStoredBridgeUrl(raw?: string): string {
   }
   resetBridgeHealthCache(normalized);
   return normalized;
+}
+
+export function clearStoredBridgeUrls(): void {
+  if (typeof window !== 'undefined') {
+    for (const store of [
+      () => window.localStorage,
+      () => window.sessionStorage,
+    ]) {
+      try {
+        const storage = store();
+        storage.removeItem(BRIDGE_URL_STORAGE_KEY);
+        storage.removeItem('NOA_PUBLIC_URL');
+        storage.removeItem(BRIDGE_URL_UPDATED_AT_KEY);
+      } catch {
+        // Ignore storage restrictions
+      }
+    }
+  }
+  resetBridgeHealthCache();
 }
 
 export function isLocalhostBridgeUrl(url: string): boolean {
@@ -1224,9 +1264,18 @@ export function buildBridgeHeaders(url: string, withJsonBody = false): Record<st
   if (withJsonBody) {
     headers['Content-Type'] = 'application/json';
   }
-  if (!isLocalhostBridgeUrl(url)) {
-    headers['ngrok-skip-browser-warning'] = 'true';
-    headers['bypass-tunnel-reminder'] = 'true';
+  try {
+    const parsedHost = new URL(url).hostname.toLowerCase();
+    // Only send tunnel-specific bypass headers to the providers that need them
+    // so simple GET probes to trycloudflare.com don't fail strict CORS preflight allowlists.
+    if (/\.ngrok(-free)?\.(app|io|dev)$/.test(parsedHost)) {
+      headers['ngrok-skip-browser-warning'] = 'true';
+    }
+    if (/\.loca\.lt$/.test(parsedHost)) {
+      headers['bypass-tunnel-reminder'] = 'true';
+    }
+  } catch {
+    // Ignore invalid URL parse
   }
   const env = (import.meta as unknown as {env?: Record<string, string | undefined>}).env || {};
   const token =
@@ -1306,6 +1355,8 @@ export async function fetchLocalBridgeSnapshot(
       recentMessages: [],
       orderMonitors: [],
       tasks: [],
+      statusOnlyMode: true,
+      serviceName,
     };
   };
 
@@ -1502,6 +1553,19 @@ export async function fetchLocalBridgeSnapshot(
     healthCache.consecutiveFailures = 0;
     healthCache.lastErrorStatus = undefined;
 
+    const healthJson = healthRes
+      ? ((await healthRes.json().catch(() => ({}))) as Record<string, unknown>)
+      : {};
+    // Standalone normalization server (noa_server_2.mjs) exposing /health or /api/health alias
+    if (String(healthJson.service || '').trim() === 'noa_server_2') {
+      healthCache.statusOnlyMode = true;
+      healthCache.liveSnapshotUnsupported = true;
+      healthCache.streamUnsupported = true;
+      healthCache.historyUnsupported = true;
+      healthCache.tasksAuthDenied = true;
+      return buildStatusOnlySnapshot(healthJson);
+    }
+
     const [contactsRes, messagesRes, monitorsRes, tasksRes] = await Promise.all([
       fetch(`${trimmed}/api/contacts?limit=80`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
       fetch(`${trimmed}/api/messages?limit=250`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
@@ -1513,9 +1577,6 @@ export async function fetchLocalBridgeSnapshot(
     if (tasksRes && (tasksRes.status === 401 || tasksRes.status === 403)) {
       healthCache.tasksAuthDenied = true;
     }
-    const healthJson = healthRes
-      ? ((await healthRes.json().catch(() => ({}))) as Record<string, unknown>)
-      : {};
     let contacts: WhatsappContactMemory[] = [];
     if (contactsRes && contactsRes.ok) {
       const cJson = (await contactsRes.json().catch(() => ({}))) as Record<string, unknown>;
@@ -1873,6 +1934,9 @@ export async function fetchAllBridgeMessages(
   const trimmed = resolveLocalBridgeUrl(bridgeUrl);
   if (!trimmed || isHttpsPageTargetingHttpLocal(trimmed)) {
     return {ok: false, messages: []};
+  }
+  if (getOrCreateBridgeHealth(trimmed).statusOnlyMode) {
+    return {ok: false, messages: [], error: 'status_only_server'};
   }
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort();

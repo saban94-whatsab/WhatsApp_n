@@ -67,6 +67,7 @@ import {
   mergeWhatsappContactMemory,
   normalizeBridgeUrlInput,
   normalizePhoneKey,
+  getStoredBridgeUrlUpdatedAt,
   resetBridgeHealthCache,
   resolveInquiriesOnLocalBridge,
   resolveLocalBridgeUrl,
@@ -424,11 +425,19 @@ export default function App() {
       isAdminUser,
       ({config, existsInDb, docId}) => {
         const storedLocalUrl = getStoredBridgeUrl();
+        const storedUpdatedAtMs = getStoredBridgeUrlUpdatedAt();
         const remoteNormalized = normalizeBridgeUrlInput(config.bridgeUrl);
-        // Never allow a stale Firestore cache snapshot to overwrite a freshly saved localStorage tunnel URL
-        const effectiveBridgeUrl = storedLocalUrl || remoteNormalized;
-        if (!storedLocalUrl && remoteNormalized) {
-          setStoredBridgeUrl(remoteNormalized);
+        const remoteUpdatedAtMs = Number(config.updatedAtMs || 0);
+        // Prefer Firestore when it has a newer saved tunnel URL than localStorage so stale
+        // cached trycloudflare URLs are automatically replaced across reloads/devices.
+        const remoteIsNewer = Boolean(
+          remoteNormalized &&
+            remoteNormalized !== storedLocalUrl &&
+            (!storedLocalUrl || (remoteUpdatedAtMs > 0 && remoteUpdatedAtMs > storedUpdatedAtMs)),
+        );
+        const effectiveBridgeUrl = remoteIsNewer ? remoteNormalized : storedLocalUrl || remoteNormalized;
+        if (remoteIsNewer) {
+          setStoredBridgeUrl(remoteNormalized, remoteUpdatedAtMs || Date.now());
           setBridgeUrlOverride(remoteNormalized);
         }
         setNoaConfig({
@@ -483,7 +492,7 @@ export default function App() {
         }
         setBridgeSnapshot(snap);
         let resolvedMessages = snap.recentMessages || [];
-        if (snap.reachable && resolvedMessages.length === 0 && targetUrl) {
+        if (snap.reachable && !snap.statusOnlyMode && resolvedMessages.length === 0 && targetUrl) {
           const allMsgRes = await fetchAllBridgeMessages(targetUrl, 250, controller.signal).catch(() => null);
           if (requestGen !== bridgeRequestGenRef.current) return;
           if (allMsgRes && allMsgRes.ok && allMsgRes.messages.length > 0) {
@@ -547,7 +556,7 @@ export default function App() {
 
   const handleUpdateBridgeUrl = useCallback(
     async (rawUrl: string) => {
-      const normalized = setStoredBridgeUrl(rawUrl);
+      const normalized = setStoredBridgeUrl(rawUrl, Date.now());
       resetBridgeHealthCache(normalized);
       // Cancel any in-flight poll against the old trycloudflare URL immediately
       bridgeAbortRef.current?.abort();
@@ -948,7 +957,14 @@ export default function App() {
 
   // Real-time SSE stream from local server for all inbound/outbound WhatsApp messages (only when bridge is reachable)
   useEffect(() => {
-    if (!authReady || !uid || !noaConfigLoaded || !resolvedBridgeUrl || !bridgeSnapshot.reachable) {
+    if (
+      !authReady ||
+      !uid ||
+      !noaConfigLoaded ||
+      !resolvedBridgeUrl ||
+      !bridgeSnapshot.reachable ||
+      bridgeSnapshot.statusOnlyMode
+    ) {
       setBridgeStreamConnected(false);
       return;
     }
@@ -1066,7 +1082,16 @@ export default function App() {
         });
       },
     });
-  }, [authReady, uid, noaConfigLoaded, resolvedBridgeUrl, bridgeSnapshot.reachable, noaConfig.routingConfig, bridgeSnapshot.chatMutes]);
+  }, [
+    authReady,
+    uid,
+    noaConfigLoaded,
+    resolvedBridgeUrl,
+    bridgeSnapshot.reachable,
+    bridgeSnapshot.statusOnlyMode,
+    noaConfig.routingConfig,
+    bridgeSnapshot.chatMutes,
+  ]);
 
   // Fetch full conversation history from local server whenever activeChat changes or bridge reconnects
   const activeChatQueryTarget = useMemo(() => {
@@ -1083,7 +1108,15 @@ export default function App() {
 
   useEffect(() => {
     const phoneKey = activeChat?.phoneKey;
-    if (!authReady || !uid || !phoneKey || !activeChatQueryTarget || !resolvedBridgeUrl || !bridgeSnapshot.reachable) {
+    if (
+      !authReady ||
+      !uid ||
+      !phoneKey ||
+      !activeChatQueryTarget ||
+      !resolvedBridgeUrl ||
+      !bridgeSnapshot.reachable ||
+      bridgeSnapshot.statusOnlyMode
+    ) {
       setBridgeHistoryLoadingKey(null);
       return;
     }
@@ -1113,7 +1146,15 @@ export default function App() {
     return () => {
       controller.abort();
     };
-  }, [authReady, uid, activeChat?.phoneKey, activeChatQueryTarget, resolvedBridgeUrl, bridgeSnapshot.reachable]);
+  }, [
+    authReady,
+    uid,
+    activeChat?.phoneKey,
+    activeChatQueryTarget,
+    resolvedBridgeUrl,
+    bridgeSnapshot.reachable,
+    bridgeSnapshot.statusOnlyMode,
+  ]);
 
   // Merge local bridge history/live stream + Firestore messages + Contact Memory recent_turns + optimistic sends
   const mergedTimelineMessages: UnifiedTimelineMessage[] = useMemo(() => {
@@ -3083,6 +3124,8 @@ export default function App() {
           onUpdateBridgeUrl={handleUpdateBridgeUrl}
           onEditingStateChange={setIsStudioEditing}
           bridgeReachable={bridgeSnapshot.reachable}
+          bridgeStatusOnly={Boolean(bridgeSnapshot.statusOnlyMode)}
+          bridgeServiceName={bridgeSnapshot.serviceName}
           bridgeUrlResolved={resolvedBridgeUrl}
           taskChannelMode={taskChannelMode}
           onTaskChannelModeChange={setTaskChannelMode}
