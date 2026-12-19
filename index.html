@@ -40,21 +40,33 @@
         ready: false,
         loginExternalId: async function (externalId, tags) {
           var targetId = String(externalId || "rami_owner").trim() || "rami_owner";
-          return new Promise(function (resolve) {
+          if (window.__noaOneSignalLoginPromise) {
+            return window.__noaOneSignalLoginPromise;
+          }
+          window.__noaOneSignalLoginPromise = new Promise(function (resolve) {
             window.OneSignalDeferred.push(async function (OneSignal) {
               try {
-                if (typeof OneSignal.login === "function") {
+                if (!window.__noaOneSignal || !window.__noaOneSignal.ready) {
+                  resolve({ ok: false, skipped: true, error: "OneSignal not ready" });
+                  return;
+                }
+                var currentExternalId = (OneSignal.User && OneSignal.User.externalId) || "";
+                if (currentExternalId !== targetId && typeof OneSignal.login === "function") {
                   await OneSignal.login(targetId);
                 }
                 if (tags && OneSignal.User && typeof OneSignal.User.addTags === "function") {
                   await OneSignal.User.addTags(tags);
                 }
-                resolve({ ok: true, externalId: targetId });
+                resolve({ ok: true, externalId: targetId, skipped: currentExternalId === targetId });
               } catch (err) {
-                resolve({ ok: false, error: err && err.message ? err.message : String(err) });
+                var errMsg = err && err.message ? err.message : String(err);
+                resolve({ ok: false, error: errMsg });
               }
             });
+          }).finally(function () {
+            window.__noaOneSignalLoginPromise = null;
           });
+          return window.__noaOneSignalLoginPromise;
         },
         requestPushOptIn: async function (externalId, tags) {
           var targetId = String(externalId || "rami_owner").trim() || "rami_owner";
@@ -67,7 +79,8 @@
                 if (OneSignal.User && OneSignal.User.PushSubscription && typeof OneSignal.User.PushSubscription.optIn === "function") {
                   await OneSignal.User.PushSubscription.optIn();
                 }
-                if (typeof OneSignal.login === "function") {
+                var currentExternalId = (OneSignal.User && OneSignal.User.externalId) || "";
+                if (currentExternalId !== targetId && typeof OneSignal.login === "function") {
                   await OneSignal.login(targetId);
                 }
                 if (tags && OneSignal.User && typeof OneSignal.User.addTags === "function") {
@@ -101,7 +114,7 @@
               try {
                 var sub = OneSignal.User && OneSignal.User.PushSubscription ? OneSignal.User.PushSubscription : null;
                 resolve({
-                  ready: true,
+                  ready: Boolean(window.__noaOneSignal && window.__noaOneSignal.ready),
                   permission: typeof Notification !== "undefined" ? Notification.permission : (OneSignal.Notifications && OneSignal.Notifications.permission ? "granted" : "default"),
                   optedIn: Boolean(sub && sub.optedIn),
                   subscriptionId: (sub && sub.id) || "",
@@ -118,24 +131,27 @@
         if (window.__onesignalInitialized) return;
         window.__onesignalInitialized = true;
         try {
-          if (navigator && navigator.serviceWorker && typeof navigator.serviceWorker.getRegistrations === "function") {
-            var regs = await navigator.serviceWorker.getRegistrations();
-            for (var i = 0; i < regs.length; i++) {
-              var reg = regs[i];
-              var scriptUrl = (reg.active && reg.active.scriptURL) || (reg.installing && reg.installing.scriptURL) || (reg.waiting && reg.waiting.scriptURL) || "";
-              if (scriptUrl.indexOf("OneSignalSDKWorker.js") !== -1 && scriptUrl.indexOf("/push/onesignal/OneSignalSDKWorker.js") === -1) {
-                await reg.unregister().catch(function () {});
-              }
+          if (!("serviceWorker" in navigator) || !window.isSecureContext) {
+            return;
+          }
+          var regs = await navigator.serviceWorker.getRegistrations().catch(function () { return []; });
+          for (var i = 0; i < regs.length; i++) {
+            var reg = regs[i];
+            var scriptUrl = (reg.active && reg.active.scriptURL) || (reg.installing && reg.installing.scriptURL) || (reg.waiting && reg.waiting.scriptURL) || "";
+            if (scriptUrl.indexOf("OneSignalSDKWorker.js") !== -1 && scriptUrl.indexOf("/push/onesignal/OneSignalSDKWorker.js") === -1) {
+              await reg.unregister().catch(function () {});
             }
           }
-        } catch (_) {}
-        await OneSignal.init({
-          appId: "84b888ea-c334-4529-abb4-5616fbaa6f5c",
-          allowLocalhostAsSecureOrigin: true,
-          serviceWorkerPath: "push/onesignal/OneSignalSDKWorker.js",
-          serviceWorkerParam: { scope: "/push/onesignal/" }
-        });
-        window.__noaOneSignal.ready = true;
+          await OneSignal.init({
+            appId: "84b888ea-c334-4529-abb4-5616fbaa6f5c",
+            allowLocalhostAsSecureOrigin: true,
+            serviceWorkerPath: "/push/onesignal/OneSignalSDKWorker.js",
+            serviceWorkerParam: { scope: "/push/onesignal/" }
+          });
+          window.__noaOneSignal.ready = true;
+        } catch (_) {
+          window.__noaOneSignal.ready = false;
+        }
       });
     </script>
   </head>

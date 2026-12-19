@@ -1077,6 +1077,76 @@ export {sanitizeFirestorePayload};
 
 export const DEFAULT_LOCAL_BRIDGE_URL = 'http://localhost:3001';
 export const BRIDGE_URL_STORAGE_KEY = 'noa_bridge_url';
+export const BRIDGE_TOKEN_STORAGE_KEY = 'noa_bridge_token';
+
+interface BridgeEndpointHealthCache {
+  tasksAuthDenied: boolean;
+  historyUnsupported: boolean;
+  streamUnsupported: boolean;
+  consecutiveFailures: number;
+  lastErrorStatus?: number;
+}
+
+const bridgeHealthCache = new Map<string, BridgeEndpointHealthCache>();
+
+function getOrCreateBridgeHealth(baseUrl: string): BridgeEndpointHealthCache {
+  const key = normalizeBridgeUrlInput(baseUrl);
+  let entry = bridgeHealthCache.get(key);
+  if (!entry) {
+    entry = {
+      tasksAuthDenied: false,
+      historyUnsupported: false,
+      streamUnsupported: false,
+      consecutiveFailures: 0,
+    };
+    bridgeHealthCache.set(key, entry);
+  }
+  return entry;
+}
+
+export function resetBridgeHealthCache(baseUrl?: string): void {
+  if (!baseUrl) {
+    bridgeHealthCache.clear();
+    return;
+  }
+  bridgeHealthCache.delete(normalizeBridgeUrlInput(baseUrl));
+}
+
+export function getBridgeConsecutiveFailures(baseUrl?: string): number {
+  const key = normalizeBridgeUrlInput(baseUrl);
+  if (!key) return 0;
+  return bridgeHealthCache.get(key)?.consecutiveFailures || 0;
+}
+
+export function getStoredBridgeToken(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return String(
+      localStorage.getItem(BRIDGE_TOKEN_STORAGE_KEY) ||
+        localStorage.getItem('NOA_API_TOKEN') ||
+        '',
+    ).trim();
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredBridgeToken(raw?: string): string {
+  const cleaned = String(raw || '').trim();
+  if (typeof window !== 'undefined') {
+    try {
+      if (cleaned) {
+        localStorage.setItem(BRIDGE_TOKEN_STORAGE_KEY, cleaned);
+      } else {
+        localStorage.removeItem(BRIDGE_TOKEN_STORAGE_KEY);
+      }
+      bridgeHealthCache.clear();
+    } catch {
+      // Ignore storage restrictions
+    }
+  }
+  return cleaned;
+}
 
 export function normalizeBridgeUrlInput(raw?: string): string {
   let cleaned = String(raw || '').trim();
@@ -1121,6 +1191,7 @@ export function setStoredBridgeUrl(raw?: string): string {
       // Ignore storage quota/privacy restrictions
     }
   }
+  resetBridgeHealthCache(normalized);
   return normalized;
 }
 
@@ -1143,6 +1214,14 @@ export function buildBridgeHeaders(url: string, withJsonBody = false): Record<st
   if (!isLocalhostBridgeUrl(url)) {
     headers['ngrok-skip-browser-warning'] = 'true';
     headers['bypass-tunnel-reminder'] = 'true';
+  }
+  const env = (import.meta as unknown as {env?: Record<string, string | undefined>}).env || {};
+  const token =
+    getStoredBridgeToken() ||
+    String(env.VITE_NOA_BRIDGE_TOKEN || env.VITE_API_SECRET_TOKEN || '').trim();
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+    headers['x-api-key'] = token;
   }
   return headers;
 }
@@ -1286,6 +1365,10 @@ export async function fetchLocalBridgeSnapshot(
         .map((t, idx) => normalizeBridgeTaskItem(t, idx))
         .filter((t): t is NoaTaskItem => Boolean(t));
 
+      const healthCache = getOrCreateBridgeHealth(trimmed);
+      healthCache.consecutiveFailures = 0;
+      healthCache.lastErrorStatus = undefined;
+
       return {
         reachable: true,
         checkedAt,
@@ -1305,30 +1388,51 @@ export async function fetchLocalBridgeSnapshot(
       };
     }
 
-    if ([502, 503, 504, 520, 521, 522, 523, 524, 530].includes(res.status)) {
+    const healthCache = getOrCreateBridgeHealth(trimmed);
+    healthCache.lastErrorStatus = res.status;
+
+    // Dead tunnel / gateway / auth failures: fail fast instead of flooding 6 more endpoints!
+    if ([401, 403, 502, 503, 504, 520, 521, 522, 523, 524, 530].includes(res.status)) {
       throw new Error(`HTTP ${res.status}`);
     }
 
-    // Fallback: probe /api/health (or /health) + /api/messages + /api/contacts + /api/order-monitors + /api/tasks
-    const [apiHealthRes, legacyHealthRes, contactsRes, messagesRes, monitorsRes, tasksRes] = await Promise.all([
-      fetch(`${trimmed}/api/health`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
-      fetch(`${trimmed}/health`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
+    // Fallback: probe ONE lightweight health endpoint first before querying secondary routes
+    const apiHealthRes = await fetch(`${trimmed}/api/health`, {
+      signal: controller.signal,
+      headers: reqHeaders,
+      cache: 'no-store',
+    }).catch(() => null);
+    let healthRes = apiHealthRes && apiHealthRes.ok ? apiHealthRes : null;
+    if (!healthRes && (!apiHealthRes || apiHealthRes.status === 404)) {
+      const legacyHealthRes = await fetch(`${trimmed}/health`, {
+        signal: controller.signal,
+        headers: reqHeaders,
+        cache: 'no-store',
+      }).catch(() => null);
+      if (legacyHealthRes && legacyHealthRes.ok) {
+        healthRes = legacyHealthRes;
+      } else if (!apiHealthRes && !legacyHealthRes) {
+        throw new Error('Failed to fetch');
+      } else {
+        throw new Error(`HTTP ${legacyHealthRes?.status || apiHealthRes?.status || res.status || 404}`);
+      }
+    } else if (!healthRes) {
+      throw new Error(`HTTP ${apiHealthRes?.status || res.status || 503}`);
+    }
+
+    healthCache.consecutiveFailures = 0;
+    healthCache.lastErrorStatus = undefined;
+
+    const [contactsRes, messagesRes, monitorsRes, tasksRes] = await Promise.all([
       fetch(`${trimmed}/api/contacts?limit=80`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
       fetch(`${trimmed}/api/messages?limit=250`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
       fetch(`${trimmed}/api/order-monitors?limit=80`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
-      fetch(`${trimmed}/api/tasks`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
+      healthCache.tasksAuthDenied
+        ? Promise.resolve(null)
+        : fetch(`${trimmed}/api/tasks`, {signal: controller.signal, headers: reqHeaders, cache: 'no-store'}).catch(() => null),
     ]);
-
-    const healthRes =
-      apiHealthRes && apiHealthRes.ok
-        ? apiHealthRes
-        : legacyHealthRes && legacyHealthRes.ok
-          ? legacyHealthRes
-          : null;
-
-    if (!healthRes && !(messagesRes && messagesRes.ok)) {
-      const statusCode = apiHealthRes?.status || legacyHealthRes?.status || res.status || 503;
-      throw new Error(`HTTP ${statusCode}`);
+    if (tasksRes && (tasksRes.status === 401 || tasksRes.status === 403)) {
+      healthCache.tasksAuthDenied = true;
     }
     const healthJson = healthRes
       ? ((await healthRes.json().catch(() => ({}))) as Record<string, unknown>)
@@ -1416,16 +1520,27 @@ export async function fetchLocalBridgeSnapshot(
       tasks,
     };
   } catch (err) {
+    const healthCache = getOrCreateBridgeHealth(trimmed);
+    healthCache.consecutiveFailures = Math.min(20, healthCache.consecutiveFailures + 1);
     const isTimeout = err instanceof Error && err.name === 'AbortError';
     const rawMsg = err instanceof Error ? err.message : 'השרת המקומי לא זמין כעת';
     const isTryCloudflare = /\.trycloudflare\.com/i.test(trimmed);
+    const is404 = /HTTP\s*404/i.test(rawMsg);
+    const isAuth = /HTTP\s*(401|403)/i.test(rawMsg);
     const msg = isTimeout
       ? 'השרת המקומי לא הגיב בזמן (Timeout)'
-      : isHttpsPageTargetingHttpLocal(trimmed)
-        ? 'חסום חיבור HTTPS אל http://localhost:3001 — נדרשת כתובת מנהרת HTTPS (cloudflared / ngrok)'
-        : isTryCloudflare && (/HTTP\s*(502|503|504|520|521|522|523|524|530)/i.test(rawMsg) || /failed to fetch|load failed|network/i.test(rawMsg))
-          ? 'מנהרת trycloudflare פגת תוקף או סגורה — יש להדביק כתובת חדשה'
-          : rawMsg;
+      : isAuth
+        ? 'נדרש טוקן אימות לשרת המקומי (401/403)'
+        : isHttpsPageTargetingHttpLocal(trimmed)
+          ? 'חסום חיבור HTTPS אל http://localhost:3001 — נדרשת כתובת מנהרת HTTPS (cloudflared / ngrok)'
+          : isTryCloudflare &&
+              (is404 ||
+                /HTTP\s*(502|503|504|520|521|522|523|524|530)/i.test(rawMsg) ||
+                /failed to fetch|load failed|network/i.test(rawMsg))
+            ? 'מנהרת trycloudflare פגת תוקף או מצביעה לשרת ללא נתיבי API — יש לעדכן כתובת מנהרה חדשה'
+            : is404
+              ? `שרת המקומי (${trimmed}) זמין אך חסר נתיב API (HTTP 404)`
+              : rawMsg;
     return {
       reachable: false,
       checkedAt,
@@ -1743,15 +1858,22 @@ export async function fetchBridgeChatHistory(
 
   try {
     const reqHeaders = buildBridgeHeaders(trimmed, false);
-    let res = await fetch(
-      `${trimmed}/api/messages/history?chatId=${encodeURIComponent(queryChatId)}&limit=${encodeURIComponent(String(limit))}`,
-      {
-        signal: controller.signal,
-        headers: reqHeaders,
-        cache: 'no-store',
-      },
-    );
-    if (!res.ok) {
+    const healthCache = getOrCreateBridgeHealth(trimmed);
+    let res: Response | null = null;
+    if (!healthCache.historyUnsupported) {
+      res = await fetch(
+        `${trimmed}/api/messages/history?chatId=${encodeURIComponent(queryChatId)}&limit=${encodeURIComponent(String(limit))}`,
+        {
+          signal: controller.signal,
+          headers: reqHeaders,
+          cache: 'no-store',
+        },
+      );
+      if (res.status === 404) {
+        healthCache.historyUnsupported = true;
+      }
+    }
+    if (!res || (!res.ok && res.status === 404)) {
       res = await fetch(
         `${trimmed}/api/messages?chatId=${encodeURIComponent(queryChatId)}&limit=${encodeURIComponent(String(limit))}`,
         {
@@ -1809,14 +1931,41 @@ export function subscribeBridgeMessageStream(
     return () => {};
   }
 
+  const healthCache = getOrCreateBridgeHealth(trimmed);
+  if (healthCache.streamUnsupported) {
+    callbacks.onConnectionChange?.(false);
+    return () => {};
+  }
+
   let closed = false;
   let activeController: AbortController | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  let reconnectDelayMs = 1500;
+  let reconnectDelayMs = 2000;
   let lastSeenMs = 0;
 
+  const scheduleReconnect = () => {
+    if (closed || healthCache.streamUnsupported) return;
+    if (retryTimer) clearTimeout(retryTimer);
+    const waitMs = reconnectDelayMs;
+    reconnectDelayMs = Math.min(60000, Math.round(reconnectDelayMs * 1.8));
+    retryTimer = setTimeout(() => {
+      void connect();
+    }, waitMs);
+  };
+
+  const handleOnline = () => {
+    if (closed || healthCache.streamUnsupported) return;
+    reconnectDelayMs = 2000;
+    if (retryTimer) clearTimeout(retryTimer);
+    void connect();
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleOnline);
+  }
+
   const connect = async () => {
-    if (closed) return;
+    if (closed || healthCache.streamUnsupported) return;
     activeController = new AbortController();
     const qs = lastSeenMs > 0 ? `?sinceMs=${encodeURIComponent(String(lastSeenMs))}` : '';
     const streamUrl = `${trimmed}/api/messages/stream${qs}`;
@@ -1832,13 +1981,19 @@ export function subscribeBridgeMessageStream(
         cache: 'no-store',
       });
 
+      if (res.status === 404 || res.status === 405 || res.status === 401 || res.status === 403) {
+        healthCache.streamUnsupported = true;
+        callbacks.onConnectionChange?.(false);
+        return;
+      }
+
       const ct = String(res.headers.get('content-type') || '').toLowerCase();
       if (!res.ok || !ct.includes('text/event-stream') || !res.body) {
         throw new Error(`SSE HTTP ${res.status}`);
       }
 
       callbacks.onConnectionChange?.(true);
-      reconnectDelayMs = 1500;
+      reconnectDelayMs = 2000;
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder('utf-8');
@@ -1903,17 +2058,11 @@ export function subscribeBridgeMessageStream(
         }
       }
     } catch {
-      // Fall through to reconnect
+      // Fall through to backoff reconnect
     }
 
     callbacks.onConnectionChange?.(false);
-    if (!closed) {
-      const waitMs = reconnectDelayMs;
-      reconnectDelayMs = Math.min(10000, Math.round(reconnectDelayMs * 1.6));
-      retryTimer = setTimeout(() => {
-        void connect();
-      }, waitMs);
-    }
+    scheduleReconnect();
   };
 
   void connect();
@@ -1921,6 +2070,9 @@ export function subscribeBridgeMessageStream(
   return () => {
     closed = true;
     if (retryTimer) clearTimeout(retryTimer);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', handleOnline);
+    }
     activeController?.abort();
     callbacks.onConnectionChange?.(false);
   };

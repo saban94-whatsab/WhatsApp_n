@@ -3,7 +3,7 @@ import type { ServerConfig } from '../types/index.ts';
 
 const ALLOWED_METHODS = 'GET,POST,PUT,PATCH,DELETE,OPTIONS';
 const ALLOWED_HEADERS =
-  'Content-Type,Authorization,Accept,Last-Event-ID,X-Request-Id,X-Noa-Secret,ngrok-skip-browser-warning,bypass-tunnel-reminder';
+  'Content-Type,Authorization,Accept,Last-Event-ID,X-Request-Id,X-Noa-Secret,X-API-Key,Cache-Control,Pragma,ngrok-skip-browser-warning,bypass-tunnel-reminder';
 
 function isAllowedOrigin(origin: string, config: ServerConfig): boolean {
   if (!origin) return false;

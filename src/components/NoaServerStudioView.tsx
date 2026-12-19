@@ -399,9 +399,52 @@ export const NoaServerStudioView: React.FC<NoaServerStudioViewProps> = ({
       }
 
       const headers = buildBridgeHeaders(base, false);
-      const res = await fetch(`${base}/health`, {headers, cache: 'no-store'});
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      let res: Response | null = null;
+      try {
+        res = await fetch(`${base}/api/health`, {headers, signal: controller.signal, cache: 'no-store'}).catch(() => null);
+        if (!res || res.status === 404) {
+          const legacyRes = await fetch(`${base}/health`, {headers, signal: controller.signal, cache: 'no-store'}).catch(() => null);
+          if (legacyRes) res = legacyRes;
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (!res) {
+        setBridgeStatus({
+          checked: true,
+          ok: false,
+          detail: `הכתובת נשמרה (${base}), אך אין תגובה מהשרת/מנהרה — ודא ש-cloudflared או השרת המקומי פעילים.`,
+        });
+        return;
+      }
+      if (res.status === 401 || res.status === 403) {
+        setBridgeStatus({
+          checked: true,
+          ok: false,
+          detail: `השרת (${base}) דחה את החיבור (HTTP ${res.status}) — נדרש טוקן אימות תואם.`,
+        });
+        return;
+      }
       if (!res.ok) {
-        setBridgeStatus({checked: true, ok: false, detail: `שרת הגשר (${base}) החזיר שגיאה HTTP ${res.status}`});
+        const isDeadTunnel = /\.trycloudflare\.com/i.test(base) && [404, 502, 503, 504, 520, 521, 522, 523, 524, 530].includes(res.status);
+        setBridgeStatus({
+          checked: true,
+          ok: false,
+          detail: isDeadTunnel
+            ? `מנהרת trycloudflare (${base}) פגת תוקף או לא מפנה לשרת API תקין (HTTP ${res.status}) — יש לפתוח מנהרה חדשה ולהדביק כאן.`
+            : `שרת הגשר (${base}) החזיר שגיאה HTTP ${res.status}`,
+        });
+        return;
+      }
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setBridgeStatus({
+          checked: true,
+          ok: false,
+          detail: `שרת הגשר (${base}) החזיר תשובה שאינה JSON — בדוק שהמנהרה מפנה לפורט הנכון של שרת נועה.`,
+        });
         return;
       }
       const data = (await res.json()) as {

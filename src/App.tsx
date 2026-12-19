@@ -58,6 +58,7 @@ import {
   fetchBridgeChatHistory,
   fetchLocalBridgeSnapshot,
   formatDisplayPhone,
+  getBridgeConsecutiveFailures,
   getStoredBridgeUrl,
   isGroupIdentifier,
   isHarelContactKey,
@@ -66,6 +67,7 @@ import {
   mergeWhatsappContactMemory,
   normalizeBridgeUrlInput,
   normalizePhoneKey,
+  resetBridgeHealthCache,
   resolveInquiriesOnLocalBridge,
   resolveLocalBridgeUrl,
   sendViaLocalBridge,
@@ -285,6 +287,7 @@ export default function App() {
     bridgeUrl: getStoredBridgeUrl() || DEFAULT_NOA_SERVER_CONFIG.bridgeUrl,
   }));
   const [noaConfigExistsInDb, setNoaConfigExistsInDb] = useState(false);
+  const [noaConfigLoaded, setNoaConfigLoaded] = useState(() => Boolean(getStoredBridgeUrl()));
   const [noaConfigDocId, setNoaConfigDocId] = useState(PRIMARY_NOA_CONFIG_ID);
   const [isSavingNoaConfig, setIsSavingNoaConfig] = useState(false);
   const [bridgeUrlOverride, setBridgeUrlOverride] = useState<string>(() => getStoredBridgeUrl());
@@ -434,9 +437,11 @@ export default function App() {
         });
         setNoaConfigExistsInDb(existsInDb);
         setNoaConfigDocId(docId);
+        setNoaConfigLoaded(true);
       },
       () => {
         setSyncWarning('הגדרות שרת נועה נטענו מערכי ברירת מחדל זמנית.');
+        setNoaConfigLoaded(true);
       },
     );
   }, [authReady, uid, isAdminUser]);
@@ -543,6 +548,7 @@ export default function App() {
   const handleUpdateBridgeUrl = useCallback(
     async (rawUrl: string) => {
       const normalized = setStoredBridgeUrl(rawUrl);
+      resetBridgeHealthCache(normalized);
       // Cancel any in-flight poll against the old trycloudflare URL immediately
       bridgeAbortRef.current?.abort();
       bridgeRequestGenRef.current += 1;
@@ -550,6 +556,7 @@ export default function App() {
       setBridgeUrlOverride(normalized);
       const nextConfig: NoaServerConfig = {...noaConfig, bridgeUrl: normalized};
       setNoaConfig(nextConfig);
+      setNoaConfigLoaded(true);
       setSendError(null);
       setBridgeSnapshot({
         reachable: false,
@@ -596,21 +603,59 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!authReady || !uid) return;
+    if (!authReady || !uid || !noaConfigLoaded) return;
     if (isEditingPaused) {
       // Pause background live-snapshot polling completely while the user is actively editing forms
       return;
     }
-    void refreshBridge(resolvedBridgeUrl);
-    const timer = setInterval(() => {
-      if (isEditingPausedRef.current) return;
-      void refreshBridge(resolvedBridgeUrl);
-    }, 20000);
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNext = (reachable?: boolean) => {
+      if (cancelled) return;
+      if (timer) clearTimeout(timer);
+      const failures = getBridgeConsecutiveFailures(resolvedBridgeUrl);
+      const delayMs = reachable
+        ? bridgeStreamConnected
+          ? 35000
+          : 20000
+        : Math.min(120000, 15000 * Math.pow(2, Math.max(0, Math.min(3, failures - 1))));
+      timer = setTimeout(() => {
+        if (cancelled || isEditingPausedRef.current) {
+          scheduleNext(reachable);
+          return;
+        }
+        void refreshBridge(resolvedBridgeUrl).then(() => {
+          scheduleNext(getBridgeConsecutiveFailures(resolvedBridgeUrl) === 0);
+        });
+      }, delayMs);
+    };
+
+    const wakeAndRefresh = () => {
+      if (cancelled || isEditingPausedRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      resetBridgeHealthCache(resolvedBridgeUrl);
+      void refreshBridge(resolvedBridgeUrl).then(() => {
+        scheduleNext(getBridgeConsecutiveFailures(resolvedBridgeUrl) === 0);
+      });
+    };
+
+    void refreshBridge(resolvedBridgeUrl).then(() => {
+      scheduleNext(getBridgeConsecutiveFailures(resolvedBridgeUrl) === 0);
+    });
+
+    window.addEventListener('online', wakeAndRefresh);
+    document.addEventListener('visibilitychange', wakeAndRefresh);
+
     return () => {
-      clearInterval(timer);
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('online', wakeAndRefresh);
+      document.removeEventListener('visibilitychange', wakeAndRefresh);
       bridgeAbortRef.current?.abort();
     };
-  }, [authReady, uid, resolvedBridgeUrl, refreshBridge, isEditingPaused]);
+  }, [authReady, uid, noaConfigLoaded, resolvedBridgeUrl, refreshBridge, isEditingPaused, bridgeStreamConnected]);
 
   // Merged live inquiries (Firestore + local bridge fallback)
   const mergedInquiries = useMemo(() => {
@@ -898,9 +943,9 @@ export default function App() {
   const unifiedChatsRef = useRef<UnifiedChatSummary[]>(unifiedChats);
   unifiedChatsRef.current = unifiedChats;
 
-  // Real-time SSE stream from local server for all inbound/outbound WhatsApp messages (including @lid)
+  // Real-time SSE stream from local server for all inbound/outbound WhatsApp messages (only when bridge is reachable)
   useEffect(() => {
-    if (!authReady || !uid || !resolvedBridgeUrl) {
+    if (!authReady || !uid || !noaConfigLoaded || !resolvedBridgeUrl || !bridgeSnapshot.reachable) {
       setBridgeStreamConnected(false);
       return;
     }
@@ -1018,7 +1063,7 @@ export default function App() {
         });
       },
     });
-  }, [authReady, uid, resolvedBridgeUrl, noaConfig.routingConfig, bridgeSnapshot.chatMutes]);
+  }, [authReady, uid, noaConfigLoaded, resolvedBridgeUrl, bridgeSnapshot.reachable, noaConfig.routingConfig, bridgeSnapshot.chatMutes]);
 
   // Fetch full conversation history from local server whenever activeChat changes or bridge reconnects
   const activeChatQueryTarget = useMemo(() => {
@@ -1035,7 +1080,7 @@ export default function App() {
 
   useEffect(() => {
     const phoneKey = activeChat?.phoneKey;
-    if (!authReady || !uid || !phoneKey || !activeChatQueryTarget || !resolvedBridgeUrl) {
+    if (!authReady || !uid || !phoneKey || !activeChatQueryTarget || !resolvedBridgeUrl || !bridgeSnapshot.reachable) {
       setBridgeHistoryLoadingKey(null);
       return;
     }
