@@ -26,11 +26,27 @@ function extractSuppliedSecret(req: Request): string {
   }
   const customHeader = String(req.headers['x-noa-secret'] || '').trim();
   if (customHeader) return customHeader;
+  const bridgeHeader = String(req.headers['x-bridge-token'] || req.headers['x-api-key'] || '').trim();
+  if (bridgeHeader) return bridgeHeader;
   return '';
 }
 
 export function createAuthMiddleware(config: ServerConfig) {
   return (req: Request, res: Response, next: NextFunction): void => {
+    const supplied = extractSuppliedSecret(req);
+    // Strict privilege boundary: Muse read-only bridge token can NEVER call /api/send or admin routes.
+    if (
+      supplied &&
+      config.bridgeReadOnlyToken &&
+      constantTimeEqual(supplied, config.bridgeReadOnlyToken)
+    ) {
+      res.status(403).json({
+        ok: false,
+        error: 'Forbidden: bridge read-only token cannot access write or admin routes',
+      });
+      return;
+    }
+
     const expected = config.serverSecret;
     if (!expected) {
       if (config.allowUnauthLoopbackDev && isLoopbackAddress(req.socket.remoteAddress || req.ip)) {
@@ -44,7 +60,6 @@ export function createAuthMiddleware(config: ServerConfig) {
       return;
     }
 
-    const supplied = extractSuppliedSecret(req);
     if (!supplied || !constantTimeEqual(supplied, expected)) {
       res.status(401).json({
         ok: false,

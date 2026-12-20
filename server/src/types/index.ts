@@ -337,6 +337,8 @@ export interface ServerConfig {
   isProd: boolean;
   dataDir: string;
   serverSecret: string;
+  bridgeReadOnlyToken: string;
+  controlWriteToken: string;
   allowUnauthLoopbackDev: boolean;
   allowedOrigins: string[];
   ownerPhone: string;
@@ -445,3 +447,68 @@ export interface LiveConfigState {
   mediaPool?: unknown[];
   updatedAt: string;
 }
+
+export interface ControlChannelConfig {
+  ownerName: string;
+  ownerPhone: string;
+  role: 'rami_control_and_training';
+  chameleonMode: boolean;
+  purposes: Array<'normalization_approval' | 'style_correction' | 'exception_review' | 'training_simulation'>;
+  requiresExplicitApprovalForWrites: boolean;
+}
+
+export interface ControlSupervisorKnowledge {
+  name: string;
+  role: 'control_supervisor';
+  responsibilities: Array<
+    | 'exception_review'
+    | 'normalization_audit'
+    | 'duplicate_detection'
+    | 'style_training'
+    | 'correction_drafting'
+    | 'rami_approval_gate'
+  >;
+  writePolicy: 'explicit_rami_approval_only';
+  customerFacing: false;
+  approvalChannel: string;
+}
+
+export type ControlCorrectionSource = 'claude_control' | 'rami_training_line' | 'noa_server';
+export type ControlCorrectionType = 'normalization' | 'style' | 'duplicate' | 'missing_info';
+export type ControlCorrectionStatus =
+  | 'PROPOSED'
+  | 'MANUAL_REVIEW'
+  | 'APPROVED'
+  | 'APPLIED'
+  | 'REJECTED'
+  | 'FAILED';
+
+export interface ControlAuditEntry {
+  timestamp: string;
+  action: string;
+  actor: string;
+  actorMasked?: string;
+  statusFrom?: ControlCorrectionStatus;
+  statusTo?: ControlCorrectionStatus;
+  actionId?: string;
+  note?: string;
+}
+
+export interface ControlCorrectionRecord {
+  id: string;
+  source: ControlCorrectionSource;
+  type: ControlCorrectionType;
+  targetId: string;
+  originalText: string;
+  previousNormalization: Record<string, unknown>;
+  proposedNormalization: Record<string, unknown>;
+  reason: string;
+  status: ControlCorrectionStatus;
+  approvedBy: string | null;
+  approvedAt: string | null;
+  appliedAt: string | null;
+  audit: ControlAuditEntry[];
+  createdAt: string;
+  updatedAt: string;
+}
+

@@ -1,0 +1,219 @@
+import type {
+  ChatMessageRecord,
+  ContactMemoryDocument,
+  InquiryRecord,
+  NoaTask,
+  OrderMonitorRecord,
+} from '../types/index.ts';
+import { JULIE_CANONICAL_PHONE, normalizePhoneKey } from '../memory/contact-memory.ts';
+import { maskPhoneForAudit } from '../core/control-policy.ts';
+
+export const FORBIDDEN_BRIDGE_KEYS = new Set([
+  'personal_context',
+  'personalContext',
+  'recent_turns',
+  'recentTurns',
+  'relationshipNotes',
+  'preferences',
+  'toneRules',
+  'lastPersonalNoteAt',
+  'custodySnapshot',
+  'serverSecret',
+  'bridgeReadOnlyToken',
+  'controlWriteToken',
+  'geminiApiKey',
+  'anthropicApiKey',
+  'oneSignalRestApiKey',
+  'whatsappAccessToken',
+  'whatsappAppSecret',
+  'whatsappVerifyToken',
+  'qr',
+  'qrDataUrl',
+  'session',
+]);
+
+const PERSONAL_CONTENT_PATTERN =
+  /(?:ג['׳]?ולי|julie|174921535742203|972508898001|0508898001|ניל|אדל|משמורת|מזונות|גירושין|סיכום\s+אישי|הערה\s+אישית|שיחה\s+אישית|שיחה\s+פרטית|פרופיל\s+משפחתי|custody)/i;
+
+const FULL_PHONE_PATTERN = /(?:\+?972[-\s]?5\d[-\s]?\d{3}[-\s]?\d{4}|\b05\d[-\s]?\d{3}[-\s]?\d{4}\b|\b\d{11,16}@(?:lid|s\.whatsapp\.net|c\.us)\b|\blid_\d{8,}\b)/gi;
+
+export function containsPersonalSummary(text: string): boolean {
+  if (!text) return false;
+  return PERSONAL_CONTENT_PATTERN.test(text);
+}
+
+export function isPersonalContactIdentifier(phoneOrChatId: string, contactsByKey?: Map<string, ContactMemoryDocument>): boolean {
+  const norm = normalizePhoneKey(phoneOrChatId);
+  if (!norm) return false;
+  if (norm === JULIE_CANONICAL_PHONE || norm.includes('174921535742203')) return true;
+  if (contactsByKey) {
+    const doc = contactsByKey.get(norm);
+    if (doc) {
+      if (
+        doc.identity.isMom ||
+        doc.identity.isPersonalOnly ||
+        doc.identity.role === 'family' ||
+        doc.identity.role === 'friend'
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function redactTextForBridge(input: string): string {
+  if (!input) return '';
+  return String(input).replace(FULL_PHONE_PATTERN, (match) => {
+    const digits = match.replace(/\D/g, '');
+    return digits.length >= 4 ? `[טלפון-מוסתר:**${digits.slice(-4)}]` : '[מזהה-מוסתר]';
+  });
+}
+
+export function deepSanitizeForBridge(value: unknown): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactTextForBridge(value);
+  if (typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => deepSanitizeForBridge(item));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_BRIDGE_KEYS.has(key)) continue;
+    out[key] = deepSanitizeForBridge(val);
+  }
+  return out;
+}
+
+export function sanitizeMonitorForBridge(rec: OrderMonitorRecord): Record<string, unknown> {
+  const safeObj = {
+    id: rec.id,
+    status: rec.status,
+    kind: rec.kind,
+    customerRef: maskPhoneForAudit(rec.customerPhone),
+    customerName: rec.customerName,
+    sourceGroupId: rec.sourceGroupId,
+    rawRequestText: redactTextForBridge(rec.rawRequestText),
+    normalizedLines: rec.normalizedLines,
+    unrecognizedItems: rec.unrecognizedItems,
+    depositsSummary: rec.depositsSummary,
+    address: rec.address,
+    unloadingType: rec.unloadingType,
+    requestedTime: rec.requestedTime,
+    comaxOrderNumber: rec.comaxOrderNumber,
+    inquiryNote: redactTextForBridge(rec.inquiryNote),
+    orderAction: rec.orderAction,
+    needsApproval: rec.needsApproval,
+    approvalReason: rec.approvalReason,
+    resolved: rec.resolved,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+  };
+  return deepSanitizeForBridge(safeObj) as Record<string, unknown>;
+}
+
+export function filterAndSanitizeInquiries(
+  inquiries: InquiryRecord[],
+  contactsByKey: Map<string, ContactMemoryDocument>,
+): Array<Record<string, unknown>> {
+  return inquiries
+    .filter((inq) => {
+      if (inq.privateForRami) return false;
+      if (isPersonalContactIdentifier(inq.phoneKey, contactsByKey)) return false;
+      if (containsPersonalSummary(inq.summary) || containsPersonalSummary(inq.reason) || containsPersonalSummary(inq.displayName)) {
+        return false;
+      }
+      return true;
+    })
+    .map((inq) =>
+      deepSanitizeForBridge({
+        id: inq.id,
+        contactRef: maskPhoneForAudit(inq.phoneKey),
+        displayName: inq.displayName,
+        reason: inq.reason,
+        summary: inq.summary,
+        status: inq.status,
+        createdAt: inq.createdAt,
+        resolvedAt: inq.resolvedAt,
+        resolutionNote: inq.resolutionNote,
+      }) as Record<string, unknown>,
+    );
+}
+
+export function filterAndSanitizeTasks(tasks: NoaTask[]): Array<Record<string, unknown>> {
+  return tasks
+    .filter((t) => {
+      if (t.kind !== 'work') return false;
+      if (containsPersonalSummary(t.title) || containsPersonalSummary(t.place)) return false;
+      return true;
+    })
+    .map((t) =>
+      deepSanitizeForBridge({
+        id: t.id,
+        status: t.status,
+        kind: t.kind,
+        title: t.title,
+        dueDate: t.dueDate,
+        dow: t.dow,
+        dueTime: t.dueTime,
+        place: t.place,
+        lastRunAt: t.lastRunAt,
+        createdAt: t.createdAt,
+        updatedAt: t.updatedAt,
+      }) as Record<string, unknown>,
+    );
+}
+
+export function filterAndSanitizeMessages(
+  messages: ChatMessageRecord[],
+  contactsByKey: Map<string, ContactMemoryDocument>,
+): Array<Record<string, unknown>> {
+  return messages
+    .filter((m) => {
+      // Drop personal/family conversations entirely
+      if (isPersonalContactIdentifier(m.phoneKey, contactsByKey)) return false;
+      if (isPersonalContactIdentifier(m.chatId, contactsByKey)) return false;
+      // Drop ANY message (including outbound summaries sent to Rami!) containing personal/family content
+      if (containsPersonalSummary(m.text) || containsPersonalSummary(m.senderName)) return false;
+      return true;
+    })
+    .map((m) =>
+      deepSanitizeForBridge({
+        id: m.id,
+        chatRef: maskPhoneForAudit(m.phoneKey || m.chatId),
+        role: m.role,
+        direction: m.direction,
+        text: m.text,
+        senderName: m.senderName,
+        groupId: m.groupId,
+        timestamp: m.timestamp,
+      }) as Record<string, unknown>,
+    );
+}
+
+export function verifyPrivacyClean(payload: unknown): boolean {
+  const walk = (node: unknown): boolean => {
+    if (node === null || node === undefined) return true;
+    if (typeof node === 'string') {
+      if (PERSONAL_CONTENT_PATTERN.test(node)) return false;
+      // Check raw unmasked phone numbers (excluding our [טלפון-מוסתר:**1234] marker)
+      const stripped = node.replace(/\[טלפון-מוסתר:\*\*\d{4}\]/g, '');
+      if (FULL_PHONE_PATTERN.test(stripped)) {
+        FULL_PHONE_PATTERN.lastIndex = 0;
+        return false;
+      }
+      FULL_PHONE_PATTERN.lastIndex = 0;
+      return true;
+    }
+    if (typeof node !== 'object') return true;
+    if (Array.isArray(node)) {
+      return node.every(walk);
+    }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (FORBIDDEN_BRIDGE_KEYS.has(k)) return false;
+      if (!walk(v)) return false;
+    }
+    return true;
+  };
+  return walk(payload);
+}

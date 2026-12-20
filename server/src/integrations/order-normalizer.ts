@@ -322,10 +322,24 @@ export class OrderNormalizer {
         if (lowConfidence) reviewReasons.push(`ביטחון התאמה נמוך (${match.confidence} < 0.85)`);
         if (missingQty && qtyResult.reason) reviewReasons.push(qtyResult.reason);
 
-        const isOk = !kwMismatch && !lowConfidence && !missingQty;
+        const isAmbiguousCement =
+          match.product.sku === '10101' &&
+          /מלט/i.test(rawLine) &&
+          /(?:42\.5|52\.5|32\.5|שחור)/.test(rawLine) &&
+          !/(?:פורטלנד|25\s*ק["״']?ג|10101)/.test(rawLine);
+        if (isAmbiguousCement && !reviewReasons.some((r) => r.includes('מלט'))) {
+          reviewReasons.push('נדרש אימות סוג מלט מדויק (למשל 42.5 / משקל / מותג) לפני אישור מק״ט');
+        }
+
+        const isOk = !kwMismatch && !lowConfidence && !missingQty && !isAmbiguousCement;
         const status: NormalizedLineStatus = isOk ? 'OK' : 'MANUAL_REVIEW';
-        // Never present unverified / low-confidence / mismatched SKU as verified!
-        const verifiedSku = kwMismatch || lowConfidence ? null : match.product.sku;
+        // Never present unverified / low-confidence / mismatched / ambiguous SKU as verified!
+        const verifiedSku = kwMismatch || lowConfidence || isAmbiguousCement ? null : match.product.sku;
+        const normalizedDesc = isAmbiguousCement
+          ? 'מלט'
+          : kwMismatch || lowConfidence
+            ? rawLine
+            : match.product.name;
         const weightKg = typeof match.product.weightKg === 'number' ? match.product.weightKg : undefined;
         const lineWeightKg = weightKg !== undefined && qty !== null ? Number((weightKg * qty).toFixed(3)) : undefined;
         if (status === 'OK' && lineWeightKg !== undefined) totalWeightKg += lineWeightKg;
@@ -393,19 +407,19 @@ export class OrderNormalizer {
           lineNumber,
           raw_match: rawLine,
           sku: verifiedSku,
-          normalized_desc: kwMismatch || lowConfidence ? rawLine : match.product.name,
+          normalized_desc: normalizedDesc,
           qty,
           unit: match.product.unit,
           confidence: match.confidence,
           status,
           ...(reviewReasons.length ? { reviewReason: reviewReasons.join('; ') } : {}),
-          productName: kwMismatch || lowConfidence ? rawLine : match.product.name,
+          productName: normalizedDesc,
           quantity: qty,
           unitOrDeposit,
           rawLine,
           matched: status === 'OK',
-          ...(weightKg !== undefined ? { weightKg } : {}),
-          ...(lineWeightKg !== undefined ? { lineWeightKg } : {}),
+          ...(weightKg !== undefined && !isAmbiguousCement ? { weightKg } : {}),
+          ...(lineWeightKg !== undefined && !isAmbiguousCement ? { lineWeightKg } : {}),
           ...(verifiedSku && match.product.warehouse ? { warehouse: match.product.warehouse } : {}),
           ...(verifiedSku && match.product.driver ? { driver: match.product.driver } : {}),
           ...(activeDepositSku ? { depositSku: activeDepositSku } : {}),
@@ -414,7 +428,7 @@ export class OrderNormalizer {
         if (status === 'MANUAL_REVIEW') {
           unrecognizedItems.push(rawLine);
         }
-        if (status === 'OK' && qty !== null && match.product.isTransport) {
+        if (status === 'OK' && qty !== null && match.product.isTransport && match.product.unit === 'הובלה') {
           transports.push(`${qty}x ${match.product.name} (${verifiedSku})`);
         }
       } else {

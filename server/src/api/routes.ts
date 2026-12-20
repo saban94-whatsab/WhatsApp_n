@@ -1,9 +1,15 @@
 import type { Express } from 'express';
 import type { NoaEngine } from '../core/noa-engine.ts';
 import { createAuthMiddleware } from '../middleware/auth.ts';
+import {
+  createBridgeReadOnlyAuthMiddleware,
+  createControlWriteAuthMiddleware,
+} from '../middleware/bridge-auth.ts';
+import { createBridgeRouter } from './bridge.ts';
 import { createChatRouter } from './chat.ts';
 import { createConfigRouter } from './config.ts';
 import { createContactsRouter } from './contacts.ts';
+import { createControlRouter } from './control.ts';
 import { createHealthRouter } from './health.ts';
 import { createInquiriesRouter } from './inquiries.ts';
 import { createMemoryRouter } from './memory.ts';
@@ -13,14 +19,24 @@ import { createWebhooksRouter } from './webhooks.ts';
 
 export function registerApiRoutes(app: Express, engine: NoaEngine): void {
   const auth = createAuthMiddleware(engine.config);
+  const bridgeReadAuth = createBridgeReadOnlyAuthMiddleware(engine.config);
+  const controlWriteAuth = createControlWriteAuthMiddleware(engine.config);
 
   // Public health endpoints + authenticated status/live-snapshot/QR endpoints.
   app.use(createHealthRouter(engine, auth));
 
+  // Muse read-only control bridge (GET/HEAD /bridge/v1/* only, isolated MUSE_BRIDGE_TOKEN).
+  app.use('/bridge/v1', bridgeReadAuth);
+  app.use(createBridgeRouter(engine));
+
   // Webhook uses Meta verify token challenge.
   app.use(createWebhooksRouter(engine));
 
-  // Protected API routers.
+  // Local-only separate write-token API for control corrections & audit.
+  app.use('/api/control', controlWriteAuth);
+  app.use(createControlRouter(engine));
+
+  // Protected API routers (explicitly reject MUSE_BRIDGE_TOKEN with 403).
   app.use(auth, createChatRouter(engine));
   app.use(auth, createMemoryRouter(engine));
   app.use(auth, createContactsRouter(engine));

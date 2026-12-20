@@ -289,8 +289,14 @@ export class CatalogMatcher {
 
     let best: CatalogMatchResult | null = null;
     const queryTokens = new Set(normQuery.split(' ').filter(Boolean));
+    const hasProductNoun = /(?:מלט|דבק|חול|סומסום|זיפזיף|טיט|טיח|גבס|בלוק|רוקבונד|ריצופית|שק|שקים|בלה|בלות|ספייסר|ברזל|רשת|מולטיסיל|sikatop)/i.test(normQuery);
+    const hasAmbiguousCementGrade = /מלט/i.test(normQuery) && /(?:42\.5|52\.5|32\.5|שחור)/.test(normQuery) && !/(?:פורטלנד|25\s*ק["״']?ג|10101)/.test(normQuery);
 
     for (const product of this.products) {
+      // Transport services MUST NEVER swallow a product line or inherit product qty/unit!
+      if (product.isTransport && hasProductNoun) {
+        continue;
+      }
       for (const kw of product.keywords) {
         const normKw = normalizeMultilingualText(kw);
         if (!normKw) continue;
@@ -307,6 +313,10 @@ export class CatalogMatcher {
               score = (hits / kwTokens.length) * 0.7;
             }
           }
+        }
+        // Ambiguous cement grade (e.g. "5 שקי מלט 42.5, הוד השרון") MUST stay MANUAL_REVIEW until exact SKU/type verified.
+        if (product.sku === '10101' && hasAmbiguousCementGrade && score > 0.75) {
+          score = 0.75;
         }
         if (score > 0.45 && (!best || score > best.confidence)) {
           best = { product, confidence: Number(score.toFixed(3)), matchedKeyword: kw };
