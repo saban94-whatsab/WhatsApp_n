@@ -203,5 +203,68 @@ export function createBridgeRouter(engine: NoaEngine): Router {
     res.json({ ...payload, personalDataFiltered: verifyPrivacyClean(payload) });
   });
 
+  router.get('/bridge/v1/business-events', async (req, res, next) => {
+    try {
+      const contactsMap = buildContactsMap(engine);
+      const live = engine.dynamicConfig.getState();
+      await engine.businessEvents.syncFromStores({
+        inquiries: engine.monitors.listInquiries(false),
+        monitors: engine.monitors.listMonitors(300),
+        contactsByKey: contactsMap,
+        whatsappConnected: Boolean(engine.whatsappBridge.getStatus().connected),
+        allMuted: Boolean(live.allMuted),
+        ownerPhone: engine.config.ownerPhone,
+      });
+
+      const since = req.query.since !== undefined ? String(req.query.since) : undefined;
+      const cursor = req.query.cursor !== undefined ? String(req.query.cursor) : undefined;
+      const limit = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+
+      const result = engine.businessEvents.query({ since, cursor, limit });
+      if (!result.ok) {
+        res.status(400).json({
+          ok: false,
+          readOnly: true,
+          error: result.error || 'invalid_query',
+        });
+        return;
+      }
+
+      const payload = {
+        ok: true,
+        readOnly: true,
+        events: result.events,
+        count: result.count,
+        hasMore: result.hasMore,
+        nextCursor: result.nextCursor,
+        serverTime: new Date().toISOString(),
+      };
+      const clean = verifyPrivacyClean(payload);
+      // Redacted audit log (no tokens, no message content, no full phone numbers).
+      const reqId = (req as { requestId?: string }).requestId || '';
+      if (process.env.NODE_ENV !== 'test') {
+        console.info(
+          JSON.stringify({
+            event: 'bridge_business_events_read',
+            requestId: reqId,
+            method: req.method,
+            status: 200,
+            count: result.count,
+            hasMore: result.hasMore,
+            personalDataFiltered: clean,
+            ts: new Date().toISOString(),
+          }),
+        );
+      }
+
+      res.json({
+        ...payload,
+        personalDataFiltered: clean,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   return router;
 }

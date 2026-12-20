@@ -60,7 +60,7 @@ export function loadServerConfig(overrides: Partial<ServerConfig> = {}): ServerC
     isProd,
     dataDir,
     serverSecret: String(process.env.NOA_SERVER_SECRET || '').trim(),
-    bridgeReadOnlyToken: String(process.env.MUSE_BRIDGE_TOKEN || '').trim(),
+    bridgeReadOnlyToken: String(process.env.NOA_BRIDGE_READ_TOKEN || process.env.MUSE_BRIDGE_TOKEN || '').trim(),
     controlWriteToken: String(process.env.NOA_CONTROL_WRITE_TOKEN || '').trim(),
     allowUnauthLoopbackDev: !isProd && process.env.NOA_REQUIRE_AUTH !== 'true',
     allowedOrigins: Array.from(defaultOrigins),

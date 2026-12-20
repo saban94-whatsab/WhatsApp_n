@@ -2,6 +2,7 @@ import type { ServerConfig } from '../types/index.ts';
 import { ContactMemoryStore } from '../memory/contact-memory.ts';
 import { ControlCorrectionStore } from '../memory/control-correction-store.ts';
 import { OrderMonitorStore } from '../memory/order-monitor-store.ts';
+import { BusinessEventsIndex } from './business-events.ts';
 import { SemanticMemoryStore } from '../memory/semantic-store.ts';
 import { TaskStore } from '../memory/task-store.ts';
 import { WebhookIdempotencyStore } from '../memory/webhook-idempotency-store.ts';
@@ -24,6 +25,7 @@ export class NoaEngine {
   readonly semanticMemory: SemanticMemoryStore;
   readonly tasks: TaskStore;
   readonly monitors: OrderMonitorStore;
+  readonly businessEvents: BusinessEventsIndex;
   readonly controlCorrections: ControlCorrectionStore;
   readonly webhookIdempotency: WebhookIdempotencyStore;
   readonly catalog: CatalogMatcher;
@@ -48,6 +50,7 @@ export class NoaEngine {
     });
     this.tasks = new TaskStore({ dataDir: config.dataDir });
     this.monitors = new OrderMonitorStore({ dataDir: config.dataDir });
+    this.businessEvents = new BusinessEventsIndex({ dataDir: config.dataDir });
     this.controlCorrections = new ControlCorrectionStore({ dataDir: config.dataDir });
     this.webhookIdempotency = new WebhookIdempotencyStore({ dataDir: config.dataDir });
     this.catalog = new CatalogMatcher(undefined, config.dataDir);
@@ -86,6 +89,7 @@ export class NoaEngine {
       this.semanticMemory.init(),
       this.tasks.init(),
       this.monitors.init(),
+      this.businessEvents.init(),
       this.controlCorrections.init(),
       this.webhookIdempotency.init(),
       this.dynamicConfig.init(),
@@ -101,6 +105,7 @@ export class NoaEngine {
       this.semanticMemory.flush(),
       this.tasks.flush(),
       this.monitors.flush(),
+      this.businessEvents.flush(),
       this.controlCorrections.flush(),
       this.webhookIdempotency.flush(),
       this.dynamicConfig.flush(),

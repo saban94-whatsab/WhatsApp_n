@@ -9,7 +9,7 @@ import { JULIE_CANONICAL_PHONE } from '../src/memory/contact-memory.ts';
 import { FORBIDDEN_BRIDGE_KEYS } from '../src/integrations/bridge-privacy-filter.ts';
 
 const ADMIN_SECRET = 'muse-test-admin-secret-2026';
-const BRIDGE_TOKEN = 'muse-test-readonly-bridge-token-2026';
+const BRIDGE_TOKEN = 'muse-test-readonly-bridge-token-2026-secure';
 const WRITE_TOKEN = 'muse-test-control-write-token-2026';
 const RAMI_PHONE = '+972508861080';
 
@@ -44,11 +44,29 @@ export async function runMuseControlTests(): Promise<void> {
     anthropicApiKey: '',
   });
 
-  const booted = await bootstrapServer(config);
-  const server = await booted.start();
-  const addr = server.address() as AddressInfo;
+  const mockBridge = {
+    connected: true,
+    getStatus() {
+      return {
+        connected: this.connected,
+        mode: 'external_bridge' as const,
+        qrAvailable: false,
+        lastError: '',
+      };
+    },
+    getQrCode() {
+      return null;
+    },
+    async sendText() {
+      return { ok: false, error: 'disabled_in_test' };
+    },
+  };
+
+  let booted = await bootstrapServer(config, { bridge: mockBridge });
+  let server = await booted.start();
+  let addr = server.address() as AddressInfo;
   assert.equal(addr.address, '127.0.0.1', 'Server must bind locally to 127.0.0.1');
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  let baseUrl = `http://127.0.0.1:${addr.port}`;
 
   try {
     // 1. Seed personal/family + business data to verify strict privacy filtering on /bridge/v1/*
@@ -291,6 +309,144 @@ export async function runMuseControlTests(): Promise<void> {
     assert.ok(!auditRaw.includes(WRITE_TOKEN));
     assert.ok(!auditRaw.includes('972508861080'));
     assert.ok(!auditRaw.includes('+972508861080'));
+
+    // 12. Business Events endpoint acceptance tests
+    // 12a. Unauthenticated -> 401
+    const noAuthEvents = await fetch(`${baseUrl}/bridge/v1/business-events`);
+    assert.equal(noAuthEvents.status, 401, 'business-events without token must return 401');
+
+    // 12b. POST -> 405
+    const postEvents = await fetch(`${baseUrl}/bridge/v1/business-events`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${BRIDGE_TOKEN}` },
+    });
+    assert.equal(postEvents.status, 405, 'POST business-events must return 405');
+
+    // 12c. Invalid cursor -> 400
+    const badCursorRes = await fetch(`${baseUrl}/bridge/v1/business-events?cursor=not_a_valid_cursor!`, {
+      headers: { Authorization: `Bearer ${BRIDGE_TOKEN}` },
+    });
+    assert.equal(badCursorRes.status, 400, 'Invalid cursor must return 400');
+
+    // 12d. Initial read returns business events ONLY (no Julie, no personal summaries, no full phones)
+    const evRes1 = await fetch(`${baseUrl}/bridge/v1/business-events?limit=50`, {
+      headers: { Authorization: `Bearer ${BRIDGE_TOKEN}` },
+    });
+    assert.equal(evRes1.status, 200);
+    const evBody1 = (await evRes1.json()) as {
+      ok: boolean;
+      readOnly: boolean;
+      personalDataFiltered: boolean;
+      count: number;
+      nextCursor: string | null;
+      events: Array<Record<string, unknown>>;
+    };
+    assert.equal(evBody1.readOnly, true);
+    assert.equal(evBody1.personalDataFiltered, true);
+    assert.ok(evBody1.count >= 1, 'Expected business inquiry/order events');
+    assert.ok(evBody1.nextCursor, 'Expected nextCursor');
+    const evRaw1 = JSON.stringify(evBody1);
+    assert.ok(!evRaw1.includes('ג׳ולי'), 'business-events must block Julie');
+    assert.ok(!evRaw1.includes('משמורת'), 'business-events must block personal inquiries');
+    assert.ok(!evRaw1.includes('סיכום אישי'), 'business-events must block outbound personal summaries to Rami');
+    assert.ok(!evRaw1.includes('052-123-4567'), 'business-events must mask full phones');
+    assert.ok(!evRaw1.includes('972521234567'), 'business-events must mask raw chat ids');
+    assertNoForbiddenKeys(evBody1, 'business-events');
+
+    // 12e. Management inquiry (Vered Idelson) tagged scope: "management"
+    const veredInq = await booted.engine.monitors.createInquiry({
+      phoneKey: '972527776655',
+      displayName: 'ורד אידלסון',
+      reason: 'audit',
+      summary: 'בקרת תעודת משלוח ופיקדון בלה',
+      privateForRami: false,
+    });
+    const evRes2 = await fetch(`${baseUrl}/bridge/v1/business-events?cursor=${encodeURIComponent(evBody1.nextCursor!)}&limit=50`, {
+      headers: { Authorization: `Bearer ${BRIDGE_TOKEN}` },
+    });
+    const evBody2 = (await evRes2.json()) as {
+      count: number;
+      nextCursor: string | null;
+      events: Array<{ eventId: string; type: string; scope: string; sourceId: string; phoneMasked: string }>;
+    };
+    assert.equal(evBody2.count, 1, 'Only new Vered inquiry should appear after cursor');
+    assert.equal(evBody2.events[0].type, 'business_inquiry_created');
+    assert.equal(evBody2.events[0].scope, 'management');
+    assert.equal(evBody2.events[0].sourceId, veredInq.id);
+    assert.equal(evBody2.events[0].phoneMasked, '•••6655');
+
+    // 12f. Repeat call with nextCursor returns 0 duplicates
+    const evResDup = await fetch(`${baseUrl}/bridge/v1/business-events?cursor=${encodeURIComponent(evBody2.nextCursor!)}&limit=50`, {
+      headers: { Authorization: `Bearer ${BRIDGE_TOKEN}` },
+    });
+    const evBodyDup = (await evResDup.json()) as { count: number };
+    assert.equal(evBodyDup.count, 0, 'Repeat poll with nextCursor must return 0 duplicates');
+
+    // 12g. Status change generates ONE new update event with a new stable eventId
+    await booted.engine.monitors.resolveInquiries({ id: veredInq.id, note: 'נבדק ואושר' });
+    const evResUpd = await fetch(`${baseUrl}/bridge/v1/business-events?cursor=${encodeURIComponent(evBody2.nextCursor!)}&limit=50`, {
+      headers: { Authorization: `Bearer ${BRIDGE_TOKEN}` },
+    });
+    const evBodyUpd = (await evResUpd.json()) as {
+      count: number;
+      nextCursor: string | null;
+      events: Array<{ eventId: string; type: string; sourceId: string }>;
+    };
+    assert.equal(evBodyUpd.count, 1);
+    assert.equal(evBodyUpd.events[0].type, 'business_inquiry_updated');
+    assert.equal(evBodyUpd.events[0].sourceId, veredInq.id);
+    assert.notEqual(evBodyUpd.events[0].eventId, evBody2.events[0].eventId);
+
+    // 12h. WhatsApp disconnect -> 1 event; reconnect -> 1 event; global mute -> 1 event
+    mockBridge.connected = false;
+    const evResDisc = await fetch(`${baseUrl}/bridge/v1/business-events?cursor=${encodeURIComponent(evBodyUpd.nextCursor!)}&limit=50`, {
+      headers: { Authorization: `Bearer ${BRIDGE_TOKEN}` },
+    });
+    const evBodyDisc = (await evResDisc.json()) as {
+      count: number;
+      nextCursor: string | null;
+      events: Array<{ type: string }>;
+    };
+    assert.equal(evBodyDisc.count, 1);
+    assert.equal(evBodyDisc.events[0].type, 'whatsapp_disconnected');
+
+    mockBridge.connected = true;
+    const evResRec = await fetch(`${baseUrl}/bridge/v1/business-events?cursor=${encodeURIComponent(evBodyDisc.nextCursor!)}&limit=50`, {
+      headers: { Authorization: `Bearer ${BRIDGE_TOKEN}` },
+    });
+    const evBodyRec = (await evResRec.json()) as {
+      count: number;
+      nextCursor: string | null;
+      events: Array<{ type: string }>;
+    };
+    assert.equal(evBodyRec.count, 1);
+    assert.equal(evBodyRec.events[0].type, 'whatsapp_reconnected');
+
+    // 12i. Server restart preserves cursor & produces zero duplicates!
+    const savedCursor = evBodyRec.nextCursor!;
+    await booted.stop();
+    booted = await bootstrapServer(config, { bridge: mockBridge });
+    server = await booted.start();
+    addr = server.address() as AddressInfo;
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const evResAfterRestart = await fetch(`${baseUrl}/bridge/v1/business-events?cursor=${encodeURIComponent(savedCursor)}&limit=50`, {
+      headers: { Authorization: `Bearer ${BRIDGE_TOKEN}` },
+    });
+    assert.equal(evResAfterRestart.status, 200);
+    const evBodyAfterRestart = (await evResAfterRestart.json()) as { count: number };
+    assert.equal(evBodyAfterRestart.count, 0, 'Cursor must continue seamlessly after server restart with zero duplicates');
+
+    // 12j. Fail-closed check when bridge token is shorter than 32 chars -> 503
+    await booted.stop();
+    booted = await bootstrapServer({ ...config, bridgeReadOnlyToken: 'too-short-token' }, { bridge: mockBridge });
+    server = await booted.start();
+    addr = server.address() as AddressInfo;
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+    const shortTokenRes = await fetch(`${baseUrl}/bridge/v1/business-events`, {
+      headers: { Authorization: 'Bearer too-short-token' },
+    });
+    assert.equal(shortTokenRes.status, 503, 'Bridge token shorter than 32 chars must fail closed with 503');
 
     console.log('ALL_MUSE_CONTROL_TESTS_PASSED');
   } finally {

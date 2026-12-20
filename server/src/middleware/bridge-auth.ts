@@ -51,11 +51,11 @@ export function createBridgeReadOnlyAuthMiddleware(config: ServerConfig) {
     }
 
     const expected = config.bridgeReadOnlyToken;
-    if (!expected) {
+    if (!expected || expected.length < 32) {
       res.status(503).json({
         ok: false,
         readOnly: true,
-        error: 'MUSE_BRIDGE_TOKEN is not configured',
+        error: 'Bridge read-only token is missing or too short (minimum 32 characters)',
       });
       return;
     }
