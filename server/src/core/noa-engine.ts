@@ -18,6 +18,7 @@ import { createBuiltinToolRegistry } from '../tools/builtin-tools.ts';
 import type { BrainToolRegistry } from '../tools/registry.ts';
 import { BrainProviderRouter } from '../brain/provider-router.ts';
 import { NoaOrchestrator } from './orchestrator.ts';
+import { WhatsappGroupOnlineIntake } from './whatsapp-group-online-intake.ts';
 
 export class NoaEngine {
   readonly config: ServerConfig;
@@ -39,6 +40,7 @@ export class NoaEngine {
   readonly toolRegistry: BrainToolRegistry;
   readonly providerRouter: BrainProviderRouter;
   readonly orchestrator: NoaOrchestrator;
+  readonly groupIntake: WhatsappGroupOnlineIntake;
 
   constructor(config: ServerConfig, bridge?: WhatsappBridgeAdapter) {
     this.config = config;
@@ -81,6 +83,15 @@ export class NoaEngine {
       this.toolRegistry,
       this.controlCorrections,
     );
+    this.groupIntake = new WhatsappGroupOnlineIntake({
+      dataDir: config.dataDir,
+      contacts: this.contacts,
+      monitors: this.monitors,
+      tasks: this.tasks,
+      customerRegistry: this.customerRegistry,
+      normalizer: this.normalizer,
+      bridge: this.whatsappBridge,
+    });
   }
 
   async init(): Promise<void> {
@@ -95,10 +106,12 @@ export class NoaEngine {
       this.dynamicConfig.init(),
       this.catalog.init(),
       this.customerRegistry.init(),
+      this.groupIntake.init(),
     ]);
   }
 
   async flushAndClose(): Promise<void> {
+    this.groupIntake.close();
     this.monitors.closeAllSseClients();
     await Promise.all([
       this.contacts.flush(),
@@ -110,6 +123,7 @@ export class NoaEngine {
       this.webhookIdempotency.flush(),
       this.dynamicConfig.flush(),
       this.customerRegistry.flush(),
+      this.groupIntake.flush(),
     ]);
   }
 }

@@ -3034,6 +3034,7 @@ export default function App() {
           orderMonitors={mergedOrderMonitors}
           contacts={Array.from(contactMemoryByPhoneKey.values())}
           bridgeReachable={bridgeSnapshot.reachable}
+          bridgeUrl={resolvedBridgeUrl}
           onIngestOrderMonitor={handleIngestOrderMonitor}
           onApproveOrderMonitor={handleApproveOrderMonitor}
           onMatchUnrecognizedItem={handleMatchOrderUnrecognizedItem}

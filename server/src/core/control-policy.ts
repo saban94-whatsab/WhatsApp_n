@@ -44,21 +44,53 @@ export const ROLE_HIERARCHY = [
 ] as const;
 
 export interface OrderGroupPolicy {
+  id: string;
   name: string;
   isOrderGroup: boolean;
   classification: 'customer_order' | 'dispatch_coordination' | 'delivery_photo_share';
 }
 
-export const KNOWN_ORDER_GROUPS: OrderGroupPolicy[] = [
-  { name: 'ד.ניב הזמנות', isOrderGroup: true, classification: 'customer_order' },
-  { name: 'סידור+רכש', isOrderGroup: true, classification: 'dispatch_coordination' },
-  { name: 'סידור+תמיר', isOrderGroup: true, classification: 'dispatch_coordination' },
-  { name: 'סידור+איציק', isOrderGroup: true, classification: 'dispatch_coordination' },
-  { name: 'הזמנות לקוחות בלבד ח.סבן', isOrderGroup: true, classification: 'customer_order' },
-  { name: 'הזמנות', isOrderGroup: true, classification: 'customer_order' },
-  { name: 'זבולון עדירן הזמנות', isOrderGroup: true, classification: 'customer_order' },
-  { name: 'שיתוף / נסיעה / צילום תעודה', isOrderGroup: false, classification: 'delivery_photo_share' },
+export const WATCHED_ORDER_GROUPS_SERVER: OrderGroupPolicy[] = [
+  { id: '120363134593065960@g.us', name: 'ד.ניב הזמנות', isOrderGroup: true, classification: 'customer_order' },
+  { id: '972505227724-1495359481@g.us', name: 'סידור+רכש ₪₪₪', isOrderGroup: true, classification: 'dispatch_coordination' },
+  { id: '120363425596690234@g.us', name: 'סידור+תמיר', isOrderGroup: true, classification: 'dispatch_coordination' },
+  { id: '972505227724-1444274028@g.us', name: 'סידור+איציק', isOrderGroup: true, classification: 'dispatch_coordination' },
+  { id: '120363390702096083@g.us', name: 'הזמנות לקוחות בלבד ח.סבן', isOrderGroup: true, classification: 'customer_order' },
+  { id: '120363151639755211@g.us', name: 'הזמנות', isOrderGroup: true, classification: 'customer_order' },
+  { id: '120363239019649670@g.us', name: 'זבולון עדירן הזמנות', isOrderGroup: true, classification: 'customer_order' },
+  { id: '120363029681391313@g.us', name: 'שיתוף /נסיעה🚛צילום 📸תעודה', isOrderGroup: false, classification: 'delivery_photo_share' },
 ];
+
+export const KNOWN_ORDER_GROUPS: OrderGroupPolicy[] = WATCHED_ORDER_GROUPS_SERVER;
+
+export function normalizeGroupTitleForMatch(raw = ''): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/["'׳״._+\-\u20AA🚛📸/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function findWatchedOrderGroupServer(chatId = '', groupName = ''): OrderGroupPolicy | null {
+  const cleanId = String(chatId || '').trim();
+  // Exact chatId match MUST always win first.
+  if (cleanId) {
+    const byId = WATCHED_ORDER_GROUPS_SERVER.find((g) => g.id === cleanId);
+    if (byId) return byId;
+    // If a full @g.us JID was supplied and doesn't match the 8 approved IDs, reject it!
+    if (cleanId.endsWith('@g.us')) return null;
+  }
+  const normName = normalizeGroupTitleForMatch(groupName);
+  if (!normName) return null;
+  const exact = WATCHED_ORDER_GROUPS_SERVER.find((g) => normalizeGroupTitleForMatch(g.name) === normName);
+  if (exact) return exact;
+  return (
+    WATCHED_ORDER_GROUPS_SERVER.find((g) => {
+      const target = normalizeGroupTitleForMatch(g.name);
+      return Boolean(target) && (normName.includes(target) || target.includes(normName));
+    }) || null
+  );
+}
 
 export const CHAMELEON_CONTEXT_LABELS = ['הנהלה', 'לקוח חוזר', 'פונה חדש', 'פרופיל משפחתי'] as const;
 

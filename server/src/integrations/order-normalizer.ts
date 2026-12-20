@@ -66,7 +66,7 @@ const STRICT_PRIMARY_KEYWORDS = [
   'מלט שחור',
 ];
 
-function extractQuantityStrict(line: string): { qty: number | null; reason?: string } {
+function extractQuantityStrict(line: string): { qty: number | null; unitHint?: string; reason?: string } {
   const s = line.trim();
   // Block guessing whenever ambiguous markers appear
   if (/\[\s*כמות\s*\?\s*\]|\?|כמות\s+לא\s+ברורה|בערך|לברר\s+כמות/i.test(s)) {
@@ -76,16 +76,44 @@ function extractQuantityStrict(line: string): { qty: number | null; reason?: str
   if (/(?:^|\s)[xX×]\s*(?:$|\s|[^\d])/.test(s) && !/(?:^|\s)[xX×]\s*\d/.test(s)) {
     return { qty: null, reason: 'מופיע x ללא כמות מספרית — חובה לאמת' };
   }
-  const patterns = [
-    /(?:^|\s)[xX×]\s*(\d+(?:\.\d+)?)/,
-    /(\d+(?:\.\d+)?)\s*(?:שק|שקים|משטח|משטחים|בלה|בלות|יח['׳]?|יחידות|לוח|לוחות|הובלה|הובלות|מ['׳]?ק|דלי|דליים|סט|סטים|גליל|גלילים)/,
-    /^\s*(\d+(?:\.\d+)?)\s+/,
-    /\s+(\d+(?:\.\d+)?)\s*$/,
+  // Priority 1: explicit number + unit (prevents size numbers like "מסמר 6 5 קופסאות" from matching 6!)
+  const explicitUnitPatterns: Array<{ re: RegExp; unitHint?: string }> = [
+    { re: /(\d+(?:\.\d+)?)\s*(קופסאות|קופסא|קופסה)/i, unitHint: 'חבילה' },
+    { re: /(\d+(?:\.\d+)?)\s*(חבילות|חבילה|חב['׳]?)/i, unitHint: 'חבילה' },
+    { re: /(\d+(?:\.\d+)?)\s*(שק|שקים)/i, unitHint: 'שק' },
+    { re: /(\d+(?:\.\d+)?)\s*(משטח|משטחים)/i, unitHint: 'משטח' },
+    { re: /(\d+(?:\.\d+)?)\s*(בלה|בלות)/i, unitHint: 'בלה' },
+    { re: /(\d+(?:\.\d+)?)\s*(יח['׳]?|יחידות)/i, unitHint: "יח'" },
+    { re: /(\d+(?:\.\d+)?)\s*(לוח|לוחות)/i, unitHint: 'לוח' },
+    { re: /(\d+(?:\.\d+)?)\s*(הובלה|הובלות)/i, unitHint: 'הובלה' },
+    { re: /(\d+(?:\.\d+)?)\s*(מ['׳]?ק)/i, unitHint: 'מ"ק' },
+    { re: /(\d+(?:\.\d+)?)\s*(דלי|דליים)/i, unitHint: 'דלי' },
+    { re: /(\d+(?:\.\d+)?)\s*(סט|סטים)/i, unitHint: 'סט' },
+    { re: /(\d+(?:\.\d+)?)\s*(גליל|גלילים)/i, unitHint: 'גליל' },
+    { re: /(\d+(?:\.\d+)?)\s*(קרטון|קרטונים)/i, unitHint: 'קרטון' },
+    { re: /(\d+(?:\.\d+)?)\s*(ק["״']?ג|קג)/i, unitHint: 'ק"ג' },
+    { re: /(?:^|\s)[xX×]\s*(\d+(?:\.\d+)?)/ },
   ];
-  for (const re of patterns) {
+  for (const { re, unitHint } of explicitUnitPatterns) {
     const m = s.match(re);
     if (m) {
       const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0 && val <= 10_000) {
+        return { qty: val, ...(unitHint ? { unitHint } : {}) };
+      }
+    }
+  }
+  // Priority 2: leading quantity ONLY when not a size indicator like "מסמר 6 פלדה" or "קוטר 60"
+  const leadingMatch = s.match(/^\s*(\d+(?:\.\d+)?)\s+([^\d])/);
+  if (leadingMatch && !/^(?:מסמר|בורג|דיבל|כפפות|קוטר|צינור|רשת|מידה)\s+\d+/i.test(s)) {
+    const val = Number(leadingMatch[1]);
+    if (Number.isFinite(val) && val > 0 && val <= 10_000) return { qty: val };
+  }
+  // Priority 3: trailing number ONLY when NOT preceded by size keywords (e.g. "כפפות 10", "מסמר 6", "קוטר 60")
+  if (!/(?:מסמר|מסמרים|בורג|ברגים|דיבל|כפפות|מידה|קוטר|עובי|גודל|רוחב)\s+\d+(?:\.\d+)?\s*$/i.test(s)) {
+    const trailing = s.match(/\s+(\d+(?:\.\d+)?)\s*$/);
+    if (trailing) {
+      const val = Number(trailing[1]);
       if (Number.isFinite(val) && val > 0 && val <= 10_000) return { qty: val };
     }
   }
@@ -331,7 +359,15 @@ export class OrderNormalizer {
           reviewReasons.push('נדרש אימות סוג מלט מדויק (למשל 42.5 / משקל / מותג) לפני אישור מק״ט');
         }
 
-        const isOk = !kwMismatch && !lowConfidence && !missingQty && !isAmbiguousCement;
+        // Guard against unverified weight-to-pack conversion (e.g., "חוט שזור 100 קג" vs package unit).
+        const requestedKg = qtyResult.unitHint === 'ק"ג';
+        const catalogIsPackUnit = ['חבילה', 'קופסא', 'קופסה', 'בלה', 'משטח', 'שק'].includes(match.product.unit);
+        const unverifiedKgConversion = requestedKg && catalogIsPackUnit && !/\/(\s*חב|ק["״']?ג\s+לחב)/.test(rawLine);
+        if (unverifiedKgConversion) {
+          reviewReasons.push(`המרת ${qty ?? '?'} ק״ג ליחידת "${match.product.unit}" דורשת כלל מאומת או אישור ראמי`);
+        }
+
+        const isOk = !kwMismatch && !lowConfidence && !missingQty && !isAmbiguousCement && !unverifiedKgConversion;
         const status: NormalizedLineStatus = isOk ? 'OK' : 'MANUAL_REVIEW';
         // Never present unverified / low-confidence / mismatched / ambiguous SKU as verified!
         const verifiedSku = kwMismatch || lowConfidence || isAmbiguousCement ? null : match.product.sku;
@@ -395,13 +431,14 @@ export class OrderNormalizer {
           }
         }
 
+        const effectiveUnit = unverifiedKgConversion && qtyResult.unitHint ? qtyResult.unitHint : match.product.unit;
         const unitOrDeposit = status === 'MANUAL_REVIEW'
           ? `MANUAL_REVIEW${reviewReasons.length ? ` (${reviewReasons.join('; ')})` : ''}`
           : depositExempt && activeDepositSku
-            ? `${match.product.unit} (פטור מפקדון)`
+            ? `${effectiveUnit} (פטור מפקדון)`
             : match.product.isDeposit
               ? `פיקדון (${verifiedSku})`
-              : match.product.unit;
+              : effectiveUnit;
 
         lines.push({
           lineNumber,
@@ -409,7 +446,7 @@ export class OrderNormalizer {
           sku: verifiedSku,
           normalized_desc: normalizedDesc,
           qty,
-          unit: match.product.unit,
+          unit: effectiveUnit,
           confidence: match.confidence,
           status,
           ...(reviewReasons.length ? { reviewReason: reviewReasons.join('; ') } : {}),
@@ -441,7 +478,7 @@ export class OrderNormalizer {
           sku: null,
           normalized_desc: rawLine,
           qty,
-          unit: '',
+          unit: qtyResult.unitHint || '',
           confidence: 0,
           status: 'MANUAL_REVIEW',
           reviewReason,

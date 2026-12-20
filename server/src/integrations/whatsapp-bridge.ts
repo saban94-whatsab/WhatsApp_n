@@ -1,3 +1,5 @@
+import type { IncomingWhatsappGroupMessage } from '../types/index.ts';
+
 export interface BridgeStatus {
   connected: boolean;
   mode: 'whatsapp_web_js' | 'external_bridge' | 'detached';
@@ -9,6 +11,10 @@ export interface WhatsappBridgeAdapter {
   getStatus(): BridgeStatus;
   getQrCode(): string | null;
   sendText(to: string, text: string): Promise<{ ok: boolean; messageId?: string; error?: string }>;
+  listGroupIds?(): Promise<string[]>;
+  fetchGroupMessages?(groupId: string, opts: { limit: number; sinceMs: number }): Promise<IncomingWhatsappGroupMessage[]>;
+  reconnect?(): Promise<{ ok: boolean; error?: string }>;
+  setConnected?(connected: boolean, lastError?: string): void;
 }
 
 /**

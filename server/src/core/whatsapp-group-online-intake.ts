@@ -1,0 +1,1468 @@
+import crypto from 'node:crypto';
+import type {
+  CustomerMatchSource,
+  CustomerMatchStatus,
+  GroupBackfillState,
+  GroupIntakeDedupEntry,
+  GroupIntakeException,
+  GroupIntakeProcessingStatus,
+  GroupIntakeStatusSnapshot,
+  GroupIntakeType,
+  GroupMembershipState,
+  GroupRuntimeStatus,
+  IncomingWhatsappGroupMessage,
+  NormalizedOrderLine,
+  OrderMonitorRecord,
+} from '../types/index.ts';
+import { readJsonFile, resolveSafePath, writeJsonAtomic } from '../memory/json-atomic.ts';
+import {
+  isHarelIdentifier,
+  JULIE_CANONICAL_PHONE,
+  normalizePhoneKey,
+} from '../memory/contact-memory.ts';
+import type { ContactMemoryStore } from '../memory/contact-memory.ts';
+import type { OrderMonitorStore } from '../memory/order-monitor-store.ts';
+import type { TaskStore } from '../memory/task-store.ts';
+import type { CustomerSiteRegistry } from '../integrations/customer-site-registry.ts';
+import type { OrderNormalizer } from '../integrations/order-normalizer.ts';
+import { formatIsraelTimestamp, isSelfNormalizedEcho } from '../integrations/order-normalizer.ts';
+import type { WhatsappBridgeAdapter } from '../integrations/whatsapp-bridge.ts';
+import {
+  containsPersonalSummary,
+  isPersonalContactIdentifier,
+  redactTextForBridge,
+} from '../integrations/bridge-privacy-filter.ts';
+import {
+  findWatchedOrderGroupServer,
+  maskPhoneForAudit,
+  WATCHED_ORDER_GROUPS_SERVER,
+} from './control-policy.ts';
+
+const IGNORED_WA_MSG_TYPES = new Set([
+  'e2e_notification',
+  'notification_template',
+  'protocol',
+  'revoked',
+  'call_log',
+  'gp2',
+  'ciphertext',
+]);
+
+const BOT_MENU_OR_ECHO_PATTERN =
+  /(?:כרטיס\s+הזמנה\s+חדש\s+לסידור|ניטור\s+הזמנה\s+ח\.\s*סבן|אושר\s+על\s+ידי\s+רמי|מספר\s+הזמנת\s+קומקס|קליטה\s+ונרמול\s+—|להלן\s+התפריט|הקש\s+1\s+ל)/i;
+
+const MANAGEMENT_NAME_PATTERN = /(?:הראל\s*אידלסון|ורד\s*אידלסון|harel\s*idelson|vered\s*idelson)/i;
+const COMMERCIAL_HANDOFF_PATTERN = /(?:מחיר|כמה\s+עולה|הנחה|תשלום|חשבונית|תלונה|מאוכזב|החזר|זיכוי|אשראי|שייקים)/i;
+const DELIVERY_SHARE_GROUP_ID = '120363029681391313@g.us';
+const DELIVERY_SHARE_TEXT_PATTERN =
+  /(?:צילום\s*תעודה|תעודת\s*משלוח|שיתוף\s*(?:מיקום|נסיעה)|יצאתי\s*לנסיעה|הוכחת\s*מסירה|הגעתי\s*לאתר|נמסר)/i;
+
+const MAX_DEDUP_ENTRIES = 5000;
+const MAX_EXCEPTIONS = 300;
+const DEFAULT_CONCURRENCY = 3;
+const BACKFILL_DEFAULT_LIMIT = 50;
+const BACKFILL_LOOKBACK_MS = 24 * 60 * 60 * 1000;
+const PUPPETEER_NAV_ERROR_PATTERN =
+  /(?:Execution context was destroyed|most likely because of a navigation|Target closed|Session closed|Protocol error.*context)/i;
+
+interface PersistedGroupState {
+  version: number;
+  dedup: Record<string, GroupIntakeDedupEntry>;
+  groupMeta: Record<
+    string,
+    {
+      membership: GroupMembershipState;
+      lastCheckedAt: string | null;
+      lastMessageSeenAt: string | null;
+      lastSuccessfulIntakeAt: string | null;
+      lastBackfillStatus: GroupBackfillState;
+      lastError: string | null;
+    }
+  >;
+  exceptions: GroupIntakeException[];
+  lastBackfillAt: string | null;
+  reconnectAttempts: number;
+  lastReconnectAt: string | null;
+  lastClientError: string | null;
+}
+
+export interface GroupIntakeStructuredLog {
+  event: 'whatsapp_group_intake';
+  waMessageId: string;
+  sourceGroupId: string;
+  sourceGroupName: string;
+  action: 'received' | 'queued' | 'processed' | 'skipped' | 'failed' | 'duplicate';
+  intakeType: GroupIntakeType;
+  status: GroupIntakeProcessingStatus;
+  reason: string;
+  durationMs: number;
+}
+
+export interface EnqueueGroupMessageResult {
+  accepted: boolean;
+  duplicate: boolean;
+  skipped: boolean;
+  skipReason?: string;
+  waMessageId: string;
+  sourceGroupId: string;
+  sourceGroupName: string;
+  status: GroupIntakeProcessingStatus;
+}
+
+interface ResolvedCustomerInfo {
+  customerNo: string;
+  customerName: string;
+  companyName: string;
+  contactPhoneMasked: string;
+  customerMatchStatus: CustomerMatchStatus;
+  customerMatchSource: CustomerMatchSource;
+  candidateCustomers: Array<{ customerNo: string; name: string }>;
+  isManagement: boolean;
+}
+
+function isPersonalFamilySender(rawId: string, text: string, contacts: ContactMemoryStore): boolean {
+  const norm = normalizePhoneKey(rawId);
+  if (norm === JULIE_CANONICAL_PHONE || norm.includes('174921535742203')) return true;
+  const doc = norm ? contacts.find(norm) : null;
+  if (
+    doc &&
+    (doc.identity.isMom ||
+      doc.identity.isPersonalOnly ||
+      doc.identity.role === 'family' ||
+      doc.identity.role === 'friend')
+  ) {
+    return true;
+  }
+  if (containsPersonalSummary(text)) return true;
+  return false;
+}
+
+function extractPhoneFromText(text: string): string {
+  const match = String(text || '').match(/(?:\+?972[-\s]?|0)5\d[-\s]?\d{3}[-\s]?\d{4}/);
+  return match ? normalizePhoneKey(match[0]) : '';
+}
+
+function formatLocationSummary(loc: IncomingWhatsappGroupMessage['location']): string {
+  if (!loc) return '';
+  const lat = loc.latitude ?? loc.lat;
+  const lng = loc.longitude ?? loc.lng;
+  const label = [loc.description, loc.address].filter(Boolean).join(' ').trim();
+  if (lat != null && lng != null) {
+    const coords = `${Number(lat).toFixed(5)},${Number(lng).toFixed(5)}`;
+    return label ? `${label} (${coords})` : `https://maps.google.com/?q=${coords}`;
+  }
+  return label;
+}
+
+function emitIntakeLog(entry: GroupIntakeStructuredLog): void {
+  if (process.env.NODE_ENV === 'test') return;
+  console.info(
+    JSON.stringify({
+      ...entry,
+      reason: redactTextForBridge(String(entry.reason || '').slice(0, 220)),
+      ts: new Date().toISOString(),
+    }),
+  );
+}
+
+export function isPuppeteerNavigationError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return PUPPETEER_NAV_ERROR_PATTERN.test(msg);
+}
+
+export class WhatsappGroupOnlineIntake {
+  private readonly filePath: string;
+  private readonly contacts: ContactMemoryStore;
+  private readonly monitors: OrderMonitorStore;
+  private readonly tasks: TaskStore;
+  private readonly customerRegistry: CustomerSiteRegistry;
+  private readonly normalizer: OrderNormalizer;
+  private readonly bridge: WhatsappBridgeAdapter;
+  private readonly concurrency: number;
+
+  private dedup = new Map<string, GroupIntakeDedupEntry>();
+  private groupMeta = new Map<
+    string,
+    {
+      membership: GroupMembershipState;
+      lastCheckedAt: string | null;
+      lastMessageSeenAt: string | null;
+      lastSuccessfulIntakeAt: string | null;
+      lastBackfillStatus: GroupBackfillState;
+      lastError: string | null;
+    }
+  >();
+  private exceptions: GroupIntakeException[] = [];
+  private lastBackfillAt: string | null = null;
+  private reconnectAttempts = 0;
+  private lastReconnectAt: string | null = null;
+  private lastClientError: string | null = null;
+  private initialized = false;
+
+  // Bounded concurrency queue
+  private queue: Array<{ msg: IncomingWhatsappGroupMessage; enqueuedAtMs: number; resolve: () => void }> = [];
+  private activeWorkers = 0;
+  private inFlightWaIds = new Set<string>();
+  private drainWaiters: Array<() => void> = [];
+
+  // Single-flight locks
+  private backfillInProgress = false;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectInProgress = false;
+
+  constructor(options: {
+    dataDir: string;
+    contacts: ContactMemoryStore;
+    monitors: OrderMonitorStore;
+    tasks: TaskStore;
+    customerRegistry: CustomerSiteRegistry;
+    normalizer: OrderNormalizer;
+    bridge: WhatsappBridgeAdapter;
+    concurrency?: number;
+  }) {
+    this.filePath = resolveSafePath(options.dataDir, 'whatsapp-group-intake-state.json');
+    this.contacts = options.contacts;
+    this.monitors = options.monitors;
+    this.tasks = options.tasks;
+    this.customerRegistry = options.customerRegistry;
+    this.normalizer = options.normalizer;
+    this.bridge = options.bridge;
+    this.concurrency = Math.max(1, Math.min(8, options.concurrency ?? DEFAULT_CONCURRENCY));
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    const loaded = await readJsonFile<PersistedGroupState>(this.filePath, {
+      version: 1,
+      dedup: {},
+      groupMeta: {},
+      exceptions: [],
+      lastBackfillAt: null,
+      reconnectAttempts: 0,
+      lastReconnectAt: null,
+      lastClientError: null,
+    });
+    if (loaded.dedup && typeof loaded.dedup === 'object') {
+      for (const [k, v] of Object.entries(loaded.dedup)) {
+        if (k && v && typeof v === 'object') {
+          this.dedup.set(k, v);
+        }
+      }
+    }
+    if (loaded.groupMeta && typeof loaded.groupMeta === 'object') {
+      for (const [gid, meta] of Object.entries(loaded.groupMeta)) {
+        if (gid && meta && typeof meta === 'object') {
+          this.groupMeta.set(gid, meta);
+        }
+      }
+    }
+    for (const grp of WATCHED_ORDER_GROUPS_SERVER) {
+      if (!this.groupMeta.has(grp.id)) {
+        this.groupMeta.set(grp.id, {
+          membership: 'unknown',
+          lastCheckedAt: null,
+          lastMessageSeenAt: null,
+          lastSuccessfulIntakeAt: null,
+          lastBackfillStatus: 'unknown',
+          lastError: null,
+        });
+      }
+    }
+    this.exceptions = Array.isArray(loaded.exceptions) ? loaded.exceptions.slice(-MAX_EXCEPTIONS) : [];
+    this.lastBackfillAt = loaded.lastBackfillAt || null;
+    this.reconnectAttempts = Number(loaded.reconnectAttempts || 0);
+    this.lastReconnectAt = loaded.lastReconnectAt || null;
+    this.lastClientError = loaded.lastClientError || null;
+    this.initialized = true;
+  }
+
+  private getOrCreateGroupMeta(groupId: string) {
+    let meta = this.groupMeta.get(groupId);
+    if (!meta) {
+      meta = {
+        membership: 'unknown',
+        lastCheckedAt: null,
+        lastMessageSeenAt: null,
+        lastSuccessfulIntakeAt: null,
+        lastBackfillStatus: 'unknown',
+        lastError: null,
+      };
+      this.groupMeta.set(groupId, meta);
+    }
+    return meta;
+  }
+
+  private pushException(exc: Omit<GroupIntakeException, 'id' | 'createdAt'>): GroupIntakeException {
+    const record: GroupIntakeException = {
+      id: `gexc_${crypto.randomBytes(4).toString('hex')}`,
+      createdAt: new Date().toISOString(),
+      ...exc,
+      reason: redactTextForBridge(String(exc.reason || '').slice(0, 320)),
+    };
+    this.exceptions.unshift(record);
+    if (this.exceptions.length > MAX_EXCEPTIONS) {
+      this.exceptions = this.exceptions.slice(0, MAX_EXCEPTIONS);
+    }
+    return record;
+  }
+
+  private recordDedup(entry: GroupIntakeDedupEntry): void {
+    this.dedup.set(entry.waMessageId, entry);
+    if (this.dedup.size > MAX_DEDUP_ENTRIES) {
+      const oldestKey = this.dedup.keys().next().value;
+      if (oldestKey) this.dedup.delete(oldestKey);
+    }
+  }
+
+  private resolveCustomer(input: {
+    authorRaw: string;
+    senderPhone: string;
+    senderName: string;
+    text: string;
+  }): ResolvedCustomerInfo {
+    const phoneFromText = extractPhoneFromText(input.text);
+    const candidatePhone = normalizePhoneKey(input.senderPhone || phoneFromText || input.authorRaw);
+    const isMgmt =
+      isHarelIdentifier(input.authorRaw) ||
+      isHarelIdentifier(candidatePhone) ||
+      MANAGEMENT_NAME_PATTERN.test(input.senderName);
+
+    if (isMgmt) {
+      return {
+        customerNo: '',
+        customerName: input.senderName || 'הנהלה',
+        companyName: 'ח. סבן חומרי בניין (1994) בע״מ',
+        contactPhoneMasked: maskPhoneForAudit(candidatePhone || input.authorRaw),
+        customerMatchStatus: 'management',
+        customerMatchSource: 'phone',
+        candidateCustomers: [],
+        isManagement: true,
+      };
+    }
+
+    // Check explicit customer number in text
+    const explicitNoMatch = input.text.match(/(?:קומקס|מס['׳]?\s*לקוח)\s*[:#\-]?\s*(\d{4,10})/i);
+    const explicitComaxNo = explicitNoMatch ? explicitNoMatch[1] : '';
+
+    // Check contact memory first (phone or @lid)
+    const contactByPhone = candidatePhone ? this.contacts.find(candidatePhone) : null;
+    const contactByLid = input.authorRaw && !contactByPhone ? this.contacts.find(input.authorRaw) : null;
+    const matchedContact = contactByPhone || contactByLid;
+
+    const reg = this.customerRegistry.resolve({
+      senderPhone: candidatePhone || matchedContact?.phoneKey || '',
+      senderName: input.senderName || matchedContact?.identity.displayName || '',
+      text: input.text,
+      explicitComaxNo,
+    });
+
+    if (reg.matched && reg.customerStatus === 'matched') {
+      const source: CustomerMatchSource =
+        reg.matchReason === 'phone'
+          ? 'phone'
+          : reg.matchReason === 'comax_id'
+            ? 'customer_no'
+            : reg.matchReason === 'name_alias'
+              ? 'company_name'
+              : matchedContact
+                ? 'whatsapp_id'
+                : 'none';
+      return {
+        customerNo: reg.selectedSiteComaxNo || reg.comaxPrimaryNo,
+        customerName: reg.customerNameUnified,
+        companyName: reg.customerNameUnified,
+        contactPhoneMasked: maskPhoneForAudit(candidatePhone || matchedContact?.phoneKey || ''),
+        customerMatchStatus: 'matched',
+        customerMatchSource: source,
+        candidateCustomers: [],
+        isManagement: false,
+      };
+    }
+
+    if (matchedContact && matchedContact.business_context.customerNo && !matchedContact.identity.isPersonalOnly) {
+      return {
+        customerNo: matchedContact.business_context.customerNo,
+        customerName: matchedContact.identity.displayName || matchedContact.business_context.companyName,
+        companyName: matchedContact.business_context.companyName || matchedContact.identity.displayName,
+        contactPhoneMasked: maskPhoneForAudit(matchedContact.phoneKey),
+        customerMatchStatus: 'matched',
+        customerMatchSource: contactByLid && !contactByPhone ? 'whatsapp_id' : 'phone',
+        candidateCustomers: [],
+        isManagement: false,
+      };
+    }
+
+    // Multiple possible company name mentions -> ambiguous (never guess!)
+    if (/(?:חברה|לקוח).*(?:או|\/|,)/i.test(input.text) && reg.candidateSites.length > 1) {
+      return {
+        customerNo: '',
+        customerName: input.senderName || 'לא זוהה',
+        companyName: '',
+        contactPhoneMasked: maskPhoneForAudit(candidatePhone),
+        customerMatchStatus: 'ambiguous',
+        customerMatchSource: 'none',
+        candidateCustomers: reg.candidateSites.slice(0, 5).map((s) => ({
+          customerNo: s.comaxSiteNo,
+          name: s.address || s.siteKey || 'אתר אפשרי',
+        })),
+        isManagement: false,
+      };
+    }
+
+    return {
+      customerNo: '',
+      customerName: input.senderName || 'לא זוהה',
+      companyName: matchedContact?.business_context.companyName || '',
+      contactPhoneMasked: maskPhoneForAudit(candidatePhone),
+      customerMatchStatus: 'not_found',
+      customerMatchSource: 'none',
+      candidateCustomers: [],
+      isManagement: false,
+    };
+  }
+
+  private classifyMessage(params: {
+    groupId: string;
+    bodyStr: string;
+    hasMedia: boolean;
+    hasLoc: boolean;
+    normalizedKind: 'order' | 'inquiry' | 'media_only' | 'self_echo';
+    normalizedLines: NormalizedOrderLine[];
+    hasManualReview: boolean;
+  }): { intakeType: GroupIntakeType; reason: string; isCommercialHandoff: boolean } {
+    const isDeliveryGroup = params.groupId === DELIVERY_SHARE_GROUP_ID;
+    const isCommercialHandoff = COMMERCIAL_HANDOFF_PATTERN.test(params.bodyStr);
+
+    if (isDeliveryGroup && (!params.bodyStr || params.hasMedia || DELIVERY_SHARE_TEXT_PATTERN.test(params.bodyStr))) {
+      return {
+        intakeType: 'delivery_share',
+        reason: params.bodyStr
+          ? 'שיתוף נסיעה / צילום תעודה בקבוצת תעודות'
+          : 'תמונה או מסמך בלי טקסט בקבוצת תעודות — לא הומר להזמנה',
+        isCommercialHandoff: false,
+      };
+    }
+
+    if (DELIVERY_SHARE_TEXT_PATTERN.test(params.bodyStr) && params.normalizedLines.length === 0) {
+      return {
+        intakeType: 'delivery_share',
+        reason: 'תיעוד נסיעה או תעודת משלוח',
+        isCommercialHandoff: false,
+      };
+    }
+
+    if (!params.bodyStr && params.hasMedia) {
+      return {
+        intakeType: 'exception',
+        reason: 'תמונה או מסמך בלי טקסט — דורש בדיקה ידנית (אין OCR מאומת)',
+        isCommercialHandoff: false,
+      };
+    }
+
+    if (isCommercialHandoff && params.normalizedLines.filter((l) => l.matched).length === 0) {
+      return {
+        intakeType: 'inquiry',
+        reason: 'שאלת מחיר / הנחה / תשלום / תלונה — להעברה לראמי (HANDOFF)',
+        isCommercialHandoff: true,
+      };
+    }
+
+    if (params.normalizedKind === 'order' || params.normalizedLines.length > 0) {
+      return {
+        intakeType: 'order',
+        reason: params.hasManualReview
+          ? 'הזמנת מוצרים עם חוסרים או שורות לבדיקה ידנית'
+          : 'הזמנת מוצרים מזוהה מקבוצת WhatsApp',
+        isCommercialHandoff,
+      };
+    }
+
+    if (params.bodyStr || params.hasLoc) {
+      return {
+        intakeType: 'inquiry',
+        reason: 'פניית לקוח / תיאום כללי',
+        isCommercialHandoff,
+      };
+    }
+
+    return {
+      intakeType: 'exception',
+      reason: 'תוכן לא ברור לבדיקה ידנית',
+      isCommercialHandoff: false,
+    };
+  }
+
+  private buildHebrewTaskDescription(params: {
+    groupName: string;
+    waMessageId: string;
+    customer: ResolvedCustomerInfo;
+    senderName: string;
+    receivedAtIl: string;
+    address: string;
+    intakeType: GroupIntakeType;
+    intakeStatus: GroupIntakeProcessingStatus;
+    lines: NormalizedOrderLine[];
+    transportSummary: string;
+    unloadingType: string;
+    missingItems: string[];
+    rawText: string;
+  }): string {
+    const typeLabel =
+      params.intakeType === 'order'
+        ? 'הזמנה'
+        : params.intakeType === 'inquiry'
+          ? 'פנייה'
+          : params.intakeType === 'delivery_share'
+            ? 'תעודה'
+            : 'חריג';
+
+    const productLines = params.lines
+      .filter((l) => !/הובלת|מנוף/.test(l.normalized_desc))
+      .map((l) => {
+        if (l.sku && l.status === 'OK') {
+          const dep = l.depositSku ? ` — פיקדון ${l.depositSku}` : '';
+          return `- [${l.sku}] ${l.normalized_desc} — כמות ${l.qty ?? '?'} ${l.unit}${dep}`;
+        }
+        return `- [פריט לא מזוהה] — טקסט מקורי: "${l.raw_match}"${l.reviewReason ? ` (${l.reviewReason})` : ''}`;
+      });
+
+    const serviceLines: string[] = [];
+    if (params.transportSummary) serviceLines.push(`- הובלה: ${params.transportSummary}`);
+    if (params.unloadingType) serviceLines.push(`- פריקה: ${params.unloadingType}`);
+
+    const missingLines = params.missingItems.length > 0
+      ? params.missingItems.map((m) => `- ${m}`)
+      : ['- אין חוסרים פתוחים'];
+
+    return [
+      `קליטה חדשה מקבוצת WhatsApp: ${params.groupName}`,
+      `לקוח: ${params.customer.customerName || 'לא זוהה'}${params.customer.companyName && params.customer.companyName !== params.customer.customerName ? ` / ${params.customer.companyName}` : ''}`,
+      `מספר לקוח: ${params.customer.customerNo || 'חסר'}`,
+      `איש קשר: ${params.senderName || 'לא צוין'}${params.customer.contactPhoneMasked ? ` (${params.customer.contactPhoneMasked})` : ''}`,
+      `זמן קליטה: ${params.receivedAtIl}`,
+      `כתובת אתר: ${params.address || 'חסרה'}`,
+      `סוג: ${typeLabel}`,
+      `סטטוס: ${params.intakeStatus}`,
+      '',
+      'מוצרים מנורמלים:',
+      ...(productLines.length > 0 ? productLines : ['- ללא שורות מוצר']),
+      '',
+      'שירותים נפרדים:',
+      ...(serviceLines.length > 0 ? serviceLines : ['- לא התבקשו במפורש']),
+      '',
+      'חוסרים וספקות:',
+      ...missingLines,
+      '',
+      'טקסט מקורי:',
+      redactTextForBridge(params.rawText || '[מדיה ללא טקסט]'),
+      '',
+      `מקור: ${params.groupName} · מזהה הודעה ${params.waMessageId}`,
+    ].join('\n');
+  }
+
+  /**
+   * Non-blocking passive intake entrypoint hooked to `message` / `message_create` / backfill.
+   * Immediately validates group & dedup, queues async processing with bounded concurrency.
+   */
+  async enqueueMessage(msg: IncomingWhatsappGroupMessage): Promise<EnqueueGroupMessageResult> {
+    await this.init();
+    const startMs = Date.now();
+    const nowIso = new Date().toISOString();
+    const rawChatId = String(msg.chatId || msg.from || msg.to || '').trim();
+    const waMessageId = String(msg.waMessageId || '').trim();
+
+    const matchedGroup = findWatchedOrderGroupServer(rawChatId, msg.groupName || '');
+    if (!matchedGroup) {
+      return {
+        accepted: false,
+        duplicate: false,
+        skipped: true,
+        skipReason: 'group_not_in_allowlist',
+        waMessageId,
+        sourceGroupId: rawChatId,
+        sourceGroupName: String(msg.groupName || ''),
+        status: 'SKIPPED_DUPLICATE',
+      };
+    }
+
+    const sourceGroupId = matchedGroup.id;
+    const sourceGroupName = matchedGroup.name;
+    const gMeta = this.getOrCreateGroupMeta(sourceGroupId);
+    gMeta.membership = 'member';
+    gMeta.lastCheckedAt = nowIso;
+    gMeta.lastMessageSeenAt = msg.timestampMs ? new Date(msg.timestampMs).toISOString() : nowIso;
+
+    // 1. Filter WhatsApp system/broadcast/newsletter types
+    if (
+      rawChatId.endsWith('@newsletter') ||
+      rawChatId.endsWith('@broadcast') ||
+      IGNORED_WA_MSG_TYPES.has(String(msg.type || '').trim())
+    ) {
+      if (waMessageId) {
+        this.recordDedup({
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          intakeId: '',
+          intakeType: 'exception',
+          status: 'SKIPPED_DUPLICATE',
+          firstSeenAt: nowIso,
+          lastSeenAt: nowIso,
+          processingState: 'skipped',
+          skipReason: `ignored_system_type:${msg.type || 'broadcast'}`,
+          isTest: msg.isTest,
+        });
+        await this.flush();
+      }
+      emitIntakeLog({
+        event: 'whatsapp_group_intake',
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        action: 'skipped',
+        intakeType: 'exception',
+        status: 'SKIPPED_DUPLICATE',
+        reason: `system_type:${msg.type || 'broadcast'}`,
+        durationMs: Date.now() - startMs,
+      });
+      return {
+        accepted: false,
+        duplicate: false,
+        skipped: true,
+        skipReason: 'ignored_system_type',
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        status: 'SKIPPED_DUPLICATE',
+      };
+    }
+
+    const bodyStr = String(msg.body || msg.caption || '').trim();
+    const hasLoc = Boolean(msg.location && (msg.location.latitude != null || msg.location.lat != null));
+    if (!bodyStr && !hasLoc && !msg.hasMedia) {
+      return {
+        accepted: false,
+        duplicate: false,
+        skipped: true,
+        skipReason: 'empty_message',
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        status: 'SKIPPED_DUPLICATE',
+      };
+    }
+
+    // 2. Persistent dedup check BEFORE normalization or task creation
+    if (waMessageId) {
+      const existing = this.dedup.get(waMessageId);
+      if (existing || this.inFlightWaIds.has(waMessageId)) {
+        if (existing) {
+          existing.lastSeenAt = nowIso;
+          await this.flush();
+        }
+        emitIntakeLog({
+          event: 'whatsapp_group_intake',
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          action: 'duplicate',
+          intakeType: existing?.intakeType || 'order',
+          status: 'SKIPPED_DUPLICATE',
+          reason: 'duplicate_wa_message_id',
+          durationMs: Date.now() - startMs,
+        });
+        return {
+          accepted: false,
+          duplicate: true,
+          skipped: true,
+          skipReason: 'duplicate_wa_message_id',
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          status: 'SKIPPED_DUPLICATE',
+        };
+      }
+    }
+
+    // 3. Skip bot menu, self normalized echo, or personal/family content
+    if (bodyStr && (BOT_MENU_OR_ECHO_PATTERN.test(bodyStr) || isSelfNormalizedEcho(bodyStr))) {
+      if (waMessageId) {
+        this.recordDedup({
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          intakeId: '',
+          intakeType: 'exception',
+          status: 'SKIPPED_DUPLICATE',
+          firstSeenAt: nowIso,
+          lastSeenAt: nowIso,
+          processingState: 'skipped',
+          skipReason: 'bot_or_self_echo',
+          isTest: msg.isTest,
+        });
+        await this.flush();
+      }
+      emitIntakeLog({
+        event: 'whatsapp_group_intake',
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        action: 'skipped',
+        intakeType: 'exception',
+        status: 'SKIPPED_DUPLICATE',
+        reason: 'bot_menu_or_self_echo',
+        durationMs: Date.now() - startMs,
+      });
+      return {
+        accepted: false,
+        duplicate: false,
+        skipped: true,
+        skipReason: 'bot_menu_or_self_echo',
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        status: 'SKIPPED_DUPLICATE',
+      };
+    }
+
+    const authorRaw = String(msg.author || msg.senderPhone || msg.from || '').trim();
+    if (isPersonalFamilySender(authorRaw, bodyStr, this.contacts)) {
+      if (waMessageId) {
+        this.recordDedup({
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          intakeId: '',
+          intakeType: 'exception',
+          status: 'SKIPPED_DUPLICATE',
+          firstSeenAt: nowIso,
+          lastSeenAt: nowIso,
+          processingState: 'skipped',
+          skipReason: 'personal_family_filtered',
+          isTest: msg.isTest,
+        });
+        await this.flush();
+      }
+      emitIntakeLog({
+        event: 'whatsapp_group_intake',
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        action: 'skipped',
+        intakeType: 'exception',
+        status: 'SKIPPED_DUPLICATE',
+        reason: 'personal_family_filtered',
+        durationMs: Date.now() - startMs,
+      });
+      return {
+        accepted: false,
+        duplicate: false,
+        skipped: true,
+        skipReason: 'personal_family_filtered',
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        status: 'SKIPPED_DUPLICATE',
+      };
+    }
+
+    if (waMessageId) {
+      this.inFlightWaIds.add(waMessageId);
+      this.recordDedup({
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        intakeId: '',
+        intakeType: 'order',
+        status: 'RECEIVED',
+        firstSeenAt: nowIso,
+        lastSeenAt: nowIso,
+        processingState: 'processed',
+        isTest: msg.isTest,
+      });
+    }
+
+    await new Promise<void>((resolve) => {
+      this.queue.push({ msg, enqueuedAtMs: startMs, resolve });
+      emitIntakeLog({
+        event: 'whatsapp_group_intake',
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        action: 'queued',
+        intakeType: 'order',
+        status: 'RECEIVED',
+        reason: 'queued_for_parallel_normalization',
+        durationMs: Date.now() - startMs,
+      });
+      this.pumpQueue();
+      resolve();
+    });
+
+    return {
+      accepted: true,
+      duplicate: false,
+      skipped: false,
+      waMessageId,
+      sourceGroupId,
+      sourceGroupName,
+      status: 'RECEIVED',
+    };
+  }
+
+  private pumpQueue(): void {
+    while (this.activeWorkers < this.concurrency && this.queue.length > 0) {
+      const job = this.queue.shift();
+      if (!job) break;
+      this.activeWorkers += 1;
+      void this.processQueuedMessage(job.msg, job.enqueuedAtMs)
+        .catch((err) => {
+          console.error('[WhatsappGroupOnlineIntake] Unexpected worker error:', err instanceof Error ? err.message : err);
+        })
+        .finally(() => {
+          this.activeWorkers -= 1;
+          if (job.msg.waMessageId) {
+            this.inFlightWaIds.delete(job.msg.waMessageId);
+          }
+          if (this.queue.length > 0) {
+            this.pumpQueue();
+          } else if (this.activeWorkers === 0) {
+            const waiters = this.drainWaiters.splice(0);
+            for (const w of waiters) w();
+          }
+        });
+    }
+  }
+
+  async waitForIdle(): Promise<void> {
+    if (this.queue.length === 0 && this.activeWorkers === 0) return;
+    await new Promise<void>((resolve) => {
+      this.drainWaiters.push(resolve);
+    });
+  }
+
+  private async processQueuedMessage(msg: IncomingWhatsappGroupMessage, startMs: number): Promise<void> {
+    const rawChatId = String(msg.chatId || msg.from || msg.to || '').trim();
+    const matchedGroup = findWatchedOrderGroupServer(rawChatId, msg.groupName || '');
+    if (!matchedGroup) return;
+
+    const sourceGroupId = matchedGroup.id;
+    const sourceGroupName = matchedGroup.name;
+    const waMessageId = String(msg.waMessageId || `wa_gen_${crypto.randomBytes(5).toString('hex')}`).trim();
+    const nowIso = new Date().toISOString();
+    const receivedDate = msg.timestampMs ? new Date(msg.timestampMs) : new Date();
+    const receivedAtIso = receivedDate.toISOString();
+    const receivedAtIl = formatIsraelTimestamp(receivedDate);
+    const bodyStr = String(msg.body || msg.caption || '').trim();
+    const locSummary = formatLocationSummary(msg.location);
+    const authorRaw = String(msg.author || msg.senderPhone || msg.from || '').trim();
+    const senderName = String(msg.senderName || '').trim() || 'שולח קבוצה';
+    const isTest = Boolean(msg.isTest);
+    const gMeta = this.getOrCreateGroupMeta(sourceGroupId);
+
+    try {
+      // Stage 1: Analyze & resolve customer (non-blocking if unknown)
+      const customer = this.resolveCustomer({
+        authorRaw,
+        senderPhone: msg.senderPhone || '',
+        senderName,
+        text: bodyStr,
+      });
+
+      // Stage 2: Normalize products against existing logistics dictionary & catalog
+      const normalized = this.normalizer.normalize({
+        text: [bodyStr, locSummary ? `כתובת: ${locSummary}` : ''].filter(Boolean).join('\n'),
+        senderPhone: msg.senderPhone || extractPhoneFromText(bodyStr) || '',
+        senderName: customer.customerName !== 'לא זוהה' ? customer.customerName : senderName,
+        sourceGroupId,
+        mediaType: msg.hasMedia && !bodyStr ? msg.mediaType || msg.type || 'image' : undefined,
+        address: locSummary || undefined,
+      });
+
+      // Stage 3: Classify intake type
+      const classified = this.classifyMessage({
+        groupId: sourceGroupId,
+        bodyStr,
+        hasMedia: Boolean(msg.hasMedia),
+        hasLoc: Boolean(locSummary),
+        normalizedKind: normalized.kind,
+        normalizedLines: normalized.lines,
+        hasManualReview: Boolean(normalized.hasManualReview),
+      });
+
+      // Stage 4: Compute missing items & exact status
+      const missingItems: string[] = [];
+      if (customer.customerMatchStatus === 'not_found' && classified.intakeType === 'order') {
+        missingItems.push('לקוח לא זוהה במאגר הלקוחות');
+      }
+      if (customer.customerMatchStatus === 'ambiguous') {
+        missingItems.push('נמצאו כמה לקוחות אפשריים — נדרשת הכרעת ראמי');
+      }
+      if (classified.intakeType === 'order' && !normalized.address) {
+        missingItems.push('כתובת אתר חסרה');
+      }
+      if (!bodyStr && msg.hasMedia) {
+        missingItems.push('מדיה בלי טקסט — נדרשת בדיקה ידנית (ללא ניחוש מוצרים)');
+      }
+      for (const line of normalized.lines) {
+        if (line.status === 'MANUAL_REVIEW') {
+          missingItems.push(`פריט לבדיקה ידנית: "${line.raw_match}"${line.reviewReason ? ` (${line.reviewReason})` : ''}`);
+        }
+      }
+      if (normalized.needsApproval && normalized.approvalReason) {
+        missingItems.push(normalized.approvalReason);
+      }
+
+      let intakeStatus: GroupIntakeProcessingStatus = 'READY_FOR_RAMI';
+      if (classified.isCommercialHandoff || customer.isManagement) {
+        intakeStatus = 'HANDOFF';
+      } else if (
+        classified.intakeType === 'exception' ||
+        classified.intakeType === 'delivery_share' ||
+        missingItems.length > 0 ||
+        normalized.hasManualReview
+      ) {
+        intakeStatus = 'MANUAL_REVIEW';
+      }
+
+      const fullRawText = bodyStr || (msg.hasMedia ? `[מדיה: ${msg.mediaType || msg.type || 'file'}]` : locSummary);
+      const safeCustomerPhone = msg.senderPhone || extractPhoneFromText(bodyStr) || authorRaw;
+
+      // Stage 5: Persist OrderMonitor or Inquiry (NEVER swallow errors!)
+      let intakeId = '';
+      let linkedMonitorId: string | undefined;
+      let linkedInquiryId: string | undefined;
+
+      if (classified.intakeType === 'order') {
+        const monitorStatus: OrderMonitorRecord['status'] =
+          customer.customerMatchStatus === 'not_found' && normalized.blockedUnknownCustomer
+            ? 'blocked_unknown_customer'
+            : intakeStatus === 'READY_FOR_RAMI'
+              ? 'pending_rami_approval'
+              : 'needs_approval';
+
+        let monitor: OrderMonitorRecord;
+        try {
+          monitor = await this.monitors.upsertMonitor({
+            status: monitorStatus,
+            kind: 'order',
+            customerPhone: safeCustomerPhone,
+            customerName: customer.customerName,
+            contactPhoneMasked: customer.contactPhoneMasked,
+            customerNo: customer.customerNo,
+            companyName: customer.companyName,
+            customerMatchStatus: customer.customerMatchStatus,
+            customerMatchSource: customer.customerMatchSource,
+            candidateCustomers: customer.candidateCustomers,
+            chatId: sourceGroupId,
+            sourceGroupId,
+            sourceGroupName,
+            sourceChannel: 'whatsapp_group',
+            waMessageId,
+            sourceMessageId: waMessageId,
+            senderName,
+            receivedAt: receivedAtIso,
+            intakeType: 'order',
+            intakeStatus,
+            missingItems,
+            isTest,
+            rawRequestText: fullRawText.slice(0, 4000),
+            normalizedLines: normalized.lines,
+            unrecognizedItems: normalized.unrecognizedItems,
+            depositsSummary: normalized.depositsSummary,
+            address: normalized.address,
+            unloadingType: normalized.unloadingType,
+            requestedTime: normalized.requestedTime,
+            orderAction: normalized.orderAction,
+            delegatedBy: normalized.delegatedBy,
+            accountNote: normalized.accountNote,
+            needsApproval: intakeStatus !== 'READY_FOR_RAMI',
+            approvalReason: missingItems.join(' | ') || undefined,
+          });
+        } catch (monErr) {
+          const errMsg = monErr instanceof Error ? monErr.message : String(monErr);
+          this.pushException({
+            kind: 'monitor_creation_failed',
+            sourceGroupId,
+            sourceGroupName,
+            waMessageId,
+            reason: `כשל ביצירת הזמנה מנוטרת: ${errMsg}`,
+            isTest,
+          });
+          throw monErr;
+        }
+        intakeId = monitor.id;
+        linkedMonitorId = monitor.id;
+      } else {
+        const inquiry = await this.monitors.createInquiry({
+          phoneKey: safeCustomerPhone || `grp_${sourceGroupId.replace(/\D/g, '').slice(-10)}`,
+          displayName: customer.customerName || senderName,
+          reason:
+            classified.intakeType === 'delivery_share'
+              ? 'delivery_share'
+              : classified.isCommercialHandoff
+                ? 'commercial_handoff'
+                : 'group_inquiry',
+          summary: redactTextForBridge(fullRawText).slice(0, 1400),
+          privateForRami: false,
+          sourceGroupId,
+          sourceGroupName,
+          sourceChannel: 'whatsapp_group',
+          waMessageId,
+          senderName,
+          intakeType: classified.intakeType,
+          intakeStatus,
+          customerMatchStatus: customer.customerMatchStatus,
+          isTest,
+        });
+        intakeId = inquiry.id;
+        linkedInquiryId = inquiry.id;
+      }
+
+      // Stage 6: Create single structured Hebrew task for Rami (deduplicated by waMessageId)
+      const taskTitlePrefix =
+        classified.intakeType === 'order'
+          ? 'הזמנה'
+          : classified.intakeType === 'inquiry'
+            ? 'פנייה'
+            : classified.intakeType === 'delivery_share'
+              ? 'תעודה/שיתוף'
+              : 'חריג';
+      const taskDescription = this.buildHebrewTaskDescription({
+        groupName: sourceGroupName,
+        waMessageId,
+        customer,
+        senderName,
+        receivedAtIl,
+        address: normalized.address,
+        intakeType: classified.intakeType,
+        intakeStatus,
+        lines: normalized.lines,
+        transportSummary: normalized.transportSummary,
+        unloadingType: normalized.unloadingType,
+        missingItems,
+        rawText: fullRawText,
+      });
+
+      const task = await this.tasks.create({
+        kind: 'work',
+        title: `קליטה מקבוצת ${sourceGroupName} [${taskTitlePrefix}] · ${customer.customerName || senderName}${intakeStatus === 'MANUAL_REVIEW' ? ' (בדיקה ידנית)' : ''}${isTest ? ' [TEST]' : ''}`,
+        description: taskDescription,
+        dueDate: receivedAtIso.slice(0, 10),
+        dueTime: receivedAtIl.slice(-5),
+        place: normalized.address || sourceGroupName,
+        sourceGroupId,
+        sourceGroupName,
+        waMessageId,
+        linkedMonitorId,
+        linkedInquiryId,
+        intakeStatus,
+        isTest,
+      });
+
+      if (linkedMonitorId) {
+        await this.monitors.attachMonitorTaskId(linkedMonitorId, task.id);
+      } else if (linkedInquiryId) {
+        await this.monitors.attachInquiryTaskId(linkedInquiryId, task.id);
+      }
+
+      if (intakeStatus === 'MANUAL_REVIEW' || classified.intakeType === 'exception') {
+        this.pushException({
+          kind: 'manual_review',
+          sourceGroupId,
+          sourceGroupName,
+          waMessageId,
+          reason: missingItems[0] || classified.reason,
+          isTest,
+        });
+      }
+
+      this.recordDedup({
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        intakeId,
+        intakeType: classified.intakeType,
+        status: intakeStatus,
+        firstSeenAt: this.dedup.get(waMessageId)?.firstSeenAt || nowIso,
+        lastSeenAt: nowIso,
+        processingState: 'processed',
+        isTest,
+      });
+
+      gMeta.lastSuccessfulIntakeAt = nowIso;
+      gMeta.lastError = null;
+      await this.flush();
+
+      emitIntakeLog({
+        event: 'whatsapp_group_intake',
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        action: 'processed',
+        intakeType: classified.intakeType,
+        status: intakeStatus,
+        reason: classified.reason,
+        durationMs: Date.now() - startMs,
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.recordDedup({
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        intakeId: '',
+        intakeType: 'exception',
+        status: 'FAILED',
+        firstSeenAt: this.dedup.get(waMessageId)?.firstSeenAt || nowIso,
+        lastSeenAt: nowIso,
+        processingState: 'failed',
+        skipReason: redactTextForBridge(errMsg).slice(0, 200),
+        isTest,
+      });
+      gMeta.lastError = redactTextForBridge(errMsg).slice(0, 240);
+      this.pushException({
+        kind: 'processing_failed',
+        sourceGroupId,
+        sourceGroupName,
+        waMessageId,
+        reason: errMsg,
+        isTest,
+      });
+      await this.flush();
+      emitIntakeLog({
+        event: 'whatsapp_group_intake',
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        action: 'failed',
+        intakeType: 'exception',
+        status: 'FAILED',
+        reason: errMsg,
+        durationMs: Date.now() - startMs,
+      });
+    }
+  }
+
+  /**
+   * Single-flight backfill executed after WhatsApp `ready` or reconnect (or manual "בדוק קבוצות עכשיו").
+   * Verifies group membership, fetches recent messages, and queues unseen message IDs only.
+   */
+  async runBackfill(options: {
+    limit?: number;
+    sinceMs?: number;
+    reason?: string;
+  } = {}): Promise<{ started: boolean; alreadyRunning: boolean; snapshot: GroupIntakeStatusSnapshot; queuedCount: number }> {
+    await this.init();
+    if (this.backfillInProgress) {
+      return {
+        started: false,
+        alreadyRunning: true,
+        snapshot: this.getStatusSnapshot(),
+        queuedCount: 0,
+      };
+    }
+
+    this.backfillInProgress = true;
+    const nowIso = new Date().toISOString();
+    const limit = Math.min(100, Math.max(1, options.limit ?? BACKFILL_DEFAULT_LIMIT));
+    const sinceMs = options.sinceMs ?? Date.now() - BACKFILL_LOOKBACK_MS;
+    let queuedCount = 0;
+
+    try {
+      const bridgeConnected = Boolean(this.bridge.getStatus().connected);
+      if (!bridgeConnected || !this.bridge.listGroupIds || !this.bridge.fetchGroupMessages) {
+        for (const grp of WATCHED_ORDER_GROUPS_SERVER) {
+          const gMeta = this.getOrCreateGroupMeta(grp.id);
+          gMeta.lastCheckedAt = nowIso;
+          if (!bridgeConnected) {
+            gMeta.membership = 'unknown';
+            gMeta.lastBackfillStatus = 'unknown';
+            gMeta.lastError = 'whatsapp_not_connected';
+          }
+        }
+        this.lastBackfillAt = nowIso;
+        await this.flush();
+        return {
+          started: true,
+          alreadyRunning: false,
+          snapshot: this.getStatusSnapshot(),
+          queuedCount: 0,
+        };
+      }
+
+      const memberIds = new Set(await this.bridge.listGroupIds());
+
+      for (const grp of WATCHED_ORDER_GROUPS_SERVER) {
+        const gMeta = this.getOrCreateGroupMeta(grp.id);
+        gMeta.lastCheckedAt = nowIso;
+
+        if (!memberIds.has(grp.id)) {
+          gMeta.membership = 'not_member';
+          gMeta.lastBackfillStatus = 'not_member';
+          gMeta.lastError = 'החשבון המחובר אינו חבר בקבוצה או שהקבוצה לא נמצאה';
+          this.pushException({
+            kind: 'group_not_member',
+            sourceGroupId: grp.id,
+            sourceGroupName: grp.name,
+            reason: `הקבוצה "${grp.name}" לא נמצאה בחשבון המחובר (${options.reason || 'backfill'})`,
+          });
+          emitIntakeLog({
+            event: 'whatsapp_group_intake',
+            waMessageId: '',
+            sourceGroupId: grp.id,
+            sourceGroupName: grp.name,
+            action: 'failed',
+            intakeType: 'exception',
+            status: 'FAILED',
+            reason: 'group_not_member',
+            durationMs: 0,
+          });
+          continue;
+        }
+
+        gMeta.membership = 'member';
+        try {
+          const msgs = await this.bridge.fetchGroupMessages(grp.id, { limit, sinceMs });
+          for (const rawMsg of msgs) {
+            const enq = await this.enqueueMessage({
+              ...rawMsg,
+              chatId: grp.id,
+              groupName: rawMsg.groupName || grp.name,
+            });
+            if (enq.accepted) queuedCount += 1;
+          }
+          gMeta.lastBackfillStatus = 'ok';
+          gMeta.lastError = null;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          gMeta.lastBackfillStatus = 'backfill_failed';
+          gMeta.lastError = redactTextForBridge(errMsg).slice(0, 240);
+          this.pushException({
+            kind: 'backfill_failed',
+            sourceGroupId: grp.id,
+            sourceGroupName: grp.name,
+            reason: `כשל בהשלמת היסטוריה לקבוצה "${grp.name}": ${errMsg}`,
+          });
+          emitIntakeLog({
+            event: 'whatsapp_group_intake',
+            waMessageId: '',
+            sourceGroupId: grp.id,
+            sourceGroupName: grp.name,
+            action: 'failed',
+            intakeType: 'exception',
+            status: 'FAILED',
+            reason: `backfill_failed: ${errMsg}`,
+            durationMs: 0,
+          });
+        }
+      }
+
+      this.lastBackfillAt = nowIso;
+      await this.flush();
+      await this.waitForIdle();
+      return {
+        started: true,
+        alreadyRunning: false,
+        snapshot: this.getStatusSnapshot(),
+        queuedCount,
+      };
+    } finally {
+      this.backfillInProgress = false;
+    }
+  }
+
+  /**
+   * Prevents known Puppeteer navigation crashes from crashing the whole server.
+   * Marks WhatsApp disconnected, records visible diagnostic exception, and schedules a single controlled reconnect.
+   */
+  async handleClientError(err: unknown, options: { reconnectDelayMs?: number } = {}): Promise<{
+    handled: boolean;
+    isNavigationError: boolean;
+    reconnectScheduled: boolean;
+  }> {
+    await this.init();
+    const errMsg = err instanceof Error ? err.message : String(err || 'unknown_client_error');
+    const isNav = isPuppeteerNavigationError(err);
+    const safeMsg = redactTextForBridge(errMsg).slice(0, 300);
+    this.lastClientError = safeMsg;
+
+    if (isNav) {
+      this.bridge.setConnected?.(false, safeMsg);
+      this.pushException({
+        kind: 'puppeteer_navigation_error',
+        sourceGroupId: '',
+        sourceGroupName: 'whatsapp-web.js',
+        reason: `שגיאת ניווט Puppeteer (התהליך לא הופל): ${safeMsg}`,
+      });
+      await this.flush();
+      emitIntakeLog({
+        event: 'whatsapp_group_intake',
+        waMessageId: '',
+        sourceGroupId: '',
+        sourceGroupName: 'whatsapp-web.js',
+        action: 'failed',
+        intakeType: 'exception',
+        status: 'FAILED',
+        reason: 'puppeteer_navigation_error_caught',
+        durationMs: 0,
+      });
+
+      const scheduled = this.scheduleControlledReconnect(options.reconnectDelayMs ?? 1500);
+      return { handled: true, isNavigationError: true, reconnectScheduled: scheduled };
+    }
+
+    this.pushException({
+      kind: 'processing_failed',
+      sourceGroupId: '',
+      sourceGroupName: 'whatsapp-web.js',
+      reason: `שגיאת לקוח WhatsApp: ${safeMsg}`,
+    });
+    await this.flush();
+    return { handled: false, isNavigationError: false, reconnectScheduled: false };
+  }
+
+  private scheduleControlledReconnect(delayMs: number): boolean {
+    if (!this.bridge.reconnect) return false;
+    if (this.reconnectTimer || this.reconnectInProgress) return false;
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.reconnectInProgress) return;
+      this.reconnectInProgress = true;
+      this.reconnectAttempts += 1;
+      this.lastReconnectAt = new Date().toISOString();
+
+      void this.bridge
+        .reconnect!()
+        .then(async (res) => {
+          if (res.ok) {
+            await this.runBackfill({ reason: 'after_controlled_reconnect' });
+          } else {
+            this.lastClientError = redactTextForBridge(res.error || 'reconnect_failed');
+          }
+          await this.flush();
+        })
+        .catch(async (recErr) => {
+          this.lastClientError = redactTextForBridge(recErr instanceof Error ? recErr.message : String(recErr));
+          await this.flush();
+        })
+        .finally(() => {
+          this.reconnectInProgress = false;
+        });
+    }, Math.max(25, delayMs));
+    return true;
+  }
+
+  getExceptions(limit = 50): GroupIntakeException[] {
+    return this.exceptions.slice(0, Math.min(200, Math.max(1, limit)));
+  }
+
+  getStatusSnapshot(): GroupIntakeStatusSnapshot {
+    const monitors = this.monitors.listMonitors(500);
+    const inquiries = this.monitors.listInquiries(false);
+
+    const groups: GroupRuntimeStatus[] = WATCHED_ORDER_GROUPS_SERVER.map((grp) => {
+      const meta = this.groupMeta.get(grp.id);
+      const grpMonitors = monitors.filter((m) => m.sourceGroupId === grp.id);
+      const grpInquiries = inquiries.filter((i) => i.sourceGroupId === grp.id);
+
+      const realOrders = grpMonitors.filter((m) => !m.isTest && (m.intakeType === 'order' || !m.intakeType)).length;
+      const realInquiries = grpInquiries.filter((i) => !i.isTest && (i.intakeType === 'inquiry' || !i.intakeType)).length;
+      const realDeliveryShares = grpInquiries.filter((i) => !i.isTest && i.intakeType === 'delivery_share').length;
+      const realExceptions =
+        grpMonitors.filter((m) => !m.isTest && m.intakeStatus === 'MANUAL_REVIEW').length +
+        grpInquiries.filter((i) => !i.isTest && (i.intakeType === 'exception' || i.intakeStatus === 'MANUAL_REVIEW')).length +
+        this.exceptions.filter((e) => !e.isTest && e.sourceGroupId === grp.id && (e.kind === 'backfill_failed' || e.kind === 'group_not_member' || e.kind === 'processing_failed')).length;
+      const testRecordsCount =
+        grpMonitors.filter((m) => Boolean(m.isTest)).length +
+        grpInquiries.filter((i) => Boolean(i.isTest)).length;
+
+      return {
+        id: grp.id,
+        name: grp.name,
+        isOrderGroup: grp.isOrderGroup,
+        classification: grp.classification,
+        membership: meta?.membership || 'unknown',
+        lastCheckedAt: meta?.lastCheckedAt || null,
+        lastMessageSeenAt: meta?.lastMessageSeenAt || null,
+        lastSuccessfulIntakeAt: meta?.lastSuccessfulIntakeAt || null,
+        ordersCount: realOrders,
+        inquiriesCount: realInquiries,
+        deliverySharesCount: realDeliveryShares,
+        exceptionsCount: realExceptions,
+        testRecordsCount,
+        lastBackfillStatus: meta?.lastBackfillStatus || 'unknown',
+        lastError: meta?.lastError || null,
+      };
+    });
+
+    const totals = groups.reduce(
+      (acc, g) => {
+        acc.realOrders += g.ordersCount;
+        acc.realInquiries += g.inquiriesCount;
+        acc.realDeliveryShares += g.deliverySharesCount;
+        acc.realExceptions += g.exceptionsCount;
+        acc.testRecords += g.testRecordsCount;
+        if (g.membership === 'member') acc.memberGroups += 1;
+        else if (g.membership === 'not_member') acc.notMemberGroups += 1;
+        else acc.unknownGroups += 1;
+        return acc;
+      },
+      {
+        realOrders: 0,
+        realInquiries: 0,
+        realDeliveryShares: 0,
+        realExceptions: 0,
+        testRecords: 0,
+        memberGroups: 0,
+        notMemberGroups: 0,
+        unknownGroups: 0,
+      },
+    );
+
+    return {
+      checkedAt: new Date().toISOString(),
+      whatsappConnected: Boolean(this.bridge.getStatus().connected),
+      backfillInProgress: this.backfillInProgress,
+      lastBackfillAt: this.lastBackfillAt,
+      queuePending: this.queue.length,
+      queueActive: this.activeWorkers,
+      dedupCount: this.dedup.size,
+      reconnectAttempts: this.reconnectAttempts,
+      lastReconnectAt: this.lastReconnectAt,
+      lastClientError: this.lastClientError,
+      totals,
+      groups,
+      exceptions: this.exceptions.slice(0, 50),
+    };
+  }
+
+  close(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  async flush(): Promise<void> {
+    const dedupObj: Record<string, GroupIntakeDedupEntry> = {};
+    for (const [k, v] of this.dedup.entries()) {
+      dedupObj[k] = v;
+    }
+    const metaObj: PersistedGroupState['groupMeta'] = {};
+    for (const [k, v] of this.groupMeta.entries()) {
+      metaObj[k] = v;
+    }
+    await writeJsonAtomic(this.filePath, {
+      version: 1,
+      dedup: dedupObj,
+      groupMeta: metaObj,
+      exceptions: this.exceptions.slice(0, MAX_EXCEPTIONS),
+      lastBackfillAt: this.lastBackfillAt,
+      reconnectAttempts: this.reconnectAttempts,
+      lastReconnectAt: this.lastReconnectAt,
+      lastClientError: this.lastClientError,
+    } satisfies PersistedGroupState);
+  }
+}

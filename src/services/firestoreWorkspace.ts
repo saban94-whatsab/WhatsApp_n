@@ -30,6 +30,7 @@ import {
   CalendarEventStatus,
   ContactMemoryTurn,
   ContextScope,
+  GroupIntakeRuntimeSnapshot,
   InquiryCategory,
   InquiryStatus,
   NoaInquiryDoc,
@@ -2485,6 +2486,76 @@ export async function reconcileJulieOnLocalBridge(
     return res.ok;
   } catch {
     return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function fetchGroupIntakeStatus(
+  bridgeUrl: string | undefined,
+): Promise<GroupIntakeRuntimeSnapshot | null> {
+  const trimmed = resolveLocalBridgeUrl(bridgeUrl);
+  if (!trimmed || isHttpsPageTargetingHttpLocal(trimmed)) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${trimmed}/api/group-intake/status`, {
+      method: 'GET',
+      headers: buildBridgeHeaders(trimmed, false),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as GroupIntakeRuntimeSnapshot & {ok?: boolean};
+    if (!data || !Array.isArray(data.groups)) return null;
+    return data;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function triggerGroupIntakeCheckNow(
+  bridgeUrl: string | undefined,
+  limitCount = 50,
+): Promise<{
+  ok: boolean;
+  skipped?: boolean;
+  alreadyRunning?: boolean;
+  queuedCount?: number;
+  reason?: string;
+  error?: string;
+  scannedMessages?: number;
+  enqueued?: number;
+  snapshot?: GroupIntakeRuntimeSnapshot;
+} | null> {
+  const trimmed = resolveLocalBridgeUrl(bridgeUrl);
+  if (!trimmed || isHttpsPageTargetingHttpLocal(trimmed)) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(`${trimmed}/api/group-intake/check-now`, {
+      method: 'POST',
+      headers: buildBridgeHeaders(trimmed, true),
+      body: JSON.stringify({limit: limitCount}),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as {
+      ok: boolean;
+      skipped?: boolean;
+      alreadyRunning?: boolean;
+      queuedCount?: number;
+      reason?: string;
+      error?: string;
+      scannedMessages?: number;
+      enqueued?: number;
+      snapshot?: GroupIntakeRuntimeSnapshot;
+    };
+  } catch {
+    return null;
   } finally {
     clearTimeout(timeout);
   }

@@ -207,6 +207,8 @@ export interface OrderMonitorDoc {
   contactName: string;
   sourceGroupId?: string;
   sourceGroupName?: string;
+  waMessageId?: string;
+  isTest?: boolean;
   intakeType?: IntakeClassification;
   intakeTypeReason?: string;
   exceptionType: OrderExceptionType;
@@ -230,6 +232,42 @@ export interface OrderMonitorDoc {
   createdAtMs: number;
   updatedAtMs: number;
   source?: 'firestore' | 'bridge';
+}
+
+export interface GroupRuntimeStatusDoc {
+  id: string;
+  name: string;
+  membership: 'member' | 'not_member' | 'unknown';
+  lastCheckedAt: string | null;
+  lastMessageSeenAt: string | null;
+  lastSuccessfulIntakeAt: string | null;
+  ordersCount: number;
+  inquiriesCount: number;
+  deliverySharesCount: number;
+  exceptionsCount: number;
+  testRecordsCount: number;
+  lastBackfillStatus: 'ok' | 'backfill_failed' | 'not_member' | 'unknown';
+  lastError: string | null;
+}
+
+export interface GroupIntakeRuntimeSnapshot {
+  checkedAt: string;
+  whatsappConnected: boolean;
+  backfillInProgress: boolean;
+  lastBackfillAt: string | null;
+  dedupCount: number;
+  reconnectAttempts: number;
+  lastReconnectAt: string | null;
+  lastClientError: string | null;
+  groups: GroupRuntimeStatusDoc[];
+  exceptions?: Array<{
+    id: string;
+    kind: string;
+    sourceGroupId: string;
+    sourceGroupName: string;
+    reason: string;
+    createdAt: string;
+  }>;
 }
 
 export interface BridgeLiveSnapshot {

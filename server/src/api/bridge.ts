@@ -38,7 +38,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       approvalChannel: maskPhoneForAudit(CONTROL_SUPERVISOR_KNOWLEDGE.approvalChannel),
     },
     ruleText: CONTROL_SUPERVISOR_RULE_TEXT.replace('+972508861080', maskPhoneForAudit('+972508861080')),
-    orderGroups: KNOWN_ORDER_GROUPS,
+    orderGroups: deepSanitizeForBridge(KNOWN_ORDER_GROUPS),
   });
 
   const buildFilteredSnapshot = () => {
@@ -52,6 +52,8 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       (m) =>
         m.status === 'blocked_unknown_customer' ||
         m.status === 'needs_approval' ||
+        m.intakeStatus === 'MANUAL_REVIEW' ||
+        m.intakeStatus === 'FAILED' ||
         m.needsApproval === true ||
         (Array.isArray(m.unrecognizedItems) && m.unrecognizedItems.length > 0),
     );
@@ -91,6 +93,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
 
   router.get('/bridge/v1/health', (_req, res) => {
     const snapshot = buildFilteredSnapshot();
+    const groupStatus = engine.groupIntake.getStatusSnapshot();
     const payload = {
       ok: true,
       service: 'noa-ai-muse-control-bridge',
@@ -100,6 +103,13 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       whatsappConnected: snapshot.whatsappConnected,
       commandMode: snapshot.commandMode,
       timestamp: new Date().toISOString(),
+      groupIntake: {
+        backfillInProgress: groupStatus.backfillInProgress,
+        lastBackfillAt: groupStatus.lastBackfillAt,
+        dedupCount: groupStatus.dedupCount,
+        reconnectAttempts: groupStatus.reconnectAttempts,
+        totals: groupStatus.totals,
+      },
       ...buildSanitizedSupervisorMeta(),
       counts: snapshot.counts,
     };
@@ -110,18 +120,35 @@ export function createBridgeRouter(engine: NoaEngine): Router {
     });
   });
 
+  router.get('/bridge/v1/group-intake-status', (_req, res) => {
+    const status = deepSanitizeForBridge(engine.groupIntake.getStatusSnapshot()) as Record<string, unknown>;
+    const payload = {
+      ok: true,
+      readOnly: true,
+      ...status,
+    };
+    res.json({
+      ...payload,
+      personalDataFiltered: verifyPrivacyClean(payload),
+    });
+  });
+
   router.get('/bridge/v1/snapshot', (_req, res) => {
     res.json(buildFilteredSnapshot());
   });
 
   router.get('/bridge/v1/exceptions', (_req, res) => {
     const snapshot = buildFilteredSnapshot();
+    const intakeExceptions = deepSanitizeForBridge(engine.groupIntake.getExceptions(100));
+    const excList = Array.isArray(intakeExceptions) ? intakeExceptions : [];
     const payload = {
       ok: true,
       readOnly: true,
       personalDataFiltered: snapshot.personalDataFiltered,
       count: snapshot.exceptions.length,
+      intakeExceptionsCount: excList.length,
       exceptions: snapshot.exceptions,
+      intakeExceptions: excList,
       openBusinessInquiries: snapshot.inquiries.filter((i) => i.status === 'open'),
     };
     res.json({ ...payload, personalDataFiltered: verifyPrivacyClean(payload) });
@@ -198,7 +225,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
         activeWorkTasks: snapshot.counts.workTasks,
         correctionsByStatus: snapshot.counts.correctionsByStatus,
       },
-      orderGroups: KNOWN_ORDER_GROUPS,
+      orderGroups: deepSanitizeForBridge(KNOWN_ORDER_GROUPS),
     };
     res.json({ ...payload, personalDataFiltered: verifyPrivacyClean(payload) });
   });

@@ -31,8 +31,15 @@ export class TaskStore {
     return this.tasks.find((t) => t.id === id) || null;
   }
 
+  findByWaMessageId(waMessageId: string): NoaTask | null {
+    const id = String(waMessageId || '').trim();
+    if (!id) return null;
+    return this.tasks.find((t) => t.waMessageId === id) || null;
+  }
+
   async create(input: {
     title: string;
+    description?: string;
     kind?: 'work' | 'private';
     dueDate?: string;
     dow?: number | null;
@@ -40,8 +47,19 @@ export class TaskStore {
     place?: string;
     notify?: boolean;
     children?: string[];
+    sourceGroupId?: string;
+    sourceGroupName?: string;
+    waMessageId?: string;
+    linkedMonitorId?: string;
+    linkedInquiryId?: string;
+    intakeStatus?: NoaTask['intakeStatus'];
+    isTest?: boolean;
   }): Promise<NoaTask> {
     await this.init();
+    if (input.waMessageId) {
+      const existing = this.findByWaMessageId(input.waMessageId);
+      if (existing) return existing;
+    }
     const title = String(input.title || '').trim().slice(0, 240);
     if (!title) {
       throw new Error('Task title is required');
@@ -52,6 +70,7 @@ export class TaskStore {
       status: 'active',
       kind: input.kind === 'private' ? 'private' : 'work',
       title,
+      ...(input.description ? { description: String(input.description).slice(0, 4000) } : {}),
       dueDate: String(input.dueDate || '').slice(0, 32),
       dow: typeof input.dow === 'number' && input.dow >= 0 && input.dow <= 6 ? input.dow : null,
       dueTime: String(input.dueTime || '').slice(0, 16),
@@ -60,6 +79,13 @@ export class TaskStore {
       children: Array.isArray(input.children)
         ? input.children.map((c) => String(c || '').trim().slice(0, 60)).filter(Boolean).slice(0, 10)
         : [],
+      ...(input.sourceGroupId ? { sourceGroupId: input.sourceGroupId } : {}),
+      ...(input.sourceGroupName ? { sourceGroupName: input.sourceGroupName } : {}),
+      ...(input.waMessageId ? { waMessageId: input.waMessageId } : {}),
+      ...(input.linkedMonitorId ? { linkedMonitorId: input.linkedMonitorId } : {}),
+      ...(input.linkedInquiryId ? { linkedInquiryId: input.linkedInquiryId } : {}),
+      ...(input.intakeStatus ? { intakeStatus: input.intakeStatus } : {}),
+      ...(input.isTest !== undefined ? { isTest: Boolean(input.isTest) } : {}),
       lastRunAt: '',
       createdAt: now,
       updatedAt: now,

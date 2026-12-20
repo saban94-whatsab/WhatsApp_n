@@ -23,7 +23,11 @@ import {
   WatchedOrderGroup,
   findWatchedOrderGroup,
 } from '../data/watchedOrderGroups';
-import {formatDisplayPhone} from '../services/firestoreWorkspace';
+import {
+  fetchGroupIntakeStatus,
+  formatDisplayPhone,
+  triggerGroupIntakeCheckNow,
+} from '../services/firestoreWorkspace';
 import {getLiveSabanCatalog, CatalogProductEntry} from '../services/noaSimulatorEngine';
 import {
   classifyOrderOrInquiry,
@@ -32,13 +36,19 @@ import {
   getOrderMonitorStatusLabel,
   parseAndCrossReferenceOrderLines,
 } from '../services/orderMonitoringService';
-import {OrderMonitorDoc, WhatsappContactMemory} from '../types/noaWorkspace';
+import {
+  GroupIntakeRuntimeSnapshot,
+  GroupRuntimeStatusDoc,
+  OrderMonitorDoc,
+  WhatsappContactMemory,
+} from '../types/noaWorkspace';
 import {OrderMonitorIngestInput} from './OrderMonitoringPanel';
 
 interface GroupOrdersIntakeViewProps {
   orderMonitors: OrderMonitorDoc[];
   contacts?: WhatsappContactMemory[];
   bridgeReachable?: boolean;
+  bridgeUrl?: string;
   onIngestOrderMonitor: (input: OrderMonitorIngestInput) => Promise<OrderMonitorDoc | null>;
   onApproveOrderMonitor: (monitor: OrderMonitorDoc) => Promise<void>;
   onMatchUnrecognizedItem: (
@@ -75,6 +85,7 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
   orderMonitors,
   contacts = [],
   bridgeReachable = false,
+  bridgeUrl,
   onIngestOrderMonitor,
   onApproveOrderMonitor,
   onMatchUnrecognizedItem,
@@ -88,6 +99,7 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
   const [composerGroupId, setComposerGroupId] = useState<string>(WATCHED_ORDER_GROUPS[4].id);
   const [subFilter, setSubFilter] = useState<RecordSubFilter>('all');
   const [searchTerm, setSearchTerm] = useState('');
+  const [showTests, setShowTests] = useState(false);
 
   const [rawPhone, setRawPhone] = useState('');
   const [customerName, setCustomerName] = useState('');
@@ -99,6 +111,8 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [busyMonitorId, setBusyMonitorId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ok: boolean; text: string} | null>(null);
+  const [runtimeSnapshot, setRuntimeSnapshot] = useState<GroupIntakeRuntimeSnapshot | null>(null);
+  const [checkingNow, setCheckingNow] = useState(false);
 
   const [comaxInputs, setComaxInputs] = useState<Record<string, string>>({});
   const [matchingItemId, setMatchingItemId] = useState<string | null>(null);
@@ -118,6 +132,58 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!bridgeReachable || !bridgeUrl) {
+      setRuntimeSnapshot(null);
+      return;
+    }
+    let active = true;
+    const loadStatus = () => {
+      void fetchGroupIntakeStatus(bridgeUrl).then((snap) => {
+        if (active && snap) setRuntimeSnapshot(snap);
+      });
+    };
+    loadStatus();
+    const timer = setInterval(loadStatus, 30_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [bridgeReachable, bridgeUrl]);
+
+  const handleCheckGroupsNow = async () => {
+    if (checkingNow) return;
+    setCheckingNow(true);
+    setFeedback(null);
+    try {
+      const res = await triggerGroupIntakeCheckNow(bridgeUrl, 50);
+      if (res?.ok) {
+        if (res.snapshot) setRuntimeSnapshot(res.snapshot);
+        setFeedback({
+          ok: true,
+          text: res.alreadyRunning
+            ? 'בדיקת השלמה כבר רצה ברקע בשרת.'
+            : `בדיקת קבוצות הושלמה · הודעות חדשות שנקלטו להשלמה: ${res.queuedCount ?? res.enqueued ?? 0}`,
+        });
+      } else {
+        setFeedback({
+          ok: false,
+          text: res?.error || 'לא ניתן לבצע בדיקת קבוצות מול השרת המקומי.',
+        });
+      }
+    } finally {
+      setCheckingNow(false);
+    }
+  };
+
+  const runtimeByGroupId = useMemo(() => {
+    const map = new Map<string, GroupRuntimeStatusDoc>();
+    for (const g of runtimeSnapshot?.groups || []) {
+      map.set(g.id, g);
+    }
+    return map;
+  }, [runtimeSnapshot]);
 
   // Keep composer target group synced when selecting a specific group tab
   useEffect(() => {
@@ -141,29 +207,42 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
     [composerGroupId],
   );
 
-  // Scope monitors: all items belonging to any watched group (plus unmatched legacy monitors when 'all')
+  // Scope monitors: all items belonging to any watched group (excluding tests from real business counts!)
   const groupMonitors = useMemo(() => {
     return orderMonitors.filter((m) => Boolean(resolveMonitorGroup(m)) || Boolean(m.sourceGroupId));
   }, [orderMonitors]);
 
+  const realGroupMonitorsCount = useMemo(() => {
+    return groupMonitors.filter((m) => !m.isTest && m.sourceChannel !== 'simulator').length;
+  }, [groupMonitors]);
+
+  const testGroupMonitorsCount = useMemo(() => {
+    return groupMonitors.filter((m) => Boolean(m.isTest) || m.sourceChannel === 'simulator').length;
+  }, [groupMonitors]);
+
   const countsByGroupId = useMemo(() => {
     const map = new Map<
       string,
-      {total: number; orders: number; inquiries: number; pending: number}
+      {total: number; orders: number; inquiries: number; pending: number; tests: number; exceptions: number}
     >();
     for (const g of WATCHED_ORDER_GROUPS) {
-      map.set(g.id, {total: 0, orders: 0, inquiries: 0, pending: 0});
+      map.set(g.id, {total: 0, orders: 0, inquiries: 0, pending: 0, tests: 0, exceptions: 0});
     }
     for (const m of orderMonitors) {
       const grp = resolveMonitorGroup(m);
       if (!grp) continue;
       const bucket = map.get(grp.id);
       if (!bucket) continue;
+      if (m.isTest || m.sourceChannel === 'simulator') {
+        bucket.tests += 1;
+        continue;
+      }
       bucket.total += 1;
       const t = resolveMonitorIntakeType(m);
       if (t === 'order') bucket.orders += 1;
       else bucket.inquiries += 1;
       if (m.status === 'pending_rami_approval') bucket.pending += 1;
+      if (m.unrecognizedItems.length > 0) bucket.exceptions += 1;
     }
     return map;
   }, [orderMonitors]);
@@ -202,6 +281,8 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
         : orderMonitors.filter((m) => resolveMonitorGroup(m)?.id === selectedGroupTab);
 
     return base.filter((m) => {
+      const isTestRec = Boolean(m.isTest) || m.sourceChannel === 'simulator';
+      if (!showTests && isTestRec) return false;
       const iType = resolveMonitorIntakeType(m);
       if (subFilter === 'order' && iType !== 'order') return false;
       if (subFilter === 'inquiry' && iType !== 'inquiry') return false;
@@ -230,7 +311,7 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
       }
       return true;
     });
-  }, [orderMonitors, groupMonitors, selectedGroupTab, subFilter, searchTerm]);
+  }, [orderMonitors, groupMonitors, selectedGroupTab, subFilter, searchTerm, showTests]);
 
   const activeScopeStats = useMemo(() => {
     const pool =
@@ -387,16 +468,26 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium whitespace-nowrap ${
-                bridgeReachable
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                  : 'border-amber-200 bg-amber-50 text-amber-800'
-              }`}
+            <button
+              type="button"
+              disabled={!bridgeReachable || checkingNow}
+              onClick={() => void handleCheckGroupsNow()}
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <Radio className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{bridgeReachable ? 'האזנה פעילה בשרת מקומי' : 'מצב ענן (הפצה לראמי דרך Firestore/Push)'}</span>
-            </span>
+              <span>{checkingNow ? 'בודק קבוצות...' : 'בדוק קבוצות עכשיו'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowTests((prev) => !prev)}
+              className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium whitespace-nowrap shrink-0 ${
+                showTests
+                  ? 'border-slate-800 bg-slate-800 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <span>{showTests ? 'מציג גם בדיקות' : `הצג בדיקות (${testGroupMonitorsCount})`}</span>
+            </button>
           </div>
         </div>
 
@@ -405,12 +496,12 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
           aria-label="לשוניות קבוצות וואטסאפ"
           className="rounded-xl border border-slate-200 bg-white p-3 sm:p-4"
         >
-          <div className="mb-2.5 flex items-center justify-between gap-2">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-xs font-semibold text-slate-700">
-              בחר לשונית קבוצה ({WATCHED_ORDER_GROUPS.length} קבוצות פעילות)
+              בחר לשונית קבוצה ({WATCHED_ORDER_GROUPS.length} קבוצות מאושרות · {runtimeSnapshot ? (runtimeSnapshot.whatsappConnected ? 'WhatsApp מחובר' : 'WhatsApp מנותק') : 'ללא נתוני שרת חיים'})
             </h2>
             <span className="text-[11px] text-slate-500 tabular-nums">
-              סה״כ קליטות מקבוצות: {groupMonitors.length}
+              קליטות עסקיות אמיתיות: {realGroupMonitorsCount} · בדיקות מופרדות: {testGroupMonitorsCount}
             </span>
           </div>
 
@@ -446,12 +537,20 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
 
             {WATCHED_ORDER_GROUPS.map((grp) => {
               const active = selectedGroupTab === grp.id;
+              const srv = runtimeByGroupId.get(grp.id);
               const stats = countsByGroupId.get(grp.id) || {
                 total: 0,
                 orders: 0,
                 inquiries: 0,
                 pending: 0,
+                tests: 0,
+                exceptions: 0,
               };
+              const realOrders = srv ? srv.ordersCount : stats.orders;
+              const realInquiries = srv ? srv.inquiriesCount : stats.inquiries;
+              const realExceptions = srv ? srv.exceptionsCount : stats.exceptions;
+              const membership = srv?.membership || 'unknown';
+              const backfillStatus = srv?.lastBackfillStatus || 'unknown';
               return (
                 <button
                   key={grp.id}
@@ -459,35 +558,68 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
                   role="tab"
                   aria-selected={active}
                   onClick={() => setSelectedGroupTab(grp.id)}
-                  className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5 text-right transition-colors ${
+                  className={`flex items-start justify-between gap-2 rounded-lg border px-3 py-2.5 text-right transition-colors ${
                     active
                       ? 'border-emerald-600 bg-emerald-50/70 text-slate-900'
                       : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-xs font-bold text-slate-900">{grp.name}</span>
                     </div>
-                    <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500" dir="ltr">
+                    <div className="truncate font-mono text-[10px] text-slate-500" dir="ltr">
                       {grp.id}
                     </div>
+                    <div className="flex flex-wrap items-center gap-x-1.5 text-[10px]">
+                      <span
+                        className={
+                          membership === 'member'
+                            ? 'text-emerald-700 font-semibold'
+                            : membership === 'not_member'
+                              ? 'text-rose-700 font-semibold'
+                              : 'text-slate-500'
+                        }
+                      >
+                        {membership}
+                      </span>
+                      <span className="text-slate-300">·</span>
+                      <span
+                        className={
+                          backfillStatus === 'ok'
+                            ? 'text-emerald-700'
+                            : backfillStatus === 'backfill_failed' || backfillStatus === 'not_member'
+                              ? 'text-rose-700 font-semibold'
+                              : 'text-slate-500'
+                        }
+                      >
+                        השלמה: {backfillStatus}
+                      </span>
+                    </div>
+                    {srv?.lastError && (
+                      <div className="truncate text-[10px] text-rose-700" title={srv.lastError}>
+                        {srv.lastError}
+                      </div>
+                    )}
                   </div>
                   <div className="flex shrink-0 flex-col items-end gap-0.5 tabular-nums">
                     <span
                       className={`inline-block rounded-md px-2 py-0.5 text-[11px] font-bold ${
                         active
                           ? 'bg-emerald-700 text-white'
-                          : stats.pending > 0
+                          : realExceptions > 0
                             ? 'bg-amber-100 text-amber-900'
                             : 'bg-slate-100 text-slate-700'
                       }`}
                     >
-                      {stats.total}
+                      {realOrders + realInquiries}
                     </span>
-                    {stats.total > 0 && (
-                      <span className="text-[10px] text-slate-500">
-                        {stats.orders} הזמ׳ · {stats.inquiries} פנ׳
+                    <span className="text-[10px] text-slate-500">
+                      {realOrders} הזמ׳ · {realInquiries} פנ׳ · {realExceptions} חר׳
+                    </span>
+                    {(srv?.testRecordsCount || stats.tests) > 0 && (
+                      <span className="text-[10px] text-slate-400">
+                        בדיקות: {srv ? srv.testRecordsCount : stats.tests}
                       </span>
                     )}
                   </div>
@@ -526,6 +658,30 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
                     </>
                   )}
                 </button>
+                {(() => {
+                  const activeSrv = runtimeByGroupId.get(activeGroupObj.id);
+                  if (!activeSrv) return null;
+                  return (
+                    <>
+                      {activeSrv.lastMessageSeenAt && (
+                        <>
+                          <span className="text-slate-300">·</span>
+                          <span className="tabular-nums">
+                            הודעה אחרונה: {formatIsraelClock(Date.parse(activeSrv.lastMessageSeenAt) || Date.now())}
+                          </span>
+                        </>
+                      )}
+                      {activeSrv.lastSuccessfulIntakeAt && (
+                        <>
+                          <span className="text-slate-300">·</span>
+                          <span className="tabular-nums text-emerald-700">
+                            קליטה אחרונה: {formatIsraelClock(Date.parse(activeSrv.lastSuccessfulIntakeAt) || Date.now())}
+                          </span>
+                        </>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
             <button
@@ -819,6 +975,11 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
                         {monitor.comaxCustomerId && (
                           <span className="font-mono text-xs text-slate-500 tabular-nums">
                             #{monitor.comaxCustomerId}
+                          </span>
+                        )}
+                        {(monitor.isTest || monitor.sourceChannel === 'simulator') && (
+                          <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700">
+                            TEST
                           </span>
                         )}
                       </div>

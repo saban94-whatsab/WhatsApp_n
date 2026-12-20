@@ -10,6 +10,63 @@ export function createOrdersRouter(engine: NoaEngine): Router {
     res.json({ ok: true, count: monitors.length, monitors });
   });
 
+  router.get('/api/group-intake/status', (_req, res) => {
+    const snapshot = engine.groupIntake.getStatusSnapshot();
+    res.json({ ok: true, ...snapshot });
+  });
+
+  router.post('/api/group-intake/check-now', async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const limit = body.limit !== undefined ? Number(body.limit) : 50;
+      const result = await engine.groupIntake.runBackfill({
+        limit: Number.isFinite(limit) ? limit : 50,
+        reason: 'manual_check_now',
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/api/group-intake/ingest', async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const enq = await engine.groupIntake.enqueueMessage({
+        waMessageId: String(body.waMessageId || ''),
+        chatId: String(body.chatId || body.sourceGroupId || body.groupId || ''),
+        groupName: body.groupName ? String(body.groupName) : undefined,
+        author: body.author ? String(body.author) : undefined,
+        senderName: body.senderName ? String(body.senderName) : undefined,
+        senderPhone: body.senderPhone ? String(body.senderPhone) : undefined,
+        body: body.body !== undefined ? String(body.body) : body.text !== undefined ? String(body.text) : undefined,
+        caption: body.caption ? String(body.caption) : undefined,
+        type: body.type ? String(body.type) : 'chat',
+        hasMedia: Boolean(body.hasMedia),
+        mediaType: body.mediaType ? String(body.mediaType) : undefined,
+        location: body.location && typeof body.location === 'object' ? (body.location as Record<string, unknown>) : null,
+        timestampMs: body.timestampMs ? Number(body.timestampMs) : Date.now(),
+        fromMe: Boolean(body.fromMe),
+        isTest: Boolean(body.isTest),
+      });
+      if (body.waitForProcessing !== false && enq.accepted) {
+        await engine.groupIntake.waitForIdle();
+      }
+      const monitor = enq.waMessageId ? engine.monitors.findMonitorByWaMessageId(enq.waMessageId) : null;
+      const inquiry = enq.waMessageId ? engine.monitors.findInquiryByWaMessageId(enq.waMessageId) : null;
+      const task = enq.waMessageId ? engine.tasks.findByWaMessageId(enq.waMessageId) : null;
+      res.status(enq.duplicate ? 200 : enq.accepted ? 202 : 200).json({
+        ok: true,
+        ...enq,
+        monitor,
+        inquiry,
+        task,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.post('/api/order-monitors/ingest', async (req, res, next) => {
     try {
       const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};

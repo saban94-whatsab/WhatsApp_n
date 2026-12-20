@@ -17,6 +17,7 @@ import {
 } from '../src/integrations/dynamic-config.ts';
 import { resolveSafePath } from '../src/memory/json-atomic.ts';
 import { runMuseControlTests } from './muse-control-tests.ts';
+import { runWhatsappGroupIntakeTests } from './whatsapp-group-intake-tests.ts';
 
 const TEST_SECRET = 'unit-test-secret-token-2026';
 const TEST_WEBHOOK_SECRET = 'unit-test-meta-app-secret-2026';
@@ -765,6 +766,7 @@ async function runTests(): Promise<void> {
     assert.equal(whNoSecret.status, 503, 'Webhook must fail closed (503) when WHATSAPP_APP_SECRET is unset');
 
     await runMuseControlTests();
+    await runWhatsappGroupIntakeTests();
 
     console.log('ALL_NOA_SERVER_TESTS_PASSED');
   } finally {

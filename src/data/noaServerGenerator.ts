@@ -5538,7 +5538,133 @@ function syncOrderMonitorToRamiTask(monitor) {
   return taskObj;
 }
 
+const GROUP_INTAKE_STATE_PATH = path.join(__dirname, 'data', 'whatsapp-group-intake-state.json');
 const ingestedGroupWaIds = new Set();
+const groupIntakeState = {
+  version: 1,
+  dedup: {},
+  groupMeta: {},
+  exceptions: [],
+  lastBackfillAt: null,
+  reconnectAttempts: 0,
+  lastReconnectAt: null,
+  lastClientError: null
+};
+let groupBackfillInProgress = false;
+let triggerGroupBackfillFn = null;
+let waReconnectTimer = null;
+let waReconnectInProgress = false;
+
+function loadGroupIntakeState() {
+  try {
+    if (fs.existsSync(GROUP_INTAKE_STATE_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(GROUP_INTAKE_STATE_PATH, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        groupIntakeState.dedup = parsed.dedup && typeof parsed.dedup === 'object' ? parsed.dedup : {};
+        groupIntakeState.groupMeta = parsed.groupMeta && typeof parsed.groupMeta === 'object' ? parsed.groupMeta : {};
+        groupIntakeState.exceptions = Array.isArray(parsed.exceptions) ? parsed.exceptions.slice(0, 200) : [];
+        groupIntakeState.lastBackfillAt = parsed.lastBackfillAt || null;
+        groupIntakeState.reconnectAttempts = Number(parsed.reconnectAttempts || 0);
+        groupIntakeState.lastReconnectAt = parsed.lastReconnectAt || null;
+        groupIntakeState.lastClientError = parsed.lastClientError || null;
+        for (const k of Object.keys(groupIntakeState.dedup)) ingestedGroupWaIds.add(k);
+      }
+    }
+  } catch (err) {
+    console.warn('⚠️ [GroupIntake] שגיאה בטעינת מצב קליטת קבוצות:', err?.message || err);
+  }
+}
+
+function saveGroupIntakeState() {
+  try {
+    const dir = path.dirname(GROUP_INTAKE_STATE_PATH);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = GROUP_INTAKE_STATE_PATH + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(groupIntakeState, null, 2), 'utf8');
+    fs.renameSync(tmp, GROUP_INTAKE_STATE_PATH);
+  } catch (err) {
+    console.warn('⚠️ [GroupIntake] שגיאה בשמירת מצב קליטת קבוצות:', err?.message || err);
+  }
+}
+
+function emitGroupIntakeLog(entry) {
+  try {
+    console.log(JSON.stringify({
+      event: 'whatsapp_group_intake',
+      waMessageId: entry.waMessageId || '',
+      sourceGroupId: entry.sourceGroupId || '',
+      sourceGroupName: entry.sourceGroupName || '',
+      action: entry.action || 'processed',
+      intakeType: entry.intakeType || 'order',
+      status: entry.status || 'MANUAL_REVIEW',
+      reason: String(entry.reason || '').slice(0, 220),
+      durationMs: Number(entry.durationMs || 0),
+      ts: new Date().toISOString()
+    }));
+  } catch (_) {}
+}
+
+function pushGroupIntakeException(kind, groupId, groupName, reason, waMessageId = '') {
+  groupIntakeState.exceptions.unshift({
+    id: 'gexc_' + nodeCrypto.randomBytes(4).toString('hex'),
+    kind,
+    sourceGroupId: groupId || '',
+    sourceGroupName: groupName || '',
+    waMessageId: waMessageId || '',
+    reason: String(reason || '').slice(0, 260),
+    createdAt: new Date().toISOString()
+  });
+  if (groupIntakeState.exceptions.length > 200) {
+    groupIntakeState.exceptions = groupIntakeState.exceptions.slice(0, 200);
+  }
+  saveGroupIntakeState();
+}
+
+function buildGroupIntakeStatusSnapshot() {
+  ensureOrderMonitorsLoaded();
+  const groups = WATCHED_ORDER_GROUPS_SERVER.map((grp) => {
+    const meta = groupIntakeState.groupMeta[grp.id] || {};
+    const mons = orderMonitorsStore.filter((m) => m.sourceGroupId === grp.id);
+    const ordersCount = mons.filter((m) => !m.isTest && (m.intakeType === 'order' || !m.intakeType)).length;
+    const inquiriesCount = mons.filter((m) => !m.isTest && m.intakeType === 'inquiry').length;
+    const exceptionsCount = groupIntakeState.exceptions.filter((e) => e.sourceGroupId === grp.id).length;
+    const testRecordsCount = mons.filter((m) => Boolean(m.isTest)).length;
+    return {
+      id: grp.id,
+      name: grp.name,
+      membership: meta.membership || 'unknown',
+      lastCheckedAt: meta.lastCheckedAt || null,
+      lastMessageSeenAt: meta.lastMessageSeenAt || null,
+      lastSuccessfulIntakeAt: meta.lastSuccessfulIntakeAt || null,
+      ordersCount,
+      inquiriesCount,
+      deliverySharesCount: 0,
+      exceptionsCount,
+      testRecordsCount,
+      lastBackfillStatus: meta.lastBackfillStatus || 'unknown',
+      lastError: meta.lastError || null
+    };
+  });
+  return {
+    checkedAt: new Date().toISOString(),
+    whatsappConnected: Boolean(isNoaReady),
+    backfillInProgress: groupBackfillInProgress,
+    lastBackfillAt: groupIntakeState.lastBackfillAt,
+    dedupCount: ingestedGroupWaIds.size,
+    reconnectAttempts: groupIntakeState.reconnectAttempts,
+    lastReconnectAt: groupIntakeState.lastReconnectAt,
+    lastClientError: groupIntakeState.lastClientError,
+    groups,
+    exceptions: groupIntakeState.exceptions.slice(0, 50)
+  };
+}
+
+function isPuppeteerNavCrashError(err) {
+  const s = String(err?.message || err || '');
+  return /Execution context was destroyed|most likely because of a navigation|Target closed|Session closed/i.test(s);
+}
+
+loadGroupIntakeState();
 
 const WATCHED_ORDER_GROUPS_SERVER = [
   { id: '120363134593065960@g.us', name: 'ד.ניב הזמנות' },
@@ -8648,6 +8774,28 @@ app.post('/api/order-monitors/:id/inquiry', (req, res) => {
   return res.json({ ok: true, monitor: updated });
 });
 
+app.get('/api/group-intake/status', (_req, res) => {
+  return res.json({ ok: true, ...buildGroupIntakeStatusSnapshot() });
+});
+
+app.post('/api/group-intake/check-now', async (req, res) => {
+  try {
+    const limit = Math.min(100, Math.max(1, Number(req.body?.limit || 50)));
+    if (typeof triggerGroupBackfillFn !== 'function') {
+      return res.json({
+        ok: true,
+        skipped: true,
+        reason: 'whatsapp_client_not_initialized',
+        snapshot: buildGroupIntakeStatusSnapshot()
+      });
+    }
+    const result = await triggerGroupBackfillFn({ limit, reason: 'manual_check_now' });
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'group_check_failed' });
+  }
+});
+
 app.get('/api/messages', (req, res) => {
   const rawChatId = String(req.query?.chatId || req.query?.lid || req.query?.phoneKey || req.query?.phone || '').trim();
   const limit = Math.min(1000, Math.max(1, Number(req.query?.limit || 250)));
@@ -9246,15 +9394,114 @@ function initWhatsAppClients() {
     } catch (_) {}
   });
 
+  function scheduleControlledWaReconnect(reason) {
+    if (waReconnectTimer || waReconnectInProgress) return;
+    waReconnectTimer = setTimeout(async () => {
+      waReconnectTimer = null;
+      if (waReconnectInProgress || !clientNoa) return;
+      waReconnectInProgress = true;
+      groupIntakeState.reconnectAttempts += 1;
+      groupIntakeState.lastReconnectAt = new Date().toISOString();
+      saveGroupIntakeState();
+      try {
+        await clientNoa.initialize();
+      } catch (err) {
+        groupIntakeState.lastClientError = String(err?.message || err).slice(0, 240);
+        pushGroupIntakeException('puppeteer_navigation_error', '', 'whatsapp-web.js', 'כשל בחיבור מחדש: ' + groupIntakeState.lastClientError);
+      } finally {
+        waReconnectInProgress = false;
+      }
+    }, 5000);
+  }
+
+  async function backfillWatchedOrderGroups(opts = {}) {
+    if (groupBackfillInProgress) {
+      return { started: false, alreadyRunning: true, snapshot: buildGroupIntakeStatusSnapshot() };
+    }
+    groupBackfillInProgress = true;
+    const nowIso = new Date().toISOString();
+    const limit = Math.min(100, Math.max(1, Number(opts.limit || 50)));
+    const sinceSec = Math.floor((Date.now() - 24 * 60 * 60 * 1000) / 1000);
+    let queuedCount = 0;
+    try {
+      if (!isNoaReady || !clientNoa) {
+        for (const grp of WATCHED_ORDER_GROUPS_SERVER) {
+          groupIntakeState.groupMeta[grp.id] = {
+            ...(groupIntakeState.groupMeta[grp.id] || {}),
+            membership: 'unknown',
+            lastCheckedAt: nowIso,
+            lastBackfillStatus: 'unknown',
+            lastError: 'whatsapp_not_connected'
+          };
+        }
+        groupIntakeState.lastBackfillAt = nowIso;
+        saveGroupIntakeState();
+        return { started: true, alreadyRunning: false, queuedCount: 0, snapshot: buildGroupIntakeStatusSnapshot() };
+      }
+
+      const chats = await clientNoa.getChats();
+      const groupChatMap = new Map();
+      for (const ch of chats || []) {
+        const cid = String(ch?.id?._serialized || '').trim();
+        if (cid.endsWith('@g.us')) groupChatMap.set(cid, ch);
+      }
+
+      for (const grp of WATCHED_ORDER_GROUPS_SERVER) {
+        const meta = groupIntakeState.groupMeta[grp.id] || {};
+        meta.lastCheckedAt = nowIso;
+        const ch = groupChatMap.get(grp.id);
+        if (!ch) {
+          meta.membership = 'not_member';
+          meta.lastBackfillStatus = 'not_member';
+          meta.lastError = 'החשבון המחובר אינו חבר בקבוצה או שהקבוצה לא נמצאה';
+          groupIntakeState.groupMeta[grp.id] = meta;
+          pushGroupIntakeException('group_not_member', grp.id, grp.name, meta.lastError);
+          continue;
+        }
+        meta.membership = 'member';
+        try {
+          const messages = await ch.fetchMessages({ limit });
+          for (const m of messages || []) {
+            if (!m) continue;
+            if (Number(m.timestamp || 0) > 0 && Number(m.timestamp) < sinceSec) continue;
+            const ok = await maybeIngestCustomerOrdersGroupMessage(m);
+            if (ok) queuedCount += 1;
+          }
+          meta.lastBackfillStatus = 'ok';
+          meta.lastError = null;
+        } catch (err) {
+          const msgErr = String(err?.message || err);
+          meta.lastBackfillStatus = 'backfill_failed';
+          meta.lastError = msgErr.slice(0, 240);
+          pushGroupIntakeException('backfill_failed', grp.id, grp.name, 'כשל בהשלמת היסטוריה: ' + msgErr);
+          if (isPuppeteerNavCrashError(err)) {
+            isNoaReady = false;
+            scheduleControlledWaReconnect('backfill_puppeteer_nav_error');
+          }
+        }
+        groupIntakeState.groupMeta[grp.id] = meta;
+      }
+      groupIntakeState.lastBackfillAt = nowIso;
+      saveGroupIntakeState();
+      return { started: true, alreadyRunning: false, queuedCount, snapshot: buildGroupIntakeStatusSnapshot() };
+    } finally {
+      groupBackfillInProgress = false;
+    }
+  }
+  triggerGroupBackfillFn = backfillWatchedOrderGroups;
+
   clientNoa.on('ready', () => {
     isNoaReady = true;
     console.log('✅ נועה AI מחוברת לוואטסאפ ומוכנה לעבודה!');
     startNoaTasksEngine();
+    void backfillWatchedOrderGroups({ limit: 50, reason: 'on_ready' });
   });
 
   clientNoa.on('disconnected', (reason) => {
     isNoaReady = false;
     console.warn('⚠️ חיבור WhatsApp נותק:', reason);
+    pushGroupIntakeException('puppeteer_navigation_error', '', 'whatsapp-web.js', 'WhatsApp disconnected: ' + String(reason || ''));
+    scheduleControlledWaReconnect('disconnected');
   });
 
   clientNoa.on('auth_failure', (msg) => {
@@ -9263,38 +9510,74 @@ function initWhatsAppClients() {
   });
 
   async function maybeIngestCustomerOrdersGroupMessage(msg) {
+    const startMs = Date.now();
+    const nowIso = new Date().toISOString();
+    let resolvedGroupId = '';
+    let resolvedGroupName = '';
+    let waId = '';
     try {
       if (!msg) return false;
       const rawFrom = String(msg.from || '').trim();
       const rawTo = String(msg.to || '').trim();
       const groupId = rawFrom.includes('@g.us') ? rawFrom : (rawTo.includes('@g.us') ? rawTo : '');
       if (!groupId) return false;
-      const waId = String(msg?.id?._serialized || '').trim();
-      if (waId && ingestedGroupWaIds.has(waId)) return false;
+      waId = String(msg?.id?._serialized || '').trim();
+      if (waId && ingestedGroupWaIds.has(waId)) {
+        if (groupIntakeState.dedup[waId]) {
+          groupIntakeState.dedup[waId].lastSeenAt = nowIso;
+          saveGroupIntakeState();
+        }
+        emitGroupIntakeLog({ waMessageId: waId, sourceGroupId: groupId, action: 'duplicate', status: 'SKIPPED_DUPLICATE', reason: 'duplicate_wa_message_id', durationMs: Date.now() - startMs });
+        return false;
+      }
 
       const bodyStr = String(msg.body || msg.caption || '').trim();
       const hasLoc = Boolean(msg.location && msg.location.latitude != null);
       if (!bodyStr && !hasLoc && !msg.hasMedia) return false;
       if (bodyStr && (isBotMenuOrSystemMessage(bodyStr) || isNormalizedOutputSelfLoopServer(bodyStr, { allowComaxRawIngest: false }) || /כרטיס הזמנה חדש לסידור|ניטור הזמנה ח\\. סבן|אושר על ידי רמי|מספר הזמנת קומקס|קליטה ונרמול —/.test(bodyStr))) {
+        if (waId) {
+          ingestedGroupWaIds.add(waId);
+          groupIntakeState.dedup[waId] = { waMessageId: waId, sourceGroupId: groupId, sourceGroupName: '', intakeId: '', intakeType: 'exception', status: 'SKIPPED_DUPLICATE', firstSeenAt: nowIso, lastSeenAt: nowIso, processingState: 'skipped', skipReason: 'bot_or_self_echo' };
+          saveGroupIntakeState();
+        }
         return false;
       }
 
-      const chatObj = await msg.getChat().catch(() => null);
+      const chatObj = await msg.getChat().catch((err) => {
+        if (isPuppeteerNavCrashError(err)) {
+          isNoaReady = false;
+          scheduleControlledWaReconnect('getChat_nav_error');
+        }
+        return null;
+      });
       const groupName = String(chatObj?.name || '').trim();
       const matchedGroup = findWatchedOrderGroupServer(groupId, groupName);
       if (!isCustomerOrdersGroupTarget(groupId, groupName)) {
         return false;
       }
 
-      const resolvedGroupId = matchedGroup?.id || groupId;
-      const resolvedGroupName = groupName || matchedGroup?.name || 'קבוצת וואטסאפ';
+      resolvedGroupId = matchedGroup?.id || groupId;
+      resolvedGroupName = groupName || matchedGroup?.name || 'קבוצת וואטסאפ';
+      const gMeta = groupIntakeState.groupMeta[resolvedGroupId] || {};
+      gMeta.membership = 'member';
+      gMeta.lastCheckedAt = nowIso;
+      gMeta.lastMessageSeenAt = Number(msg.timestamp) ? new Date(Number(msg.timestamp) * 1000).toISOString() : nowIso;
+      groupIntakeState.groupMeta[resolvedGroupId] = gMeta;
 
       if (waId) {
         ingestedGroupWaIds.add(waId);
-        if (ingestedGroupWaIds.size > 1500) {
-          const firstKey = ingestedGroupWaIds.values().next().value;
-          if (firstKey) ingestedGroupWaIds.delete(firstKey);
-        }
+        groupIntakeState.dedup[waId] = {
+          waMessageId: waId,
+          sourceGroupId: resolvedGroupId,
+          sourceGroupName: resolvedGroupName,
+          intakeId: '',
+          intakeType: 'order',
+          status: 'RECEIVED',
+          firstSeenAt: nowIso,
+          lastSeenAt: nowIso,
+          processingState: 'processed'
+        };
+        saveGroupIntakeState();
       }
 
       const locInfo = hasLoc ? parse_shared_location(msg) : null;
@@ -9337,9 +9620,8 @@ function initWhatsAppClients() {
         bodyStr || (msg.hasMedia ? \`[הודעת \${msg.type || 'מדיה'} מקבוצת \${resolvedGroupName}]\` : ''),
         locInfo ? \`מיקום: \${locInfo.summary}\` : ''
       ].filter(Boolean).join('\\n');
-      console.log(\`📦 [האזנה לקבוצה "\${resolvedGroupName}" (\${resolvedGroupId})] קולט ומנרמל לראמי: \${customerName} (\${candidatePhone}) — ללא מענה בקבוצה\`);
 
-      await upsertOrderMonitorFromInput({
+      const createdMonitor = await upsertOrderMonitorFromInput({
         rawPhone: candidatePhone,
         rawChatId: (authorRaw && !authorRaw.includes('@g.us') ? authorRaw : candidatePhone),
         customerName,
@@ -9350,10 +9632,63 @@ function initWhatsAppClients() {
         triggerSource: 'whatsapp_orders_group',
         waMessageId: waId,
         notifyRamiFlag: true
-      }).catch(() => null);
+      });
+
+      if (!createdMonitor) {
+        throw new Error('upsertOrderMonitorFromInput returned null');
+      }
+
+      if (waId && groupIntakeState.dedup[waId]) {
+        groupIntakeState.dedup[waId].intakeId = createdMonitor.id || '';
+        groupIntakeState.dedup[waId].intakeType = createdMonitor.intakeType || 'order';
+        groupIntakeState.dedup[waId].status = (createdMonitor.unrecognizedItems || []).length > 0 ? 'MANUAL_REVIEW' : 'READY_FOR_RAMI';
+        groupIntakeState.dedup[waId].lastSeenAt = new Date().toISOString();
+      }
+      gMeta.lastSuccessfulIntakeAt = new Date().toISOString();
+      gMeta.lastError = null;
+      saveGroupIntakeState();
+      emitGroupIntakeLog({
+        waMessageId: waId,
+        sourceGroupId: resolvedGroupId,
+        sourceGroupName: resolvedGroupName,
+        action: 'processed',
+        intakeType: createdMonitor.intakeType || 'order',
+        status: (createdMonitor.unrecognizedItems || []).length > 0 ? 'MANUAL_REVIEW' : 'READY_FOR_RAMI',
+        reason: 'ingested_and_monitored',
+        durationMs: Date.now() - startMs
+      });
       return true;
     } catch (err) {
-      console.warn('⚠️ [CustomerOrdersGroup] כשל בקליטת הודעה מקבוצת הזמנות:', err?.message || err);
+      const errMsg = String(err?.message || err);
+      if (isPuppeteerNavCrashError(err)) {
+        isNoaReady = false;
+        scheduleControlledWaReconnect('ingest_nav_error');
+      }
+      if (waId) {
+        groupIntakeState.dedup[waId] = {
+          waMessageId: waId,
+          sourceGroupId: resolvedGroupId,
+          sourceGroupName: resolvedGroupName,
+          intakeId: '',
+          intakeType: 'exception',
+          status: 'FAILED',
+          firstSeenAt: groupIntakeState.dedup[waId]?.firstSeenAt || nowIso,
+          lastSeenAt: nowIso,
+          processingState: 'failed',
+          skipReason: errMsg.slice(0, 180)
+        };
+      }
+      pushGroupIntakeException('monitor_creation_failed', resolvedGroupId, resolvedGroupName, errMsg, waId);
+      emitGroupIntakeLog({
+        waMessageId: waId,
+        sourceGroupId: resolvedGroupId,
+        sourceGroupName: resolvedGroupName,
+        action: 'failed',
+        intakeType: 'exception',
+        status: 'FAILED',
+        reason: errMsg,
+        durationMs: Date.now() - startMs
+      });
       return false;
     }
   }

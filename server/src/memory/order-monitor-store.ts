@@ -75,23 +75,34 @@ export class OrderMonitorStore {
     return this.monitors.find((m) => m.id === id) || null;
   }
 
+  findMonitorByWaMessageId(waMessageId: string): OrderMonitorRecord | null {
+    const id = String(waMessageId || '').trim();
+    if (!id) return null;
+    return this.monitors.find((m) => m.waMessageId === id || m.sourceMessageId === id) || null;
+  }
+
   async upsertMonitor(input: Omit<OrderMonitorRecord, 'id' | 'createdAt' | 'updatedAt' | 'resolved' | 'comaxOrderNumber' | 'inquiryNote'> & {
     id?: string;
     comaxOrderNumber?: string;
     inquiryNote?: string;
     sourceMessageId?: string;
+    waMessageId?: string;
     resolved?: boolean;
   }): Promise<OrderMonitorRecord> {
     await this.init();
     const now = new Date().toISOString();
+    const lookupWaId = input.waMessageId || input.sourceMessageId || '';
     const existingById = input.id ? this.monitors.find((m) => m.id === input.id) : null;
     const existingBySource =
-      !existingById && input.sourceMessageId
-        ? this.monitors.find((m) => m.sourceMessageId === input.sourceMessageId)
+      !existingById && lookupWaId
+        ? this.monitors.find((m) => m.sourceMessageId === lookupWaId || m.waMessageId === lookupWaId)
         : null;
     const existing = existingById || existingBySource;
     if (existing) {
-      Object.assign(existing, input, { updatedAt: now });
+      Object.assign(existing, input, {
+        ...(lookupWaId ? { waMessageId: existing.waMessageId || lookupWaId, sourceMessageId: existing.sourceMessageId || lookupWaId } : {}),
+        updatedAt: now,
+      });
       await this.flush();
       this.broadcast('order_monitor', existing);
       return existing;
@@ -103,8 +114,24 @@ export class OrderMonitorStore {
       kind: input.kind,
       customerPhone: input.customerPhone,
       customerName: input.customerName,
+      ...(input.contactPhoneMasked ? { contactPhoneMasked: input.contactPhoneMasked } : {}),
+      ...(input.customerNo ? { customerNo: input.customerNo } : {}),
+      ...(input.companyName ? { companyName: input.companyName } : {}),
+      ...(input.customerMatchStatus ? { customerMatchStatus: input.customerMatchStatus } : {}),
+      ...(input.customerMatchSource ? { customerMatchSource: input.customerMatchSource } : {}),
+      ...(input.candidateCustomers ? { candidateCustomers: input.candidateCustomers } : {}),
       chatId: input.chatId,
       sourceGroupId: input.sourceGroupId,
+      ...(input.sourceGroupName ? { sourceGroupName: input.sourceGroupName } : {}),
+      ...(input.sourceChannel ? { sourceChannel: input.sourceChannel } : {}),
+      ...(lookupWaId ? { waMessageId: lookupWaId, sourceMessageId: lookupWaId } : {}),
+      ...(input.senderName ? { senderName: input.senderName } : {}),
+      ...(input.receivedAt ? { receivedAt: input.receivedAt } : {}),
+      ...(input.intakeType ? { intakeType: input.intakeType } : {}),
+      ...(input.intakeStatus ? { intakeStatus: input.intakeStatus } : {}),
+      ...(input.missingItems ? { missingItems: input.missingItems } : {}),
+      ...(input.linkedTaskId ? { linkedTaskId: input.linkedTaskId } : {}),
+      ...(input.isTest !== undefined ? { isTest: Boolean(input.isTest) } : {}),
       rawRequestText: input.rawRequestText,
       normalizedLines: input.normalizedLines,
       unrecognizedItems: input.unrecognizedItems,
@@ -114,7 +141,11 @@ export class OrderMonitorStore {
       requestedTime: input.requestedTime,
       comaxOrderNumber: input.comaxOrderNumber || '',
       inquiryNote: input.inquiryNote || '',
-      sourceMessageId: input.sourceMessageId,
+      ...(input.orderAction ? { orderAction: input.orderAction } : {}),
+      ...(input.delegatedBy ? { delegatedBy: input.delegatedBy } : {}),
+      ...(input.accountNote ? { accountNote: input.accountNote } : {}),
+      ...(input.needsApproval !== undefined ? { needsApproval: Boolean(input.needsApproval) } : {}),
+      ...(input.approvalReason ? { approvalReason: input.approvalReason } : {}),
       resolved: Boolean(input.resolved),
       createdAt: now,
       updatedAt: now,
@@ -127,6 +158,16 @@ export class OrderMonitorStore {
     await this.flush();
     this.broadcast('order_monitor', record);
     return record;
+  }
+
+  async attachMonitorTaskId(id: string, taskId: string): Promise<OrderMonitorRecord | null> {
+    await this.init();
+    const rec = this.getMonitor(id);
+    if (!rec) return null;
+    rec.linkedTaskId = taskId;
+    rec.updatedAt = new Date().toISOString();
+    await this.flush();
+    return rec;
   }
 
   async approveMonitor(id: string): Promise<OrderMonitorRecord | null> {
@@ -223,14 +264,34 @@ export class OrderMonitorStore {
   }
 
   // --- Inquiries ---
+  findInquiryByWaMessageId(waMessageId: string): InquiryRecord | null {
+    const id = String(waMessageId || '').trim();
+    if (!id) return null;
+    return this.inquiries.find((i) => i.waMessageId === id) || null;
+  }
+
   async createInquiry(input: {
     phoneKey: string;
     displayName: string;
     reason: string;
     summary: string;
     privateForRami?: boolean;
+    sourceGroupId?: string;
+    sourceGroupName?: string;
+    sourceChannel?: InquiryRecord['sourceChannel'];
+    waMessageId?: string;
+    senderName?: string;
+    intakeType?: InquiryRecord['intakeType'];
+    intakeStatus?: InquiryRecord['intakeStatus'];
+    customerMatchStatus?: InquiryRecord['customerMatchStatus'];
+    linkedTaskId?: string;
+    isTest?: boolean;
   }): Promise<InquiryRecord> {
     await this.init();
+    if (input.waMessageId) {
+      const existing = this.findInquiryByWaMessageId(input.waMessageId);
+      if (existing) return existing;
+    }
     const inquiry: InquiryRecord = {
       id: `inq_${crypto.randomBytes(5).toString('hex')}`,
       phoneKey: input.phoneKey,
@@ -239,6 +300,16 @@ export class OrderMonitorStore {
       summary: String(input.summary || '').slice(0, 1500),
       privateForRami: Boolean(input.privateForRami),
       status: 'open',
+      ...(input.sourceGroupId ? { sourceGroupId: input.sourceGroupId } : {}),
+      ...(input.sourceGroupName ? { sourceGroupName: input.sourceGroupName } : {}),
+      ...(input.sourceChannel ? { sourceChannel: input.sourceChannel } : {}),
+      ...(input.waMessageId ? { waMessageId: input.waMessageId } : {}),
+      ...(input.senderName ? { senderName: input.senderName } : {}),
+      ...(input.intakeType ? { intakeType: input.intakeType } : {}),
+      ...(input.intakeStatus ? { intakeStatus: input.intakeStatus } : {}),
+      ...(input.customerMatchStatus ? { customerMatchStatus: input.customerMatchStatus } : {}),
+      ...(input.linkedTaskId ? { linkedTaskId: input.linkedTaskId } : {}),
+      ...(input.isTest !== undefined ? { isTest: Boolean(input.isTest) } : {}),
       createdAt: new Date().toISOString(),
     };
     this.inquiries.unshift(inquiry);
@@ -248,6 +319,15 @@ export class OrderMonitorStore {
     await this.flush();
     this.broadcast('inquiry', inquiry);
     return inquiry;
+  }
+
+  async attachInquiryTaskId(id: string, taskId: string): Promise<InquiryRecord | null> {
+    await this.init();
+    const inq = this.inquiries.find((i) => i.id === id);
+    if (!inq) return null;
+    inq.linkedTaskId = taskId;
+    await this.flush();
+    return inq;
   }
 
   listInquiries(onlyOpen = false): InquiryRecord[] {

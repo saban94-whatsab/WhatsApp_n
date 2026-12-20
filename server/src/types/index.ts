@@ -97,12 +97,20 @@ export interface NoaTask {
   status: 'active' | 'paused' | 'done';
   kind: 'work' | 'private';
   title: string;
+  description?: string;
   dueDate: string;
   dow: number | null;
   dueTime: string;
   place: string;
   notify: boolean;
   children: string[];
+  sourceGroupId?: string;
+  sourceGroupName?: string;
+  waMessageId?: string;
+  linkedMonitorId?: string;
+  linkedInquiryId?: string;
+  intakeStatus?: GroupIntakeProcessingStatus;
+  isTest?: boolean;
   lastRunAt: string;
   createdAt: string;
   updatedAt: string;
@@ -276,14 +284,44 @@ export type OrderMonitorStatus =
   | 'inquiry_only'
   | 'closed';
 
+export type GroupIntakeType = 'order' | 'inquiry' | 'delivery_share' | 'exception';
+export type GroupIntakeProcessingStatus =
+  | 'RECEIVED'
+  | 'ANALYZING'
+  | 'NORMALIZING'
+  | 'READY_FOR_RAMI'
+  | 'MANUAL_REVIEW'
+  | 'HANDOFF'
+  | 'FAILED'
+  | 'SKIPPED_DUPLICATE';
+
+export type CustomerMatchStatus = 'matched' | 'ambiguous' | 'not_found' | 'management' | 'unknown';
+export type CustomerMatchSource = 'phone' | 'whatsapp_id' | 'customer_no' | 'company_name' | 'none';
+
 export interface OrderMonitorRecord {
   id: string;
   status: OrderMonitorStatus;
   kind: 'order' | 'inquiry' | 'media_only' | 'self_echo';
   customerPhone: string;
   customerName: string;
+  contactPhoneMasked?: string;
+  customerNo?: string;
+  companyName?: string;
+  customerMatchStatus?: CustomerMatchStatus;
+  customerMatchSource?: CustomerMatchSource;
+  candidateCustomers?: Array<{ customerNo: string; name: string }>;
   chatId: string;
   sourceGroupId: string;
+  sourceGroupName?: string;
+  sourceChannel?: 'whatsapp_group' | 'direct_whatsapp' | 'api' | 'ui';
+  waMessageId?: string;
+  senderName?: string;
+  receivedAt?: string;
+  intakeType?: GroupIntakeType;
+  intakeStatus?: GroupIntakeProcessingStatus;
+  missingItems?: string[];
+  linkedTaskId?: string;
+  isTest?: boolean;
   rawRequestText: string;
   normalizedLines: NormalizedOrderLine[];
   unrecognizedItems: string[];
@@ -325,6 +363,16 @@ export interface InquiryRecord {
   summary: string;
   privateForRami: boolean;
   status: 'open' | 'resolved';
+  sourceGroupId?: string;
+  sourceGroupName?: string;
+  sourceChannel?: 'whatsapp_group' | 'direct_whatsapp' | 'api' | 'ui';
+  waMessageId?: string;
+  senderName?: string;
+  intakeType?: GroupIntakeType;
+  intakeStatus?: GroupIntakeProcessingStatus;
+  customerMatchStatus?: CustomerMatchStatus;
+  linkedTaskId?: string;
+  isTest?: boolean;
   createdAt: string;
   resolvedAt?: string;
   resolutionNote?: string;
@@ -512,3 +560,100 @@ export interface ControlCorrectionRecord {
   updatedAt: string;
 }
 
+export interface WatchedGroupDefinition {
+  id: string;
+  name: string;
+  isOrderGroup: boolean;
+  classification: 'customer_order' | 'dispatch_coordination' | 'delivery_photo_share';
+}
+
+export type GroupMembershipState = 'member' | 'not_member' | 'unknown';
+export type GroupBackfillState = 'ok' | 'backfill_failed' | 'not_member' | 'unknown';
+
+export interface GroupIntakeDedupEntry {
+  waMessageId: string;
+  sourceGroupId: string;
+  sourceGroupName: string;
+  intakeId: string;
+  intakeType: GroupIntakeType;
+  status: GroupIntakeProcessingStatus;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  processingState: 'processed' | 'skipped' | 'failed';
+  skipReason?: string;
+  isTest?: boolean;
+}
+
+export interface GroupRuntimeStatus {
+  id: string;
+  name: string;
+  isOrderGroup: boolean;
+  classification: WatchedGroupDefinition['classification'];
+  membership: GroupMembershipState;
+  lastCheckedAt: string | null;
+  lastMessageSeenAt: string | null;
+  lastSuccessfulIntakeAt: string | null;
+  ordersCount: number;
+  inquiriesCount: number;
+  deliverySharesCount: number;
+  exceptionsCount: number;
+  testRecordsCount: number;
+  lastBackfillStatus: GroupBackfillState;
+  lastError: string | null;
+}
+
+export interface GroupIntakeException {
+  id: string;
+  kind: 'group_not_member' | 'backfill_failed' | 'processing_failed' | 'manual_review' | 'puppeteer_navigation_error' | 'monitor_creation_failed';
+  sourceGroupId: string;
+  sourceGroupName: string;
+  waMessageId?: string;
+  reason: string;
+  createdAt: string;
+  isTest?: boolean;
+}
+
+export interface IncomingWhatsappGroupMessage {
+  waMessageId: string;
+  chatId: string;
+  groupName?: string;
+  author?: string;
+  from?: string;
+  to?: string;
+  senderName?: string;
+  senderPhone?: string;
+  body?: string;
+  caption?: string;
+  type?: string;
+  hasMedia?: boolean;
+  mediaType?: string;
+  location?: { lat?: number; lng?: number; latitude?: number; longitude?: number; description?: string; address?: string } | null;
+  timestampMs?: number;
+  fromMe?: boolean;
+  isTest?: boolean;
+}
+
+export interface GroupIntakeStatusSnapshot {
+  checkedAt: string;
+  whatsappConnected: boolean;
+  backfillInProgress: boolean;
+  lastBackfillAt: string | null;
+  queuePending: number;
+  queueActive: number;
+  dedupCount: number;
+  reconnectAttempts: number;
+  lastReconnectAt: string | null;
+  lastClientError: string | null;
+  totals: {
+    realOrders: number;
+    realInquiries: number;
+    realDeliveryShares: number;
+    realExceptions: number;
+    testRecords: number;
+    memberGroups: number;
+    notMemberGroups: number;
+    unknownGroups: number;
+  };
+  groups: GroupRuntimeStatus[];
+  exceptions: GroupIntakeException[];
+}
