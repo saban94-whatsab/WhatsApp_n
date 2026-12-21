@@ -1,8 +1,217 @@
+import fs from 'node:fs';
 import path from 'node:path';
-import dotenv from 'dotenv';
+import { fileURLToPath } from 'node:url';
 import type { BrainProviderName, ServerConfig } from '../types/index.ts';
 
-dotenv.config();
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const ANCHORED_ENV_PATH = path.resolve(__dirname, '..', '..', '..', '.env');
+
+const AUTHORITATIVE_ENV_KEYS = new Set<string>([
+  'MUSE_BRIDGE_TOKEN',
+  'NOA_CONTROL_WRITE_TOKEN',
+  'NOA_SERVER_SECRET',
+]);
+const DEPRECATED_ENV_KEYS = new Set<string>(['NOA_BRIDGE_READ_TOKEN']);
+const TOKEN_LENGTH_DIAG_PATTERN = /(?:TOKEN|SECRET|KEY)$/i;
+
+export function normalizeEnvValue(raw: string | undefined): string {
+  let val = String(raw ?? '').replace(/^\uFEFF/, '').trim();
+  if (
+    val.length >= 2 &&
+    ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
+export interface EnvDiagnosticResult {
+  ok: boolean;
+  reason?:
+    | 'env_file_missing'
+    | 'env_file_read_error'
+    | 'duplicate_env_key'
+    | 'muse_bridge_token_missing'
+    | 'muse_bridge_token_too_short'
+    | 'bridge_control_token_collision';
+  envPath: string;
+  vars: string[];
+  counts: Record<string, number>;
+  lengths: Record<string, number>;
+  duplicates: string[];
+  deprecatedVarsFound: string[];
+}
+
+export function formatEnvDiagnosticLine(diag: EnvDiagnosticResult): string {
+  const payload = {
+    status: diag.ok ? 'OK' : 'FAIL',
+    ...(diag.reason ? { reason: diag.reason } : {}),
+    envPath: diag.envPath,
+    vars: diag.vars,
+    counts: diag.counts,
+    lengths: diag.lengths,
+    duplicates: diag.duplicates,
+    deprecatedVarsFound: diag.deprecatedVarsFound,
+  };
+  return `${diag.ok ? 'ENV_DIAG' : 'FAIL ENV_DIAG'} ${JSON.stringify(payload)}`;
+}
+
+/**
+ * Loads and strictly validates an anchored .env file (independent of process.cwd()).
+ * Never logs or returns any env values, partial values, or hashes.
+ */
+export function loadAnchoredEnvFile(
+  envPath: string = ANCHORED_ENV_PATH,
+  targetEnv: NodeJS.ProcessEnv = process.env,
+): EnvDiagnosticResult {
+  const resolvedPath = path.resolve(envPath);
+  const countsMap = new Map<string, number>();
+  const parsedValues = new Map<string, string>();
+  const lengths: Record<string, number> = {};
+  const deprecatedFound = new Set<string>();
+
+  if (!fs.existsSync(resolvedPath)) {
+    return {
+      ok: false,
+      reason: 'env_file_missing',
+      envPath: resolvedPath,
+      vars: [],
+      counts: {},
+      lengths: {},
+      duplicates: [],
+      deprecatedVarsFound: [],
+    };
+  }
+
+  let rawContent = '';
+  try {
+    rawContent = fs.readFileSync(resolvedPath, 'utf8');
+  } catch {
+    return {
+      ok: false,
+      reason: 'env_file_read_error',
+      envPath: resolvedPath,
+      vars: [],
+      counts: {},
+      lengths: {},
+      duplicates: [],
+      deprecatedVarsFound: [],
+    };
+  }
+
+  const lines = rawContent.replace(/^\uFEFF/, '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const trimmed = rawLine.replace(/^\uFEFF/, '').trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eqIndex = trimmed.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = trimmed.slice(0, eqIndex).replace(/^\uFEFF/, '').trim();
+    if (!key) continue;
+
+    countsMap.set(key, (countsMap.get(key) || 0) + 1);
+    const val = normalizeEnvValue(trimmed.slice(eqIndex + 1));
+
+    if (DEPRECATED_ENV_KEYS.has(key)) {
+      deprecatedFound.add(key);
+      if (TOKEN_LENGTH_DIAG_PATTERN.test(key)) {
+        lengths[key] = val.length;
+      }
+      continue;
+    }
+
+    parsedValues.set(key, val);
+    if (TOKEN_LENGTH_DIAG_PATTERN.test(key)) {
+      lengths[key] = val.length;
+    }
+  }
+
+  const vars = Array.from(countsMap.keys()).sort();
+  const counts: Record<string, number> = {};
+  const duplicates: string[] = [];
+  for (const key of vars) {
+    const c = countsMap.get(key) || 0;
+    counts[key] = c;
+    if (c > 1) duplicates.push(key);
+  }
+
+  const deprecatedVarsFound = Array.from(deprecatedFound).sort();
+
+  if (duplicates.length > 0) {
+    return {
+      ok: false,
+      reason: 'duplicate_env_key',
+      envPath: resolvedPath,
+      vars,
+      counts,
+      lengths,
+      duplicates,
+      deprecatedVarsFound,
+    };
+  }
+
+  for (const [key, val] of parsedValues.entries()) {
+    if (AUTHORITATIVE_ENV_KEYS.has(key) || targetEnv[key] === undefined) {
+      targetEnv[key] = val;
+    }
+  }
+
+  const bridgeToken = normalizeEnvValue(parsedValues.get('MUSE_BRIDGE_TOKEN') ?? targetEnv.MUSE_BRIDGE_TOKEN);
+  lengths.MUSE_BRIDGE_TOKEN = bridgeToken.length;
+  if (!bridgeToken) {
+    return {
+      ok: false,
+      reason: 'muse_bridge_token_missing',
+      envPath: resolvedPath,
+      vars,
+      counts,
+      lengths,
+      duplicates,
+      deprecatedVarsFound,
+    };
+  }
+  if (bridgeToken.length < 32) {
+    return {
+      ok: false,
+      reason: 'muse_bridge_token_too_short',
+      envPath: resolvedPath,
+      vars,
+      counts,
+      lengths,
+      duplicates,
+      deprecatedVarsFound,
+    };
+  }
+
+  const controlToken = normalizeEnvValue(
+    parsedValues.get('NOA_CONTROL_WRITE_TOKEN') ?? targetEnv.NOA_CONTROL_WRITE_TOKEN,
+  );
+  if (controlToken) {
+    lengths.NOA_CONTROL_WRITE_TOKEN = controlToken.length;
+    if (controlToken === bridgeToken) {
+      return {
+        ok: false,
+        reason: 'bridge_control_token_collision',
+        envPath: resolvedPath,
+        vars,
+        counts,
+        lengths,
+        duplicates,
+        deprecatedVarsFound,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    envPath: resolvedPath,
+    vars,
+    counts,
+    lengths,
+    duplicates,
+    deprecatedVarsFound,
+  };
+}
 
 function parsePositiveInt(raw: string | undefined, fallback: number, min = 1, max = 1_000_000): number {
   const num = Number(raw);
@@ -59,9 +268,9 @@ export function loadServerConfig(overrides: Partial<ServerConfig> = {}): ServerC
     nodeEnv,
     isProd,
     dataDir,
-    serverSecret: String(process.env.NOA_SERVER_SECRET || '').trim(),
-    bridgeReadOnlyToken: String(process.env.NOA_BRIDGE_READ_TOKEN || process.env.MUSE_BRIDGE_TOKEN || '').trim(),
-    controlWriteToken: String(process.env.NOA_CONTROL_WRITE_TOKEN || '').trim(),
+    serverSecret: normalizeEnvValue(process.env.NOA_SERVER_SECRET),
+    bridgeReadOnlyToken: normalizeEnvValue(process.env.MUSE_BRIDGE_TOKEN),
+    controlWriteToken: normalizeEnvValue(process.env.NOA_CONTROL_WRITE_TOKEN),
     allowUnauthLoopbackDev: !isProd && process.env.NOA_REQUIRE_AUTH !== 'true',
     allowedOrigins: Array.from(defaultOrigins),
     ownerPhone: onlyDigits(process.env.OWNER_PHONE),

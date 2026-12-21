@@ -35,8 +35,11 @@ function sha256Hex(text: string): string {
 function constantTimeHexEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a.toLowerCase(), 'utf8');
   const bufB = Buffer.from(b.toLowerCase(), 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  const digestA = crypto.createHash('sha256').update(bufA).digest();
+  const digestB = crypto.createHash('sha256').update(bufB).digest();
+  const digestMatch = crypto.timingSafeEqual(digestA, digestB);
+  const lenMatch = bufA.length === bufB.length;
+  return digestMatch && lenMatch;
 }
 
 function formatPublicStatus(rec: ApprovedReplyRecord) {

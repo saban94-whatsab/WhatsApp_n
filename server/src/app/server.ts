@@ -1,7 +1,14 @@
 import { bootstrapServer } from './bootstrap.ts';
-import { loadServerConfig } from './config.ts';
+import { formatEnvDiagnosticLine, loadAnchoredEnvFile, loadServerConfig } from './config.ts';
 
 async function main(): Promise<void> {
+  const envDiag = loadAnchoredEnvFile();
+  if (!envDiag.ok) {
+    console.error(formatEnvDiagnosticLine(envDiag));
+    process.exit(1);
+  }
+  console.log(formatEnvDiagnosticLine(envDiag));
+
   const config = loadServerConfig();
   const booted = await bootstrapServer(config);
   const httpServer = await booted.start();

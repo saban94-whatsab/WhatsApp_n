@@ -7,28 +7,124 @@ import { createRequire as __createRequireEnv } from 'module';
 import { fileURLToPath as __fileURLToPathEnv } from 'url';
 import __pathEnv from 'path';
 
-try {
-  const __reqEnv = __createRequireEnv(import.meta.url);
-  const __fsEnv = __reqEnv('fs');
-  const __envPath = __pathEnv.join(__pathEnv.dirname(__fileURLToPathEnv(import.meta.url)), '.env');
-  if (__fsEnv.existsSync(__envPath)) {
-    const __lines = __fsEnv.readFileSync(__envPath, 'utf8').split('\n');
-    for (const __rawLine of __lines) {
-      const __line = __rawLine.trim();
-      if (!__line || __line.startsWith('#')) continue;
-      const __eq = __line.indexOf('=');
-      if (__eq <= 0) continue;
-      const __k = __line.slice(0, __eq).trim();
-      let __v = __line.slice(__eq + 1).trim().replace(/\r$/, '');
-      if ((__v.startsWith('"') && __v.endsWith('"')) || (__v.startsWith("'") && __v.endsWith("'"))) {
-        __v = __v.slice(1, -1);
-      }
-      if (__k && !process.env[__k]) {
-        process.env[__k] = __v;
-      }
+const __envRequire = __createRequireEnv(import.meta.url);
+const __envFs = __envRequire('fs');
+const __envPath = __pathEnv.resolve(__pathEnv.dirname(__fileURLToPathEnv(import.meta.url)), '.env');
+
+function __normalizeEnvVal(raw) {
+  let val = String(raw ?? '').replace(/^\uFEFF/, '').trim();
+  if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
+(function __loadAndValidateAnchoredEnv() {
+  const AUTHORITATIVE_KEYS = new Set(['MUSE_BRIDGE_TOKEN', 'NOA_CONTROL_WRITE_TOKEN', 'NOA_SERVER_SECRET']);
+  const DEPRECATED_KEYS = new Set(['NOA_BRIDGE_READ_TOKEN']);
+  const TOKEN_LEN_RE = /(?:TOKEN|SECRET|KEY)$/i;
+  const countsMap = new Map();
+  const parsedValues = new Map();
+  const lengths = {};
+  const deprecatedSet = new Set();
+
+  const emitAndFail = (reason, extra = {}) => {
+    const vars = Array.from(countsMap.keys()).sort();
+    const counts = {};
+    for (const k of vars) counts[k] = countsMap.get(k) || 0;
+    const payload = {
+      status: 'FAIL',
+      reason,
+      envPath: __envPath,
+      vars,
+      counts,
+      lengths,
+      duplicates: extra.duplicates || [],
+      deprecatedVarsFound: Array.from(deprecatedSet).sort()
+    };
+    console.error('FAIL ENV_DIAG ' + JSON.stringify(payload));
+    process.exit(1);
+  };
+
+  if (!__envFs.existsSync(__envPath)) {
+    emitAndFail('env_file_missing');
+  }
+
+  let rawContent = '';
+  try {
+    rawContent = __envFs.readFileSync(__envPath, 'utf8');
+  } catch (_) {
+    emitAndFail('env_file_read_error');
+  }
+
+  const lines = rawContent.replace(/^\uFEFF/, '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const trimmed = rawLine.replace(/^\uFEFF/, '').trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const k = trimmed.slice(0, eqIdx).replace(/^\uFEFF/, '').trim();
+    if (!k) continue;
+
+    countsMap.set(k, (countsMap.get(k) || 0) + 1);
+    const v = __normalizeEnvVal(trimmed.slice(eqIdx + 1));
+
+    if (DEPRECATED_KEYS.has(k)) {
+      deprecatedSet.add(k);
+      if (TOKEN_LEN_RE.test(k)) lengths[k] = v.length;
+      continue;
+    }
+
+    parsedValues.set(k, v);
+    if (TOKEN_LEN_RE.test(k)) lengths[k] = v.length;
+  }
+
+  const vars = Array.from(countsMap.keys()).sort();
+  const counts = {};
+  const duplicates = [];
+  for (const k of vars) {
+    const c = countsMap.get(k) || 0;
+    counts[k] = c;
+    if (c > 1) duplicates.push(k);
+  }
+
+  if (duplicates.length > 0) {
+    emitAndFail('duplicate_env_key', { duplicates });
+  }
+
+  for (const [k, v] of parsedValues.entries()) {
+    if (AUTHORITATIVE_KEYS.has(k) || process.env[k] === undefined) {
+      process.env[k] = v;
     }
   }
-} catch (_) {}
+
+  const museToken = __normalizeEnvVal(parsedValues.get('MUSE_BRIDGE_TOKEN') ?? process.env.MUSE_BRIDGE_TOKEN);
+  lengths.MUSE_BRIDGE_TOKEN = museToken.length;
+  if (!museToken) {
+    emitAndFail('muse_bridge_token_missing');
+  }
+  if (museToken.length < 32) {
+    emitAndFail('muse_bridge_token_too_short');
+  }
+
+  const controlToken = __normalizeEnvVal(parsedValues.get('NOA_CONTROL_WRITE_TOKEN') ?? process.env.NOA_CONTROL_WRITE_TOKEN);
+  if (controlToken) {
+    lengths.NOA_CONTROL_WRITE_TOKEN = controlToken.length;
+    if (controlToken === museToken) {
+      emitAndFail('bridge_control_token_collision');
+    }
+  }
+
+  console.log('ENV_DIAG ' + JSON.stringify({
+    status: 'OK',
+    envPath: __envPath,
+    vars,
+    counts,
+    lengths,
+    duplicates: [],
+    deprecatedVarsFound: Array.from(deprecatedSet).sort()
+  }));
+})();
 
 import { createRequire } from 'module';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -189,9 +285,9 @@ const csvEnv = (name, def = '') => String(process.env[name] || def).split(',').m
 // קונפיגורציה דינאמית (מוטמעת מהעריכה + סנכרון חי מול /api/noa/config)
 // ==============================================================================
 const NOA_DYNAMIC_CONFIG_URL = process.env.NOA_DYNAMIC_CONFIG_URL || "https://wts-app-noa.vercel.app/api/noa/config";
-const NOA_SERVER_SECRET = process.env.NOA_SERVER_SECRET || '';
-const NOA_BRIDGE_READ_TOKEN = process.env.NOA_BRIDGE_READ_TOKEN || process.env.MUSE_BRIDGE_TOKEN || '';
-const NOA_CONTROL_WRITE_TOKEN = process.env.NOA_CONTROL_WRITE_TOKEN || '';
+const NOA_SERVER_SECRET = __normalizeEnvVal(process.env.NOA_SERVER_SECRET);
+const MUSE_BRIDGE_TOKEN = __normalizeEnvVal(process.env.MUSE_BRIDGE_TOKEN);
+const NOA_CONTROL_WRITE_TOKEN = __normalizeEnvVal(process.env.NOA_CONTROL_WRITE_TOKEN);
 const SERVER_HOST = '127.0.0.1';
 const ALLOWED_ORIGINS = new Set([
   'https://wts-app-noa.vercel.app',
@@ -9223,16 +9319,20 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
+function normalizeHeaderTokenServer(raw) {
+  return String(raw ?? '').replace(/^\uFEFF/, '').trim();
+}
+
 function extractHeaderTokenServer(req) {
-  const auth = String(req.headers.authorization || '').trim();
-  if (/^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
-  return String(req.headers['x-bridge-token'] || req.headers['x-api-key'] || '').trim();
+  const auth = normalizeHeaderTokenServer(req.headers.authorization);
+  if (/^Bearer\s+/i.test(auth)) return normalizeHeaderTokenServer(auth.replace(/^Bearer\s+/i, ''));
+  return normalizeHeaderTokenServer(req.headers['x-bridge-token'] || req.headers['x-api-key'] || '');
 }
 
 function extractControlHeaderTokenServer(req) {
-  const auth = String(req.headers.authorization || '').trim();
-  if (/^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
-  return String(req.headers['x-control-token'] || '').trim();
+  const auth = normalizeHeaderTokenServer(req.headers.authorization);
+  if (/^Bearer\s+/i.test(auth)) return normalizeHeaderTokenServer(auth.replace(/^Bearer\s+/i, ''));
+  return normalizeHeaderTokenServer(req.headers['x-control-token'] || '');
 }
 
 function isLoopbackRemoteSocketServer(rawAddr) {
@@ -9241,16 +9341,23 @@ function isLoopbackRemoteSocketServer(rawAddr) {
 }
 
 function timingSafeTokenEqualServer(a, b) {
-  const ba = Buffer.from(String(a || ''), 'utf8');
-  const bb = Buffer.from(String(b || ''), 'utf8');
-  if (ba.length === 0 || ba.length !== bb.length) return false;
-  return nodeCrypto.timingSafeEqual(ba, bb);
+  const normA = normalizeHeaderTokenServer(a);
+  const normB = normalizeHeaderTokenServer(b);
+  if (!normA || !normB) return false;
+  const ba = Buffer.from(normA, 'utf8');
+  const bb = Buffer.from(normB, 'utf8');
+  const da = nodeCrypto.createHash('sha256').update(ba).digest();
+  const db = nodeCrypto.createHash('sha256').update(bb).digest();
+  const digestMatch = nodeCrypto.timingSafeEqual(da, db);
+  const lenMatch = ba.length === bb.length;
+  return digestMatch && lenMatch;
 }
 
 // אימות קשיח לגשר Muse לקריאה בלבד (/bridge/v1/*), אימות נפרד ל-/control/v1/* וחסימת טוקן הגשר בשאר הנתיבים
 app.use((req, res, next) => {
   const reqPath = String(req.path || '');
   const suppliedToken = extractHeaderTokenServer(req);
+  const controlToken = extractControlHeaderTokenServer(req);
   const isBridgePath = reqPath.startsWith('/bridge/v1');
   const isControlPath = reqPath.startsWith('/control/v1');
 
@@ -9258,24 +9365,27 @@ app.use((req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return res.status(405).json({ ok: false, readOnly: true, error: 'method_not_allowed_readonly_bridge' });
     }
-    if (!NOA_BRIDGE_READ_TOKEN || NOA_BRIDGE_READ_TOKEN.length < 32) {
+    if (!MUSE_BRIDGE_TOKEN || MUSE_BRIDGE_TOKEN.length < 32 || (NOA_CONTROL_WRITE_TOKEN && timingSafeTokenEqualServer(MUSE_BRIDGE_TOKEN, NOA_CONTROL_WRITE_TOKEN))) {
       return res.status(503).json({ ok: false, readOnly: true, error: 'bridge_token_not_configured' });
     }
-    if (!suppliedToken || !timingSafeTokenEqualServer(suppliedToken, NOA_BRIDGE_READ_TOKEN)) {
+    const anySupplied = suppliedToken || controlToken;
+    if (NOA_CONTROL_WRITE_TOKEN && anySupplied && timingSafeTokenEqualServer(anySupplied, NOA_CONTROL_WRITE_TOKEN)) {
+      return res.status(403).json({ ok: false, readOnly: true, error: 'control_write_token_forbidden_on_bridge' });
+    }
+    if (!suppliedToken || !timingSafeTokenEqualServer(suppliedToken, MUSE_BRIDGE_TOKEN)) {
       return res.status(401).json({ ok: false, readOnly: true, error: 'unauthorized_bridge_token' });
     }
     return next();
   }
 
   if (isControlPath) {
-    const controlToken = extractControlHeaderTokenServer(req);
     const anySupplied = controlToken || suppliedToken;
     // חסימת טוקן הקריאה של Muse ב-403 בכל נסיון גישה ל-/control/v1/*
-    if (NOA_BRIDGE_READ_TOKEN && anySupplied && timingSafeTokenEqualServer(anySupplied, NOA_BRIDGE_READ_TOKEN)) {
+    if (MUSE_BRIDGE_TOKEN && anySupplied && timingSafeTokenEqualServer(anySupplied, MUSE_BRIDGE_TOKEN)) {
       return res.status(403).json({ ok: false, error: 'bridge_token_forbidden' });
     }
     // Fail-closed: דורש NOA_CONTROL_WRITE_TOKEN ייעודי, 32+ תווים ונפרד מטוקן הקריאה
-    if (!NOA_CONTROL_WRITE_TOKEN || NOA_CONTROL_WRITE_TOKEN.length < 32 || (NOA_BRIDGE_READ_TOKEN && timingSafeTokenEqualServer(NOA_CONTROL_WRITE_TOKEN, NOA_BRIDGE_READ_TOKEN))) {
+    if (!NOA_CONTROL_WRITE_TOKEN || NOA_CONTROL_WRITE_TOKEN.length < 32 || (MUSE_BRIDGE_TOKEN && timingSafeTokenEqualServer(NOA_CONTROL_WRITE_TOKEN, MUSE_BRIDGE_TOKEN))) {
       return res.status(503).json({ ok: false, error: 'control_write_token_not_configured' });
     }
     if (!isLoopbackRemoteSocketServer(req.socket?.remoteAddress)) {
@@ -9288,7 +9398,7 @@ app.use((req, res, next) => {
   }
 
   // חסימת טוקן הגשר בכל נתיב שאינו /bridge/v1/* (כולל /api/send וכל נתיב כתיבה/אישור/הגדרה)
-  if (NOA_BRIDGE_READ_TOKEN && suppliedToken && timingSafeTokenEqualServer(suppliedToken, NOA_BRIDGE_READ_TOKEN)) {
+  if (MUSE_BRIDGE_TOKEN && suppliedToken && timingSafeTokenEqualServer(suppliedToken, MUSE_BRIDGE_TOKEN)) {
     return res.status(403).json({ ok: false, readOnly: true, error: 'bridge_token_forbidden_on_write_or_admin_route' });
   }
   return next();

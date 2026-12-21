@@ -19,6 +19,7 @@ import { resolveSafePath } from '../src/memory/json-atomic.ts';
 import { runMuseControlTests } from './muse-control-tests.ts';
 import { runWhatsappGroupIntakeTests } from './whatsapp-group-intake-tests.ts';
 import { runApprovedReplyTests } from './approved-reply-tests.ts';
+import { runBridgeEnvHardeningTests } from './bridge-env-hardening-tests.ts';
 
 const TEST_SECRET = 'unit-test-secret-token-2026';
 const TEST_WEBHOOK_SECRET = 'unit-test-meta-app-secret-2026';
@@ -769,6 +770,7 @@ async function runTests(): Promise<void> {
     await runMuseControlTests();
     await runWhatsappGroupIntakeTests();
     await runApprovedReplyTests();
+    await runBridgeEnvHardeningTests();
 
     console.log('ALL_NOA_SERVER_TESTS_PASSED');
   } finally {

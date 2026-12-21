@@ -2,15 +2,21 @@ import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import type { ServerConfig } from '../types/index.ts';
 
+export function normalizeTokenInput(raw: string | undefined): string {
+  return String(raw ?? '').replace(/^\uFEFF/, '').trim();
+}
+
 export function constantTimeTokenEqual(a: string, b: string): boolean {
-  if (!a || !b) return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) {
-    crypto.timingSafeEqual(bufA, bufA);
-    return false;
-  }
-  return crypto.timingSafeEqual(bufA, bufB);
+  const normA = normalizeTokenInput(a);
+  const normB = normalizeTokenInput(b);
+  if (!normA || !normB) return false;
+  const bufA = Buffer.from(normA, 'utf8');
+  const bufB = Buffer.from(normB, 'utf8');
+  const digestA = crypto.createHash('sha256').update(bufA).digest();
+  const digestB = crypto.createHash('sha256').update(bufB).digest();
+  const digestMatch = crypto.timingSafeEqual(digestA, digestB);
+  const lenMatch = bufA.length === bufB.length;
+  return digestMatch && lenMatch;
 }
 
 export function isLoopbackSocket(rawIp: string | undefined): boolean {
@@ -20,12 +26,12 @@ export function isLoopbackSocket(rawIp: string | undefined): boolean {
 }
 
 export function extractBearerOrHeaderToken(req: Request, headerNames: string[]): string {
-  const authHeader = String(req.headers.authorization || '').trim();
+  const authHeader = normalizeTokenInput(String(req.headers.authorization || ''));
   if (authHeader.toLowerCase().startsWith('bearer ')) {
-    return authHeader.slice(7).trim();
+    return normalizeTokenInput(authHeader.slice(7));
   }
   for (const name of headerNames) {
-    const val = String(req.headers[name.toLowerCase()] || '').trim();
+    const val = normalizeTokenInput(String(req.headers[name.toLowerCase()] || ''));
     if (val) return val;
   }
   return '';
@@ -50,18 +56,33 @@ export function createBridgeReadOnlyAuthMiddleware(config: ServerConfig) {
       return;
     }
 
-    const expected = config.bridgeReadOnlyToken;
-    if (!expected || expected.length < 32) {
+    const expected = normalizeTokenInput(config.bridgeReadOnlyToken);
+    const controlWriteToken = normalizeTokenInput(config.controlWriteToken);
+    if (
+      !expected ||
+      expected.length < 32 ||
+      (controlWriteToken && constantTimeTokenEqual(expected, controlWriteToken))
+    ) {
       res.status(503).json({
         ok: false,
         readOnly: true,
-        error: 'Bridge read-only token is missing or too short (minimum 32 characters)',
+        error: 'Bridge read-only token (MUSE_BRIDGE_TOKEN) is missing, too short (minimum 32 characters), or collides with control write token',
       });
       return;
     }
 
-    const supplied = extractBearerOrHeaderToken(req, ['x-bridge-token', 'x-api-key']);
-    if (!supplied || !constantTimeTokenEqual(supplied, expected)) {
+    const supplied = extractBearerOrHeaderToken(req, ['x-bridge-token', 'x-api-key', 'x-control-token']);
+    if (controlWriteToken && supplied && constantTimeTokenEqual(supplied, controlWriteToken)) {
+      res.status(403).json({
+        ok: false,
+        readOnly: true,
+        error: 'Control write token is forbidden on read-only bridge routes',
+      });
+      return;
+    }
+
+    const bridgeSupplied = extractBearerOrHeaderToken(req, ['x-bridge-token', 'x-api-key']);
+    if (!bridgeSupplied || !constantTimeTokenEqual(bridgeSupplied, expected)) {
       res.status(401).json({
         ok: false,
         readOnly: true,
