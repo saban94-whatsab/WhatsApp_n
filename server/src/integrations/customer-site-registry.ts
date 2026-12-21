@@ -211,6 +211,94 @@ export class CustomerSiteRegistry {
     return { imported, updated };
   }
 
+  /**
+   * Strict non-guessing lookup returning all matching customers from a single source probe.
+   * Returns 'matched' only for a unique single customer, 'ambiguous' for 2+ customers, else 'unmatched'.
+   */
+  findCustomerMatchesStrict(input: {
+    phone?: string;
+    explicitComaxNo?: string;
+    text?: string;
+    senderName?: string;
+  }): {
+    status: 'matched' | 'ambiguous' | 'unmatched';
+    reason: 'phone' | 'customer_no' | 'company_name' | 'none';
+    matches: UnifiedComaxCustomer[];
+  } {
+    if (!this.customers.length) {
+      return { status: 'unmatched', reason: 'none', matches: [] };
+    }
+    const normPhone = normalizePhoneKey(input.phone || '');
+    if (normPhone) {
+      const phoneMatches = this.customers.filter((c) => c.phones.includes(normPhone));
+      if (phoneMatches.length === 1) return { status: 'matched', reason: 'phone', matches: phoneMatches };
+      if (phoneMatches.length > 1) return { status: 'ambiguous', reason: 'phone', matches: phoneMatches };
+    }
+
+    const idSet = new Set<string>();
+    const explicit = String(input.explicitComaxNo || '').trim();
+    if (explicit) idSet.add(explicit);
+    const text = String(input.text || '');
+    const labeledIds = text.match(/(?:קומקס|מס['׳]?\s*לקוח)\s*[:#\-]?\s*(\d{4,10})/gi) || [];
+    for (const seg of labeledIds) {
+      const m = seg.match(/(\d{4,10})/);
+      if (m) idSet.add(m[1]);
+    }
+    if (idSet.size > 0) {
+      const idMatches = this.customers.filter(
+        (c) => idSet.has(c.comaxPrimaryNo) || c.comaxLinkedIds.some((l) => idSet.has(l.id)),
+      );
+      if (idMatches.length === 1) return { status: 'matched', reason: 'customer_no', matches: idMatches };
+      if (idMatches.length > 1) return { status: 'ambiguous', reason: 'customer_no', matches: idMatches };
+    }
+
+    // Match explicit company/customer name or alias ONLY when mentioned in text/senderName
+    const textNorm = normalizeMultilingualText(text);
+    const senderNorm = normalizeMultilingualText(input.senderName || '');
+    if (textNorm) {
+      const textNameMatches = this.customers.filter((c) => {
+        const names = [c.customerNameUnified, ...c.originalNamesAliases];
+        return names.some((n) => {
+          const nn = normalizeMultilingualText(n);
+          return Boolean(nn && nn.length >= 3 && textNorm.includes(nn));
+        });
+      });
+      if (textNameMatches.length === 1) return { status: 'matched', reason: 'company_name', matches: textNameMatches };
+      if (textNameMatches.length > 1) return { status: 'ambiguous', reason: 'company_name', matches: textNameMatches };
+
+      const labeledPhraseMatch = text.match(/(?:עבור|לקוח|שם(?:\s+לקוח)?)\s*[:\-]?\s*([א-תA-Za-z"'״׳\s]{3,40}?)(?=\s+\d|\n|,|$)/i);
+      if (labeledPhraseMatch && labeledPhraseMatch[1]) {
+        const phraseNorm = normalizeMultilingualText(labeledPhraseMatch[1]);
+        const phraseTokens = phraseNorm.split(/\s+/).filter((t) => t.length >= 2);
+        if (phraseTokens.length >= 1 && phraseNorm.length >= 3) {
+          const phraseHits = this.customers.filter((c) => {
+            const names = [c.customerNameUnified, ...c.originalNamesAliases];
+            return names.some((n) => {
+              const nn = normalizeMultilingualText(n);
+              return Boolean(nn && (nn.includes(phraseNorm) || phraseTokens.every((t) => nn.includes(t))));
+            });
+          });
+          if (phraseHits.length === 1) return { status: 'matched', reason: 'company_name', matches: phraseHits };
+          if (phraseHits.length > 1) return { status: 'ambiguous', reason: 'company_name', matches: phraseHits };
+        }
+      }
+    }
+
+    if (senderNorm) {
+      const senderMatches = this.customers.filter((c) => {
+        const names = [c.customerNameUnified, ...c.originalNamesAliases];
+        return names.some((n) => {
+          const nn = normalizeMultilingualText(n);
+          return Boolean(nn && (nn === senderNorm || (nn.length >= 3 && senderNorm.includes(nn))));
+        });
+      });
+      if (senderMatches.length === 1) return { status: 'matched', reason: 'company_name', matches: senderMatches };
+      if (senderMatches.length > 1) return { status: 'ambiguous', reason: 'company_name', matches: senderMatches };
+    }
+
+    return { status: 'unmatched', reason: 'none', matches: [] };
+  }
+
   /** Stage A: Resolve customer & project/site Comax ID before/alongside product normalization. */
   resolve(input: {
     senderPhone?: string;

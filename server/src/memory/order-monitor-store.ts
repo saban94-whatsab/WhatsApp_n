@@ -12,6 +12,70 @@ const MAX_MONITORS = 500;
 const MAX_MESSAGES = 2000;
 const MAX_INQUIRIES = 500;
 
+export const LEGACY_BACKFILL_REVIEW_REASON = 'שיוך לקוח לא מאומת — ממתין לתיקון ולאימות מול הודעה מקורית';
+const KNOWN_DEPOSIT_SKUS_SET = new Set(['60002', '60004', '60006', '60060']);
+
+export interface ComaxGateResult {
+  allowed: boolean;
+  missingFields: string[];
+}
+
+export function evaluateComaxApprovalGate(rec: Partial<OrderMonitorRecord>): ComaxGateResult {
+  const missing: string[] = [];
+  if (rec.customerMatchStatus !== 'matched' || !String(rec.customerNo || '').trim()) {
+    missing.push('שיוך לקוח ודאי עם מספר לקוח חסר');
+  }
+  const lines = Array.isArray(rec.normalizedLines) ? rec.normalizedLines : [];
+  const validProductLines = lines.filter(
+    (l) =>
+      l.status === 'OK' &&
+      Boolean(l.sku) &&
+      !KNOWN_DEPOSIT_SKUS_SET.has(String(l.sku)) &&
+      !/הובל|מנוף/.test(String(l.normalized_desc || '')),
+  );
+  if (validProductLines.length === 0) {
+    missing.push('חסרה לפחות שורת מוצר אחת מאומתת');
+  }
+  const unrec = Array.isArray(rec.unrecognizedItems) ? rec.unrecognizedItems : [];
+  if (unrec.length > 0 || lines.some((l) => l.status === 'MANUAL_REVIEW')) {
+    missing.push('קיימים פריטים לא מזוהים או שורות לבדיקה ידנית');
+  }
+  if (!String(rec.address || '').trim()) {
+    missing.push('כתובת אתר חסרה');
+  }
+  if (rec.possibleDuplicateOf) {
+    missing.push('חשד לכפילות תוכן פתוח');
+  }
+  if (rec.possibleUpdateOf) {
+    missing.push('חשד לעדכון של הזמנה קודמת');
+  }
+  if (rec.splitSuspect) {
+    missing.push('חשד לפיצול הודעה (אותו מק״ט בכמויות עולות)');
+  }
+  if (rec.duplicateSkuLines) {
+    missing.push('קיימות שורות מק״ט כפולות לא מאוחדות');
+  }
+  if (rec.suspiciousUnitLines) {
+    missing.push('קיימות שורות עם יחידת מידה חשודה');
+  }
+  if (rec.intakeType === 'inquiry' || rec.kind === 'inquiry') {
+    missing.push('רשומת פנייה ללא הזמנה אינה מקודמת לקומקס');
+  }
+  if (rec.intakeType === 'internal_note' || rec.isInternalRecord) {
+    missing.push('רשומה פנימית אינה הזמנת לקוח');
+  }
+  if (rec.intakeType === 'delivery_share') {
+    missing.push('רשומת שיתוף/תעודה אינה הזמנה לקומקס');
+  }
+  if (rec.isDepositOnly) {
+    missing.push('שורת פיקדון בלבד ללא מוצרים אינה הזמנה');
+  }
+  return {
+    allowed: missing.length === 0,
+    missingFields: missing,
+  };
+}
+
 interface PersistedMonitorState {
   version: number;
   monitors: OrderMonitorRecord[];
@@ -43,6 +107,45 @@ export class OrderMonitorStore {
     this.messages = Array.isArray(loaded.messages) ? loaded.messages.slice(-MAX_MESSAGES) : [];
     this.inquiries = Array.isArray(loaded.inquiries) ? loaded.inquiries.slice(-MAX_INQUIRIES) : [];
     this.initialized = true;
+    const quarantined = this.applyLegacyBackfillQuarantineInMemory();
+    if (quarantined > 0) {
+      await this.flush();
+    }
+  }
+
+  private applyLegacyBackfillQuarantineInMemory(): number {
+    let touched = 0;
+    const now = new Date().toISOString();
+    for (const m of this.monitors) {
+      if (m.status === 'comax_recorded' || m.status === 'closed') continue;
+      const isGroupBackfill = Boolean(m.sourceGroupId || m.sourceChannel === 'whatsapp_group');
+      if (!isGroupBackfill) continue;
+      const missingStatus = !m.customerMatchStatus;
+      const invalidApproved = m.status === 'approved_for_comax' && !evaluateComaxApprovalGate(m).allowed;
+      if (missingStatus || invalidApproved) {
+        if (!m.customerMatchStatus) m.customerMatchStatus = 'unmatched';
+        if (!m.matchSource) m.matchSource = 'none';
+        if (m.status === 'approved_for_comax') m.status = 'pending_rami_approval';
+        m.intakeStatus = 'MANUAL_REVIEW';
+        m.needsApproval = true;
+        const fields = new Set<string>(Array.isArray(m.missingFields) ? m.missingFields : []);
+        fields.add(LEGACY_BACKFILL_REVIEW_REASON);
+        m.missingFields = Array.from(fields);
+        m.approvalReason = m.missingFields.join(' | ');
+        m.updatedAt = now;
+        touched += 1;
+      }
+    }
+    return touched;
+  }
+
+  async quarantineLegacyBackfillMonitors(): Promise<{ total: number; quarantined: number }> {
+    await this.init();
+    const quarantined = this.applyLegacyBackfillQuarantineInMemory();
+    if (quarantined > 0) {
+      await this.flush();
+    }
+    return { total: this.monitors.length, quarantined };
   }
 
   // --- SSE streaming ---
@@ -117,8 +220,9 @@ export class OrderMonitorStore {
       ...(input.contactPhoneMasked ? { contactPhoneMasked: input.contactPhoneMasked } : {}),
       ...(input.customerNo ? { customerNo: input.customerNo } : {}),
       ...(input.companyName ? { companyName: input.companyName } : {}),
-      ...(input.customerMatchStatus ? { customerMatchStatus: input.customerMatchStatus } : {}),
+      customerMatchStatus: input.customerMatchStatus || 'unmatched',
       ...(input.customerMatchSource ? { customerMatchSource: input.customerMatchSource } : {}),
+      matchSource: input.matchSource || 'none',
       ...(input.candidateCustomers ? { candidateCustomers: input.candidateCustomers } : {}),
       chatId: input.chatId,
       sourceGroupId: input.sourceGroupId,
@@ -130,6 +234,16 @@ export class OrderMonitorStore {
       ...(input.intakeType ? { intakeType: input.intakeType } : {}),
       ...(input.intakeStatus ? { intakeStatus: input.intakeStatus } : {}),
       ...(input.missingItems ? { missingItems: input.missingItems } : {}),
+      missingFields: input.missingFields || input.missingItems || [],
+      possibleDuplicateOf: input.possibleDuplicateOf ?? null,
+      possibleUpdateOf: input.possibleUpdateOf ?? null,
+      splitSuspect: Boolean(input.splitSuspect),
+      splitSuspectOf: input.splitSuspectOf ?? null,
+      operationalNotes: input.operationalNotes || [],
+      isInternalRecord: Boolean(input.isInternalRecord),
+      isDepositOnly: Boolean(input.isDepositOnly),
+      duplicateSkuLines: Boolean(input.duplicateSkuLines),
+      suspiciousUnitLines: Boolean(input.suspiciousUnitLines),
       ...(input.linkedTaskId ? { linkedTaskId: input.linkedTaskId } : {}),
       ...(input.isTest !== undefined ? { isTest: Boolean(input.isTest) } : {}),
       rawRequestText: input.rawRequestText,
@@ -174,7 +288,17 @@ export class OrderMonitorStore {
     await this.init();
     const rec = this.getMonitor(id);
     if (!rec) return null;
-    rec.status = 'approved';
+    const gate = evaluateComaxApprovalGate(rec);
+    if (rec.sourceChannel === 'whatsapp_group' && !gate.allowed) {
+      rec.status = 'pending_rami_approval';
+      rec.intakeStatus = 'MANUAL_REVIEW';
+      rec.missingFields = gate.missingFields;
+      rec.approvalReason = gate.missingFields.join(' | ');
+      rec.needsApproval = true;
+    } else {
+      rec.status = gate.allowed ? 'approved_for_comax' : 'approved';
+      rec.missingFields = gate.missingFields;
+    }
     rec.updatedAt = new Date().toISOString();
     await this.flush();
     this.broadcast('order_monitor', rec);
@@ -284,8 +408,16 @@ export class OrderMonitorStore {
     intakeType?: InquiryRecord['intakeType'];
     intakeStatus?: InquiryRecord['intakeStatus'];
     customerMatchStatus?: InquiryRecord['customerMatchStatus'];
+    matchSource?: InquiryRecord['matchSource'];
+    missingFields?: string[];
+    possibleDuplicateOf?: string | null;
+    operationalNotes?: string[];
+    isInternalRecord?: boolean;
+    isDepositOnly?: boolean;
     linkedTaskId?: string;
     isTest?: boolean;
+    chatId?: string;
+    allowApprovedReplyTest?: boolean;
   }): Promise<InquiryRecord> {
     await this.init();
     if (input.waMessageId) {
@@ -295,6 +427,7 @@ export class OrderMonitorStore {
     const inquiry: InquiryRecord = {
       id: `inq_${crypto.randomBytes(5).toString('hex')}`,
       phoneKey: input.phoneKey,
+      ...(input.chatId ? { chatId: input.chatId } : {}),
       displayName: input.displayName,
       reason: String(input.reason || '').slice(0, 240),
       summary: String(input.summary || '').slice(0, 1500),
@@ -307,9 +440,16 @@ export class OrderMonitorStore {
       ...(input.senderName ? { senderName: input.senderName } : {}),
       ...(input.intakeType ? { intakeType: input.intakeType } : {}),
       ...(input.intakeStatus ? { intakeStatus: input.intakeStatus } : {}),
-      ...(input.customerMatchStatus ? { customerMatchStatus: input.customerMatchStatus } : {}),
+      customerMatchStatus: input.customerMatchStatus || 'unmatched',
+      matchSource: input.matchSource || 'none',
+      missingFields: input.missingFields || [],
+      possibleDuplicateOf: input.possibleDuplicateOf ?? null,
+      operationalNotes: input.operationalNotes || [],
+      isInternalRecord: Boolean(input.isInternalRecord),
+      isDepositOnly: Boolean(input.isDepositOnly),
       ...(input.linkedTaskId ? { linkedTaskId: input.linkedTaskId } : {}),
       ...(input.isTest !== undefined ? { isTest: Boolean(input.isTest) } : {}),
+      ...(input.allowApprovedReplyTest ? { allowApprovedReplyTest: true } : {}),
       createdAt: new Date().toISOString(),
     };
     this.inquiries.unshift(inquiry);
@@ -319,6 +459,10 @@ export class OrderMonitorStore {
     await this.flush();
     this.broadcast('inquiry', inquiry);
     return inquiry;
+  }
+
+  getInquiry(id: string): InquiryRecord | null {
+    return this.inquiries.find((i) => i.id === id) || null;
   }
 
   async attachInquiryTaskId(id: string, taskId: string): Promise<InquiryRecord | null> {

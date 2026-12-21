@@ -23,6 +23,16 @@ function isAllowedOrigin(origin: string, config: ServerConfig): boolean {
 
 export function createCorsMiddleware(config: ServerConfig) {
   return (req: Request, res: Response, next: NextFunction): void => {
+    const reqPath = String(req.path || '');
+    if (reqPath.startsWith('/control/v1')) {
+      if (req.method === 'OPTIONS') {
+        res.status(403).json({ ok: false, error: 'cors_disabled_for_control_route' });
+        return;
+      }
+      next();
+      return;
+    }
+
     const origin = String(req.headers.origin || '').trim();
     if (origin && isAllowedOrigin(origin, config)) {
       res.setHeader('Access-Control-Allow-Origin', origin);

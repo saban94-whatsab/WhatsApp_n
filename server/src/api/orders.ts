@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type { NoaEngine } from '../core/noa-engine.ts';
+import { evaluateComaxApprovalGate } from '../memory/order-monitor-store.ts';
 
 export function createOrdersRouter(engine: NoaEngine): Router {
   const router = Router();
@@ -41,6 +42,8 @@ export function createOrdersRouter(engine: NoaEngine): Router {
         senderPhone: body.senderPhone ? String(body.senderPhone) : undefined,
         body: body.body !== undefined ? String(body.body) : body.text !== undefined ? String(body.text) : undefined,
         caption: body.caption ? String(body.caption) : undefined,
+        quotedText: body.quotedText ? String(body.quotedText) : undefined,
+        quotedAuthor: body.quotedAuthor ? String(body.quotedAuthor) : undefined,
         type: body.type ? String(body.type) : 'chat',
         hasMedia: Boolean(body.hasMedia),
         mediaType: body.mediaType ? String(body.mediaType) : undefined,
@@ -62,6 +65,15 @@ export function createOrdersRouter(engine: NoaEngine): Router {
         inquiry,
         task,
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/api/group-intake/quarantine-legacy', async (_req, res, next) => {
+    try {
+      const result = await engine.monitors.quarantineLegacyBackfillMonitors();
+      res.json({ ok: true, ...result });
     } catch (err) {
       next(err);
     }
@@ -149,11 +161,23 @@ export function createOrdersRouter(engine: NoaEngine): Router {
 
   router.post('/api/order-monitors/:id/approve', async (req, res, next) => {
     try {
-      const updated = await engine.monitors.approveMonitor(String(req.params.id));
-      if (!updated) {
+      const existing = engine.monitors.getMonitor(String(req.params.id));
+      if (!existing) {
         res.status(404).json({ ok: false, error: 'Order monitor not found' });
         return;
       }
+      const gate = evaluateComaxApprovalGate(existing);
+      if (existing.sourceChannel === 'whatsapp_group' && !gate.allowed) {
+        const updated = await engine.monitors.approveMonitor(String(req.params.id));
+        res.status(409).json({
+          ok: false,
+          error: 'comax_gate_blocked',
+          missingFields: gate.missingFields,
+          monitor: updated,
+        });
+        return;
+      }
+      const updated = await engine.monitors.approveMonitor(String(req.params.id));
       res.json({ ok: true, monitor: updated });
     } catch (err) {
       next(err);

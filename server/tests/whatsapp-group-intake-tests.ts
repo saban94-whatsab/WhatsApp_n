@@ -297,7 +297,7 @@ export async function runWhatsappGroupIntakeTests(): Promise<void> {
       TEST_SECRET,
     );
     const unknownMon = unknownRes.body.monitor as Record<string, unknown>;
-    assert.equal(unknownMon.customerMatchStatus, 'not_found');
+    assert.equal(unknownMon.customerMatchStatus, 'unmatched');
     assert.equal(unknownMon.intakeStatus, 'MANUAL_REVIEW');
     assert.equal(unknownMon.sourceGroupId, customerOrdersGroupId);
 
@@ -443,6 +443,270 @@ export async function runWhatsappGroupIntakeTests(): Promise<void> {
     assert.ok(!serialized.includes('0526596565'));
     assert.ok(!serialized.includes(TEST_BRIDGE_TOKEN));
     assert.ok(!serialized.includes(TEST_SECRET));
+
+    // =========================================================================
+    // Acceptance Checks (2026-12-20 Fix Verification): Strict customer attribution,
+    // 6-point Comax approval gate, legacy quarantine, operational notes,
+    // deposit-only, duplicate/update/split detection, duplicate SKU & unit checks
+    // =========================================================================
+    await booted.engine.customerRegistry.importUnifiedCustomers([
+      { comaxPrimaryNo: '71001', customerNameUnified: 'אלפא בניה בעמ', phones: ['0501112233'], sites: ['ז׳בוטינסקי 1 תל אביב'] },
+      { comaxPrimaryNo: '71002', customerNameUnified: 'בטא תשתיות בעמ', phones: ['0504445566'], sites: ['ויצמן 5 הוד השרון'] },
+      { comaxPrimaryNo: '71003', customerNameUnified: 'אביגיל כהן בניה', phones: ['0507778801'], sites: [] },
+      { comaxPrimaryNo: '71004', customerNameUnified: 'אביגיל כהן שיפוצים', phones: ['0507778802'], sites: [] },
+    ]);
+    await booted.engine.catalog.importCatalogRows([
+      { sku: '10101', name: 'מלט אפור', unit: 'שק', keywords: ['מלט אפור', 'מלט'] },
+      { sku: '20202', name: 'בלוק איטונג 10', unit: 'יחידה', keywords: ['בלוק איטונג'] },
+      { sku: '60060', name: 'משטח סבן פקדון', unit: 'משטח', keywords: ['משטח סבן', '60060'] },
+      { sku: '60002', name: 'פיקדון בלה', unit: 'בלה', keywords: ['פיקדון בלה', '60002'] },
+    ]);
+
+    // Fix #1: Two consecutive messages from two different senders in same group do NOT share customerNo or phone
+    const s1 = await jsonReq(baseUrl, '/api/group-intake/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        waMessageId: 'wa.fix.sender1',
+        chatId: customerOrdersGroupId,
+        senderPhone: '0501112233',
+        senderName: 'אלפא',
+        body: '5 שקים מלט אפור\nכתובת: ז׳בוטינסקי 1 תל אביב',
+      }),
+    }, TEST_SECRET);
+    const s2 = await jsonReq(baseUrl, '/api/group-intake/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        waMessageId: 'wa.fix.sender2',
+        chatId: customerOrdersGroupId,
+        senderPhone: '0504445566',
+        senderName: 'בטא',
+        body: '6 שקים מלט אפור\nכתובת: ויצמן 5 הוד השרון',
+      }),
+    }, TEST_SECRET);
+    const sm1 = s1.body.monitor as Record<string, unknown>;
+    const sm2 = s2.body.monitor as Record<string, unknown>;
+    assert.equal(sm1.customerNo, '71001');
+    assert.equal(sm2.customerNo, '71002');
+    assert.notEqual(sm1.customerNo, sm2.customerNo, 'Different senders must never share customerNo');
+    assert.equal(sm1.matchSource, 'sender');
+    assert.equal(sm2.matchSource, 'sender');
+    assert.equal(sm1.customerMatchStatus, 'matched');
+    assert.equal(sm2.customerMatchStatus, 'matched');
+
+    // Fix #2: Internal dispatch group message without explicit customer -> unmatched + MANUAL_REVIEW, no inherited customer
+    const internalGroupId = '972505227724-1495359481@g.us'; // סידור+רכש ₪₪₪
+    const intRes = await jsonReq(baseUrl, '/api/group-intake/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        waMessageId: 'wa.fix.internal.01',
+        chatId: internalGroupId,
+        groupName: 'סידור+רכש ₪₪₪',
+        senderPhone: '0501112233',
+        body: 'הצבה ליום ג\nיטופל',
+      }),
+    }, TEST_SECRET);
+    const intRec = (intRes.body.monitor || intRes.body.inquiry) as Record<string, unknown>;
+    assert.ok(intRec, 'Internal message must be recorded');
+    assert.equal(intRec.customerMatchStatus, 'unmatched');
+    assert.equal(intRec.intakeStatus, 'MANUAL_REVIEW');
+    assert.equal(intRec.isInternalRecord, true);
+    assert.equal(intRec.customerNo || '', '', 'Internal group message must not inherit sender/previous customerNo');
+
+    // Fix #3: Multiple possible customers -> ambiguous, no arbitrary choice
+    const ambRes = await jsonReq(baseUrl, '/api/group-intake/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        waMessageId: 'wa.fix.ambiguous.01',
+        chatId: customerOrdersGroupId,
+        senderPhone: '0540000099',
+        body: 'עבור אביגיל כהן 3 שקים מלט אפור\nכתובת: הרצל 5',
+      }),
+    }, TEST_SECRET);
+    const ambMon = ambRes.body.monitor as Record<string, unknown>;
+    assert.equal(ambMon.customerMatchStatus, 'ambiguous');
+    assert.equal(ambMon.customerNo || '', '');
+    assert.equal(ambMon.intakeStatus, 'MANUAL_REVIEW');
+    assert.ok(Array.isArray(ambMon.candidateCustomers) && ambMon.candidateCustomers.length >= 2);
+
+    // Fix #4: Match via text AND via quotedText
+    const textMatchRes = await jsonReq(baseUrl, '/api/group-intake/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        waMessageId: 'wa.fix.textmatch.01',
+        chatId: internalGroupId,
+        senderName: 'ורד אידלסון',
+        body: 'לקוח קומקס 71001\n4 שקים מלט אפור\nכתובת: ז׳בוטינסקי 1',
+      }),
+    }, TEST_SECRET);
+    const textMon = textMatchRes.body.monitor as Record<string, unknown>;
+    assert.equal(textMon.customerMatchStatus, 'matched');
+    assert.equal(textMon.customerNo, '71001');
+    assert.equal(textMon.matchSource, 'text');
+
+    const quotedMatchRes = await jsonReq(baseUrl, '/api/group-intake/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        waMessageId: 'wa.fix.quotedmatch.01',
+        chatId: internalGroupId,
+        senderName: 'ורד אידלסון',
+        quotedText: 'הזמנה עבור 0504445566 בטא תשתיות',
+        body: '3 שקים מלט אפור\nכתובת: ויצמן 5 הוד השרון',
+      }),
+    }, TEST_SECRET);
+    const quotedMon = quotedMatchRes.body.monitor as Record<string, unknown>;
+    assert.equal(quotedMon.customerMatchStatus, 'matched');
+    assert.equal(quotedMon.customerNo, '71002');
+    assert.equal(quotedMon.matchSource, 'quoted');
+
+    // Fix #5 & #6: Inquiry with no items cannot reach approved_for_comax (approve returns 409)
+    const inqOnlyMon = await booted.engine.monitors.upsertMonitor({
+      customerPhone: '972501112233',
+      chatId: customerOrdersGroupId,
+      customerName: 'אלפא בניה בעמ',
+      customerNo: '71001',
+      customerMatchStatus: 'matched',
+      matchSource: 'sender',
+      sourceGroupId: customerOrdersGroupId,
+      sourceChannel: 'whatsapp_group',
+      kind: 'inquiry',
+      intakeType: 'inquiry',
+      intakeStatus: 'MANUAL_REVIEW',
+      rawRequestText: 'מתי מגיעה ההובלה מחר?',
+      address: 'ז׳בוטינסקי 1 תל אביב',
+      depositsSummary: '',
+      unloadingType: '',
+      requestedTime: '',
+      normalizedLines: [],
+      unrecognizedItems: [],
+      status: 'pending_rami_approval',
+    });
+    const approveInq = await jsonReq(baseUrl, `/api/order-monitors/${inqOnlyMon.id}/approve`, { method: 'POST', body: '{}' }, TEST_SECRET);
+    assert.equal(approveInq.status, 409, 'Inquiry with no items must be blocked from approved_for_comax with 409');
+    assert.equal(approveInq.body.error, 'comax_gate_blocked');
+
+    // Fix #7: Missing site address blocks approved_for_comax with explicit Hebrew reason
+    const noAddrRes = await jsonReq(baseUrl, '/api/group-intake/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        waMessageId: 'wa.fix.noaddr.01',
+        chatId: customerOrdersGroupId,
+        senderPhone: '0501112233',
+        body: '4 שקים מלט אפור',
+      }),
+    }, TEST_SECRET);
+    const noAddrMon = noAddrRes.body.monitor as Record<string, unknown>;
+    assert.equal(noAddrMon.intakeStatus, 'MANUAL_REVIEW');
+    assert.ok((noAddrMon.missingFields as string[]).includes('כתובת אתר חסרה'));
+    const approveNoAddr = await jsonReq(baseUrl, `/api/order-monitors/${noAddrMon.id}/approve`, { method: 'POST', body: '{}' }, TEST_SECRET);
+    assert.equal(approveNoAddr.status, 409);
+
+    // Fix #8: Operational text ('יטופל', 'הצבה ליום ג') routed to operationalNotes, NOT unrecognizedItems
+    const opNorm = booted.engine.normalizer.normalize({ text: '5 שקים מלט אפור\nיטופל\nהצבה ליום ג' });
+    assert.ok(opNorm.operationalNotes?.some((n) => /יטופל/.test(n)));
+    assert.ok(opNorm.operationalNotes?.some((n) => /הצבה ליום ג/.test(n)));
+    assert.ok(!opNorm.unrecognizedItems.some((u) => /יטופל|הצבה ליום ג/.test(u)));
+
+    // Fix #9: Deposit-only message -> isDepositOnly=true, NOT order, MANUAL_REVIEW
+    const depOnlyNorm = booted.engine.normalizer.normalize({ text: '1 משטח סבן 60060' });
+    assert.equal(depOnlyNorm.isDepositOnly, true);
+    assert.equal(depOnlyNorm.kind, 'inquiry');
+    assert.equal(depOnlyNorm.hasManualReview, true);
+
+    // Fix #10: Near-duplicate / superset update detection
+    const baseSup = await jsonReq(baseUrl, '/api/group-intake/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        waMessageId: 'wa.fix.sup.01',
+        chatId: customerOrdersGroupId,
+        senderPhone: '0501112233',
+        body: '10 שקים מלט אפור\nכתובת: הרצל 1',
+      }),
+    }, TEST_SECRET);
+    const updSup = await jsonReq(baseUrl, '/api/group-intake/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        waMessageId: 'wa.fix.sup.02',
+        chatId: customerOrdersGroupId,
+        senderPhone: '0501112233',
+        body: '10 שקים מלט אפור\n2 קופסאות מסמר 6\nכתובת: הרצל 1',
+      }),
+    }, TEST_SECRET);
+    const baseSupMon = baseSup.body.monitor as Record<string, unknown>;
+    const updSupMon = updSup.body.monitor as Record<string, unknown>;
+    assert.equal(updSupMon.possibleDuplicateOf, baseSupMon.id);
+    assert.equal(updSupMon.possibleUpdateOf, baseSupMon.id);
+    assert.equal(updSupMon.intakeStatus, 'MANUAL_REVIEW');
+
+    // Fix #11: Split suspect across consecutive records with ascending quantities on same SKU
+    for (let q = 1; q <= 3; q++) {
+      await jsonReq(baseUrl, '/api/group-intake/ingest', {
+        method: 'POST',
+        body: JSON.stringify({
+          waMessageId: `wa.fix.split.${q}`,
+          chatId: customerOrdersGroupId,
+          senderPhone: q % 2 === 0 ? '0501112233' : '0504445566',
+          body: `${q} יחידות בלוק איטונג 10\nכתובת: אתר ${q}`,
+        }),
+      }, TEST_SECRET);
+    }
+    const splitRec3 = booted.engine.monitors.findMonitorByWaMessageId('wa.fix.split.3');
+    assert.equal(splitRec3?.splitSuspect, true);
+    assert.equal(splitRec3?.intakeStatus, 'MANUAL_REVIEW');
+
+    // Fix #12: Duplicate SKU lines within same message + suspicious unit mismatch -> MANUAL_REVIEW
+    const dupSkuNorm = booted.engine.normalizer.normalize({ text: '2 שקים מלט אפור\n5 שקים מלט אפור' });
+    assert.equal(dupSkuNorm.duplicateSkuLines, true);
+    assert.equal(dupSkuNorm.hasManualReview, true);
+
+    const badUnitNorm = booted.engine.normalizer.normalize({ text: '3 קרטון בלוק איטונג 10' });
+    assert.equal(badUnitNorm.suspiciousUnitLines, true);
+    assert.equal(badUnitNorm.hasManualReview, true);
+
+    // Fix #15: Seed 24 legacy backfill monitors lacking customerMatchStatus & wrongly approved_for_comax -> quarantine non-destructively
+    const legacyIds: string[] = [];
+    for (let i = 1; i <= 24; i++) {
+      const m = await booted.engine.monitors.upsertMonitor({
+        customerPhone: '972501112233',
+        chatId: customerOrdersGroupId,
+        customerName: `לקוח ישן ${i}`,
+        customerNo: '71001',
+        sourceGroupId: customerOrdersGroupId,
+        sourceChannel: 'whatsapp_group',
+        kind: 'order',
+        rawRequestText: `הזמנת בקפיל ישנה ${i}`,
+        address: '',
+        depositsSummary: '',
+        unloadingType: '',
+        requestedTime: '',
+        status: i <= 15 ? 'approved_for_comax' : 'pending_rami_approval',
+        normalizedLines: [],
+        unrecognizedItems: [],
+      });
+      // Strip customerMatchStatus to simulate pre-fix backfill records
+      (m as unknown as Record<string, unknown>).customerMatchStatus = undefined;
+      legacyIds.push(m.id);
+    }
+    const qRes = await jsonReq(baseUrl, '/api/group-intake/quarantine-legacy', { method: 'POST', body: '{}' }, TEST_SECRET);
+    assert.equal(qRes.status, 200);
+    assert.ok(Number(qRes.body.quarantined) >= 24, 'All 24 legacy backfill records must be quarantined');
+    for (const id of legacyIds) {
+      const rec = booted.engine.monitors.getMonitor(id);
+      assert.ok(rec, 'Legacy backfill records must never be deleted');
+      assert.notEqual(rec?.status, 'approved_for_comax', 'No legacy record may stay approved_for_comax');
+      assert.equal(rec?.intakeStatus, 'MANUAL_REVIEW');
+      assert.ok(String(rec?.approvalReason || '').includes('שיוך לקוח לא מאומת'));
+    }
+
+    // Check every monitor has non-empty customerMatchStatus and bridge exposes required fix metadata
+    const finalBridge = await jsonReq(baseUrl, '/bridge/v1/order-monitors', {}, TEST_BRIDGE_TOKEN);
+    const finalList = finalBridge.body.orderMonitors as Array<Record<string, unknown>>;
+    assert.equal(finalBridge.body.personalDataFiltered, true);
+    for (const bm of finalList) {
+      assert.ok(bm.customerMatchStatus, 'Every bridge monitor must expose non-empty customerMatchStatus');
+      assert.ok('matchSource' in bm);
+      assert.ok(Array.isArray(bm.missingFields));
+      assert.ok('possibleDuplicateOf' in bm);
+    }
   } finally {
     await booted.stop();
     await fs.rm(tempDataDir, { recursive: true, force: true });

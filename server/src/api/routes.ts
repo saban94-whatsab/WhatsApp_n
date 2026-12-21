@@ -2,9 +2,11 @@ import type { Express } from 'express';
 import type { NoaEngine } from '../core/noa-engine.ts';
 import { createAuthMiddleware } from '../middleware/auth.ts';
 import {
+  createApprovedReplyAuthMiddleware,
   createBridgeReadOnlyAuthMiddleware,
   createControlWriteAuthMiddleware,
 } from '../middleware/bridge-auth.ts';
+import { createApprovedReplyRouter } from './approved-reply.ts';
 import { createBridgeRouter } from './bridge.ts';
 import { createChatRouter } from './chat.ts';
 import { createConfigRouter } from './config.ts';
@@ -21,6 +23,7 @@ export function registerApiRoutes(app: Express, engine: NoaEngine): void {
   const auth = createAuthMiddleware(engine.config);
   const bridgeReadAuth = createBridgeReadOnlyAuthMiddleware(engine.config);
   const controlWriteAuth = createControlWriteAuthMiddleware(engine.config);
+  const approvedReplyAuth = createApprovedReplyAuthMiddleware(engine.config);
 
   // Public health endpoints + authenticated status/live-snapshot/QR endpoints.
   app.use(createHealthRouter(engine, auth));
@@ -28,6 +31,10 @@ export function registerApiRoutes(app: Express, engine: NoaEngine): void {
   // Muse read-only control bridge (GET/HEAD /bridge/v1/* only, isolated MUSE_BRIDGE_TOKEN).
   app.use('/bridge/v1', bridgeReadAuth);
   app.use(createBridgeRouter(engine));
+
+  // Narrow approval-gated reply route (NOA_CONTROL_WRITE_TOKEN only, >=32 chars, closed CORS).
+  app.use('/control/v1', approvedReplyAuth);
+  app.use(createApprovedReplyRouter(engine));
 
   // Webhook uses Meta verify token challenge.
   app.use(createWebhooksRouter(engine));

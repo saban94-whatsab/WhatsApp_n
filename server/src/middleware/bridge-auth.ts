@@ -115,3 +115,69 @@ export function createControlWriteAuthMiddleware(config: ServerConfig) {
     next();
   };
 }
+
+/**
+ * Strict auth middleware for /control/v1/approved-reply* routes.
+ * - Accepts ONLY NOA_CONTROL_WRITE_TOKEN (NO fallback to NOA_SERVER_SECRET).
+ * - Fail-closed (503) if missing, shorter than 32 chars, or equal to bridgeReadOnlyToken.
+ * - Muse read-only bridge token is ALWAYS rejected with 403.
+ * - Loopback socket check (compatible with local Tailscale Serve proxy).
+ * - Constant-time token comparison.
+ */
+export function createApprovedReplyAuthMiddleware(config: ServerConfig) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    // Reject cross-origin preflights or CORS attempts with zero CORS headers.
+    if (req.method === 'OPTIONS') {
+      res.status(403).json({ ok: false, error: 'cors_disabled_for_control_route' });
+      return;
+    }
+
+    const expected = String(config.controlWriteToken || '').trim();
+    const readOnlyToken = String(config.bridgeReadOnlyToken || '').trim();
+    const supplied = extractBearerOrHeaderToken(req, ['x-control-token']);
+    const anySupplied =
+      supplied || extractBearerOrHeaderToken(req, ['x-bridge-token', 'x-api-key', 'x-noa-secret']);
+
+    // Hard separation: Muse read-only bridge token can NEVER access approved-reply routes.
+    if (
+      readOnlyToken &&
+      ((supplied && constantTimeTokenEqual(supplied, readOnlyToken)) ||
+        (anySupplied && constantTimeTokenEqual(anySupplied, readOnlyToken)))
+    ) {
+      res.status(403).json({
+        ok: false,
+        error: 'bridge_token_forbidden',
+      });
+      return;
+    }
+
+    // Fail-closed if dedicated NOA_CONTROL_WRITE_TOKEN is unset, too short, or collides with read token.
+    if (!expected || expected.length < 32 || (readOnlyToken && constantTimeTokenEqual(expected, readOnlyToken))) {
+      res.status(503).json({
+        ok: false,
+        error: 'control_write_token_not_configured',
+      });
+      return;
+    }
+
+    // Check raw socket address (Tailscale Serve connects via local loopback).
+    if (!isLoopbackSocket(req.socket.remoteAddress)) {
+      res.status(403).json({
+        ok: false,
+        error: 'control_route_loopback_only',
+      });
+      return;
+    }
+
+    if (!supplied || !constantTimeTokenEqual(supplied, expected)) {
+      res.status(401).json({
+        ok: false,
+        error: 'unauthorized',
+      });
+      return;
+    }
+
+    next();
+  };
+}
+

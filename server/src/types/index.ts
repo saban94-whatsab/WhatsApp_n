@@ -273,6 +273,10 @@ export interface NormalizedOrderPayload {
   blockedUnknownCustomer?: boolean;
   summaryLine?: string;
   hasManualReview?: boolean;
+  operationalNotes?: string[];
+  isDepositOnly?: boolean;
+  duplicateSkuLines?: boolean;
+  suspiciousUnitLines?: boolean;
 }
 
 export type OrderMonitorStatus =
@@ -280,11 +284,12 @@ export type OrderMonitorStatus =
   | 'needs_approval'
   | 'blocked_unknown_customer'
   | 'approved'
+  | 'approved_for_comax'
   | 'comax_recorded'
   | 'inquiry_only'
   | 'closed';
 
-export type GroupIntakeType = 'order' | 'inquiry' | 'delivery_share' | 'exception';
+export type GroupIntakeType = 'order' | 'inquiry' | 'delivery_share' | 'exception' | 'internal_note';
 export type GroupIntakeProcessingStatus =
   | 'RECEIVED'
   | 'ANALYZING'
@@ -295,8 +300,9 @@ export type GroupIntakeProcessingStatus =
   | 'FAILED'
   | 'SKIPPED_DUPLICATE';
 
-export type CustomerMatchStatus = 'matched' | 'ambiguous' | 'not_found' | 'management' | 'unknown';
+export type CustomerMatchStatus = 'matched' | 'unmatched' | 'ambiguous' | 'not_found' | 'management' | 'unknown';
 export type CustomerMatchSource = 'phone' | 'whatsapp_id' | 'customer_no' | 'company_name' | 'none';
+export type MatchSource = 'sender' | 'text' | 'quoted' | 'none';
 
 export interface OrderMonitorRecord {
   id: string;
@@ -309,6 +315,7 @@ export interface OrderMonitorRecord {
   companyName?: string;
   customerMatchStatus?: CustomerMatchStatus;
   customerMatchSource?: CustomerMatchSource;
+  matchSource?: MatchSource;
   candidateCustomers?: Array<{ customerNo: string; name: string }>;
   chatId: string;
   sourceGroupId: string;
@@ -320,6 +327,16 @@ export interface OrderMonitorRecord {
   intakeType?: GroupIntakeType;
   intakeStatus?: GroupIntakeProcessingStatus;
   missingItems?: string[];
+  missingFields?: string[];
+  possibleDuplicateOf?: string | null;
+  possibleUpdateOf?: string | null;
+  splitSuspect?: boolean;
+  splitSuspectOf?: string | null;
+  operationalNotes?: string[];
+  isInternalRecord?: boolean;
+  isDepositOnly?: boolean;
+  duplicateSkuLines?: boolean;
+  suspiciousUnitLines?: boolean;
   linkedTaskId?: string;
   isTest?: boolean;
   rawRequestText: string;
@@ -358,6 +375,7 @@ export interface ChatMessageRecord {
 export interface InquiryRecord {
   id: string;
   phoneKey: string;
+  chatId?: string;
   displayName: string;
   reason: string;
   summary: string;
@@ -371,11 +389,34 @@ export interface InquiryRecord {
   intakeType?: GroupIntakeType;
   intakeStatus?: GroupIntakeProcessingStatus;
   customerMatchStatus?: CustomerMatchStatus;
+  matchSource?: MatchSource;
+  missingFields?: string[];
+  possibleDuplicateOf?: string | null;
+  operationalNotes?: string[];
+  isInternalRecord?: boolean;
+  isDepositOnly?: boolean;
   linkedTaskId?: string;
   isTest?: boolean;
+  allowApprovedReplyTest?: boolean;
   createdAt: string;
   resolvedAt?: string;
   resolutionNote?: string;
+}
+
+export type ApprovedReplyStatus = 'pending' | 'sent' | 'failed' | 'rejected';
+
+export interface ApprovedReplyRecord {
+  corrId: string;
+  inquiryId: string;
+  textSha256: string;
+  status: ApprovedReplyStatus;
+  approvedAt: string;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+  sentAt?: string;
+  messageId?: string;
+  errorCode?: string;
 }
 
 export interface ServerConfig {
@@ -624,6 +665,8 @@ export interface IncomingWhatsappGroupMessage {
   senderPhone?: string;
   body?: string;
   caption?: string;
+  quotedText?: string;
+  quotedAuthor?: string;
   type?: string;
   hasMedia?: boolean;
   mediaType?: string;

@@ -18,6 +18,7 @@ import {
 import { resolveSafePath } from '../src/memory/json-atomic.ts';
 import { runMuseControlTests } from './muse-control-tests.ts';
 import { runWhatsappGroupIntakeTests } from './whatsapp-group-intake-tests.ts';
+import { runApprovedReplyTests } from './approved-reply-tests.ts';
 
 const TEST_SECRET = 'unit-test-secret-token-2026';
 const TEST_WEBHOOK_SECRET = 'unit-test-meta-app-secret-2026';
@@ -668,7 +669,7 @@ async function runTests(): Promise<void> {
     assert.ok(norm.lines.some((l) => l.sku === '10101' && l.quantity === 10));
     assert.ok(norm.lines.some((l) => l.sku === '60060'));
     assert.ok(norm.lines.some((l) => l.sku === '18075'));
-    assert.ok(norm.depositsSummary.includes('60060'));
+    assert.ok(!norm.depositsSummary.includes('60060'), 'Unapproved deposit 60060 must not be billed in approved depositsSummary');
     assert.ok(norm.transportSummary.includes('18075'));
 
     const selfEcho = await jsonRequest(
@@ -767,6 +768,7 @@ async function runTests(): Promise<void> {
 
     await runMuseControlTests();
     await runWhatsappGroupIntakeTests();
+    await runApprovedReplyTests();
 
     console.log('ALL_NOA_SERVER_TESTS_PASSED');
   } finally {

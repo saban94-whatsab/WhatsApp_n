@@ -59,6 +59,50 @@ export function isMetadataLine(rawLine: string, senderNameHint = ''): boolean {
   return false;
 }
 
+const OPERATIONAL_LINE_PATTERNS = [
+  /^(?:יטופל|טופל|בטיפול|אושר|מאושר|נשלח|סגור|בוצע|רשום|הוזמן|התקבל|קיבלתי|תודה|אוקיי|ok|סבבה|מעולה|מצוין|לבדוק|ממתין|בדרך|יצא\s+לדרך|כן|לא|סומן)[\s!.\-]*$/i,
+  /^הצבה\s+ל(?:יום\s+)?[א-ת'׳0-9\/.\-\s]+$/i,
+  /^מסלול\s*#?\s*\d+[\s\-–:a-zא-ת0-9]*$/i,
+  /^(?:מעקב|תזכורת|סטטוס|הערה\s+פנימית|לידיעתכם|נא\s+לטפל|נא\s+לאשר)[\s:!.\-]*$/i,
+  /^(?:הובלה\s+אושרה|תואם\s+עם\s+הלקוח|תואם\s+ליום|שולח\s+חוזר|העברתי\s+לסידור)/i,
+];
+
+export function isOperationalLine(rawLine: string): boolean {
+  const s = String(rawLine || '').trim();
+  if (!s) return false;
+  // Never discard lines that clearly contain a numbered product request with a unit
+  if (/\d+\s*(?:שק|שקים|משטח|משטחים|בלה|בלות|קופסה|קופסא|קופסאות|חבילה|חבילות|קרטון|קרטונים|דלי|דליים|גליל|גלילים|מ["״']?ק|לוח|לוחות|יח['׳]?|יחידות|ק["״']?ג|קג)/i.test(s)) {
+    return false;
+  }
+  return OPERATIONAL_LINE_PATTERNS.some((re) => re.test(s));
+}
+
+function normalizeUnitToken(unit: string): string {
+  const u = String(unit || '').trim().toLowerCase();
+  if (!u) return '';
+  if (/^(?:קופסה|קופסא|קופסאות|חבילה|חבילות|חב['׳]?)$/.test(u)) return 'חבילה';
+  if (/^(?:יח['׳]?|יחידה|יחידות)$/.test(u)) return "יח'";
+  if (/^(?:שק|שקים)$/.test(u)) return 'שק';
+  if (/^(?:משטח|משטחים)$/.test(u)) return 'משטח';
+  if (/^(?:בלה|בלות)$/.test(u)) return 'בלה';
+  if (/^(?:קרטון|קרטונים)$/.test(u)) return 'קרטון';
+  if (/^(?:דלי|דליים)$/.test(u)) return 'דלי';
+  if (/^(?:גליל|גלילים)$/.test(u)) return 'גליל';
+  if (/^(?:לוח|לוחות)$/.test(u)) return 'לוח';
+  if (/^(?:סט|סטים)$/.test(u)) return 'סט';
+  if (/^(?:ק["״']?ג|קג|kg)$/.test(u)) return 'ק"ג';
+  if (/^(?:מ["״']?ק|מק)$/.test(u)) return 'מ"ק';
+  if (/^(?:הובלה|הובלות)$/.test(u)) return 'הובלה';
+  return u;
+}
+
+export function isSuspiciousUnitMismatch(requestedUnitHint: string | undefined, catalogUnit: string): boolean {
+  const req = normalizeUnitToken(requestedUnitHint || '');
+  const cat = normalizeUnitToken(catalogUnit || '');
+  if (!req || !cat) return false;
+  return req !== cat;
+}
+
 const STRICT_PRIMARY_KEYWORDS = [
   'קזנובה',
   'רשת לבנה',
@@ -110,7 +154,7 @@ function extractQuantityStrict(line: string): { qty: number | null; unitHint?: s
     if (Number.isFinite(val) && val > 0 && val <= 10_000) return { qty: val };
   }
   // Priority 3: trailing number ONLY when NOT preceded by size keywords (e.g. "כפפות 10", "מסמר 6", "קוטר 60")
-  if (!/(?:מסמר|מסמרים|בורג|ברגים|דיבל|כפפות|מידה|קוטר|עובי|גודל|רוחב)\s+\d+(?:\.\d+)?\s*$/i.test(s)) {
+  if (!/(?:מסמר|מסמרים|בורג|ברגים|דיבל|כפפות|מידה|קוטר|עובי|גודל|רוחב|מסלול|יום)\s+\d+(?:\.\d+)?\s*$/i.test(s)) {
     const trailing = s.match(/\s+(\d+(?:\.\d+)?)\s*$/);
     if (trailing) {
       const val = Number(trailing[1]);
@@ -313,6 +357,7 @@ export class OrderNormalizer {
 
     const lines: NormalizedOrderLine[] = [];
     const unrecognizedItems: string[] = [];
+    const operationalNotes: string[] = [];
     const deposits: string[] = [];
     const pendingDepositNotes: string[] = [];
     const transports: string[] = [];
@@ -328,11 +373,17 @@ export class OrderNormalizer {
     let hasPalletDeposit60060 = false;
     let hasPalletDeposit60006 = false;
     let hasDeposit60004 = false;
+    let suspiciousUnitLines = false;
+    let duplicateSkuLines = false;
     let lineNumber = 0;
 
     // Stage B: Full product normalization against מילון_לוגסטי with strict schema & guardrails
     for (const rawLine of rawLines) {
       if (isMetadataLine(rawLine, senderName)) {
+        continue;
+      }
+      if (isOperationalLine(rawLine)) {
+        operationalNotes.push(rawLine);
         continue;
       }
       const match = this.matcher.matchProductFromCatalog(rawLine);
@@ -359,15 +410,24 @@ export class OrderNormalizer {
           reviewReasons.push('נדרש אימות סוג מלט מדויק (למשל 42.5 / משקל / מותג) לפני אישור מק״ט');
         }
 
-        // Guard against unverified weight-to-pack conversion (e.g., "חוט שזור 100 קג" vs package unit).
+        // Guard against suspicious unit mismatch (e.g., block in carton, bucket in roll, kg on pack unit).
         const requestedKg = qtyResult.unitHint === 'ק"ג';
         const catalogIsPackUnit = ['חבילה', 'קופסא', 'קופסה', 'בלה', 'משטח', 'שק'].includes(match.product.unit);
         const unverifiedKgConversion = requestedKg && catalogIsPackUnit && !/\/(\s*חב|ק["״']?ג\s+לחב)/.test(rawLine);
+        const unitMismatch = Boolean(
+          qtyResult.unitHint &&
+          !unverifiedKgConversion &&
+          isSuspiciousUnitMismatch(qtyResult.unitHint, match.product.unit),
+        );
         if (unverifiedKgConversion) {
+          suspiciousUnitLines = true;
           reviewReasons.push(`המרת ${qty ?? '?'} ק״ג ליחידת "${match.product.unit}" דורשת כלל מאומת או אישור ראמי`);
+        } else if (unitMismatch) {
+          suspiciousUnitLines = true;
+          reviewReasons.push(`יחידת מידה חשודה ("${qtyResult.unitHint}") אינה תואמת את יחידת הקטלוג ("${match.product.unit}")`);
         }
 
-        const isOk = !kwMismatch && !lowConfidence && !missingQty && !isAmbiguousCement && !unverifiedKgConversion;
+        const isOk = !kwMismatch && !lowConfidence && !missingQty && !isAmbiguousCement && !unverifiedKgConversion && !unitMismatch;
         const status: NormalizedLineStatus = isOk ? 'OK' : 'MANUAL_REVIEW';
         // Never present unverified / low-confidence / mismatched / ambiguous SKU as verified!
         const verifiedSku = kwMismatch || lowConfidence || isAmbiguousCement ? null : match.product.sku;
@@ -396,18 +456,18 @@ export class OrderNormalizer {
         const isFullPalletLine = match.product.unit === 'משטח' || verifiedSku === '60060' || verifiedSku === '60006';
 
         // Strict Deposit Rules:
-        // - 60002: ONLY on lines of type "בלה" (1:1 ratio)
+        // - 60002: ONLY on lines of type "בלה" (1:1 ratio) AND ONLY after Comax approval
         // - 60060 / 60006: ONLY on full pallets approved in Comax (never attach to 1 sack or single item)
-        // - Without Comax approval -> leave sheet deposit columns empty and note in הערות
+        // - Without Comax approval -> NEVER auto-attach deposit summary or sheet columns; note as pending only!
         if (!depositExempt && status === 'OK' && qty !== null && (activeDepositSku || isBaleLine)) {
           if (isBaleLine && (activeDepositSku === '60002' || !activeDepositSku || activeDepositSku === '60060')) {
             if (comaxApprovedDeposits) {
               baleDepositCount += qty;
               hasBaleDeposit = true;
+              deposits.push(`${qty}x ${match.product.name} (60002)`);
             } else {
               pendingDepositNotes.push(`פיקדון בלה 60002 (1:1 = ${qty}) ממתין לאישור קומקס`);
             }
-            deposits.push(`${qty}x ${match.product.name} (60002)`);
           } else if ((activeDepositSku === '60060' || activeDepositSku === '60006') && isFullPalletLine) {
             if (comaxApprovedDeposits) {
               if (activeDepositSku === '60060') {
@@ -417,21 +477,20 @@ export class OrderNormalizer {
                 palletDeposit60006Count += qty;
                 hasPalletDeposit60006 = true;
               }
+              deposits.push(`${qty}x ${match.product.name} (${activeDepositSku})`);
             } else {
               pendingDepositNotes.push(`פיקדון משטח ${activeDepositSku} (×${qty}) ממתין לאישור קומקס`);
             }
-            deposits.push(`${qty}x ${match.product.name} (${activeDepositSku})`);
           } else if (activeDepositSku === '60004' && isFullPalletLine && comaxApprovedDeposits) {
             deposit60004Count += qty;
             hasDeposit60004 = true;
             deposits.push(`${qty}x ${match.product.name} (60004)`);
           } else if (activeDepositSku === '60060' || activeDepositSku === '60006') {
-            // Do NOT attach pallet deposit to a sack or single item without Comax approval!
             pendingDepositNotes.push(`לא הוצמד פיקדון משטח (${activeDepositSku}) לשורת "${match.product.name}" (יחידה: ${match.product.unit}) — לבדיקה בקומקס`);
           }
         }
 
-        const effectiveUnit = unverifiedKgConversion && qtyResult.unitHint ? qtyResult.unitHint : match.product.unit;
+        const effectiveUnit = (unverifiedKgConversion || unitMismatch) && qtyResult.unitHint ? qtyResult.unitHint : match.product.unit;
         const unitOrDeposit = status === 'MANUAL_REVIEW'
           ? `MANUAL_REVIEW${reviewReasons.length ? ` (${reviewReasons.join('; ')})` : ''}`
           : depositExempt && activeDepositSku
@@ -492,13 +551,57 @@ export class OrderNormalizer {
       }
     }
 
+    // Deduplicate/flag duplicate SKU lines within the SAME message
+    // Merge ONLY when explicit qty and unit are identical; otherwise keep both and mark MANUAL_REVIEW.
+    const KNOWN_DEPOSIT_SKUS_ALL = new Set(['60002', '60004', '60006', '60060']);
+    const linesBySku = new Map<string, NormalizedOrderLine[]>();
+    for (const l of lines) {
+      if (!l.sku) continue;
+      const arr = linesBySku.get(l.sku) || [];
+      arr.push(l);
+      linesBySku.set(l.sku, arr);
+    }
+    const dropLineNumbers = new Set<number>();
+    for (const [skuKey, grpLines] of linesBySku.entries()) {
+      if (grpLines.length < 2) continue;
+      const first = grpLines[0];
+      const allExactIdentical = grpLines.every(
+        (g) => g.qty !== null && g.qty === first.qty && normalizeUnitToken(g.unit) === normalizeUnitToken(first.unit),
+      );
+      if (allExactIdentical) {
+        for (let i = 1; i < grpLines.length; i += 1) {
+          dropLineNumbers.add(grpLines[i].lineNumber);
+          operationalNotes.push(`שורת מק״ט כפולה זהה (${skuKey} × ${first.qty} ${first.unit}) אוחדה`);
+        }
+      } else {
+        duplicateSkuLines = true;
+        for (const g of grpLines) {
+          g.status = 'MANUAL_REVIEW';
+          g.matched = false;
+          const dupReason = `שורות מק״ט כפולות (${skuKey}) עם כמות או יחידה שונה — נדרש אימות`;
+          g.reviewReason = g.reviewReason ? `${g.reviewReason}; ${dupReason}` : dupReason;
+          g.unitOrDeposit = `MANUAL_REVIEW (${g.reviewReason})`;
+          if (!unrecognizedItems.includes(g.rawLine)) unrecognizedItems.push(g.rawLine);
+        }
+      }
+    }
+    const finalLines = dropLineNumbers.size > 0
+      ? lines.filter((l) => !dropLineNumbers.has(l.lineNumber)).map((l, idx) => ({ ...l, lineNumber: idx + 1 }))
+      : lines;
+
+    // Detect deposit-only messages (no real product lines)
+    const isDepositSkuOrText = (l: NormalizedOrderLine) =>
+      Boolean((l.sku && KNOWN_DEPOSIT_SKUS_ALL.has(l.sku)) || /(?:פיקדון|פקדון|60002|60004|60006|60060)/.test(l.raw_match));
+    const nonDepositLines = finalLines.filter((l) => !isDepositSkuOrText(l));
+    const isDepositOnly = finalLines.length > 0 && nonDepositLines.length === 0;
+
     const depositsSummary = depositExempt
       ? 'פטור מפקדון (כן) — לפי כרטיס לקוח'
       : deposits.join(', ');
 
-    const hasManualReview = lines.some((l) => l.status === 'MANUAL_REVIEW');
-    const hasMatchedProduct = lines.some((l) => l.matched);
-    const looksLikeOrder = hasMatchedProduct || /הזמנה|להזמין|לשלוח|תביא|צריך\s+\d|אספקה|להוסיף|תוסיף/.test(rawText);
+    const hasManualReview = finalLines.some((l) => l.status === 'MANUAL_REVIEW') || isDepositOnly || duplicateSkuLines || suspiciousUnitLines;
+    const hasMatchedProduct = nonDepositLines.some((l) => l.matched);
+    const looksLikeOrder = !isDepositOnly && (hasMatchedProduct || (nonDepositLines.length > 0 && /הזמנה|להזמין|לשלוח|תביא|צריך\s+\d|אספקה|להוסיף|תוסיף/.test(rawText)));
     const kind: NormalizedOrderPayload['kind'] = looksLikeOrder ? 'order' : 'inquiry';
 
     const totalWeightTons = Number((totalWeightKg / 1000).toFixed(3));
@@ -665,7 +768,7 @@ export class OrderNormalizer {
       senderName,
       sourceGroupId,
       normalizedText,
-      lines,
+      lines: finalLines,
       unrecognizedItems,
       depositsSummary,
       transportSummary: transports.join(', '),
@@ -685,6 +788,10 @@ export class OrderNormalizer {
       blockedUnknownCustomer,
       summaryLine,
       hasManualReview,
+      operationalNotes,
+      isDepositOnly,
+      duplicateSkuLines,
+      suspiciousUnitLines,
     };
   }
 }

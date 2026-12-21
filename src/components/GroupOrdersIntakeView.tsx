@@ -982,6 +982,28 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
                             TEST
                           </span>
                         )}
+                        {monitor.isInternalRecord && (
+                          <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-900">
+                            רשומה פנימית
+                          </span>
+                        )}
+                        {monitor.isDepositOnly && (
+                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                            פיקדון בלבד
+                          </span>
+                        )}
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                            monitor.customerMatchStatus === 'matched'
+                              ? 'bg-emerald-100 text-emerald-900'
+                              : monitor.customerMatchStatus === 'ambiguous'
+                                ? 'bg-orange-100 text-orange-900'
+                                : 'bg-rose-100 text-rose-900'
+                          }`}
+                        >
+                          לקוח: {monitor.customerMatchStatus || 'unmatched'}
+                          {monitor.matchSource && monitor.matchSource !== 'none' ? ` (${monitor.matchSource})` : ''}
+                        </span>
                       </div>
 
                       {/* Unboxed metadata line */}
@@ -1052,6 +1074,38 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
                   <div className="rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-800 whitespace-pre-wrap leading-relaxed">
                     {monitor.rawRequestText}
                   </div>
+
+                  {/* Gate Blockers / Missing Fields / Duplicate / Split / Operational Notes */}
+                  {((monitor.missingFields && monitor.missingFields.length > 0) ||
+                    monitor.possibleDuplicateOf ||
+                    monitor.possibleUpdateOf ||
+                    monitor.splitSuspect ||
+                    (monitor.operationalNotes && monitor.operationalNotes.length > 0)) && (
+                    <div className="rounded-lg border border-rose-200 bg-rose-50/70 px-3 py-2 text-xs text-rose-950 space-y-1">
+                      {monitor.possibleDuplicateOf && (
+                        <div className="font-semibold">
+                          חשד כפילות / עדכון מול רשומה: <span className="font-mono">{monitor.possibleUpdateOf || monitor.possibleDuplicateOf}</span>
+                        </div>
+                      )}
+                      {monitor.splitSuspect && (
+                        <div className="font-semibold">
+                          חשד לפיצול הודעה (אותו מק״ט בכמויות עולות){monitor.splitSuspectOf ? ` מול ${monitor.splitSuspectOf}` : ''}
+                        </div>
+                      )}
+                      {monitor.missingFields && monitor.missingFields.length > 0 && (
+                        <div>
+                          <span className="font-bold">חוסרים לחסימת קומקס: </span>
+                          <span>{monitor.missingFields.join(' · ')}</span>
+                        </div>
+                      )}
+                      {monitor.operationalNotes && monitor.operationalNotes.length > 0 && (
+                        <div className="text-slate-700">
+                          <span className="font-bold">הערות תפעוליות (לא שורות מוצר): </span>
+                          <span>{monitor.operationalNotes.join(' · ')}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Exception / Deposits Alert */}
                   {(monitor.exceptionReason || monitor.openDepositsSummary) && (
@@ -1187,17 +1241,43 @@ export const GroupOrdersIntakeView: React.FC<GroupOrdersIntakeViewProps> = ({
                   {/* Actions Row */}
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      {monitor.status === 'pending_rami_approval' && (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void onApproveOrderMonitor(monitor)}
-                          className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-                        >
-                          <ClipboardCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>אשר להזנה בקומקס</span>
-                        </button>
-                      )}
+                      {monitor.status === 'pending_rami_approval' && (() => {
+                        const gateMissing: string[] = [];
+                        if (monitor.customerMatchStatus !== 'matched' || !String(monitor.customerNo || '').trim()) {
+                          gateMissing.push('חסר שיוך לקוח ודאי ומספר לקוח');
+                        }
+                        if (monitor.verifiedItems.filter((v) => v.sku).length === 0) {
+                          gateMissing.push('אין שורת מוצר מאומתת');
+                        }
+                        if (monitor.unrecognizedItems.length > 0) {
+                          gateMissing.push('קיימים פריטים לא מזוהים');
+                        }
+                        if (!String(monitor.targetSite || '').trim()) {
+                          gateMissing.push('כתובת אתר חסרה');
+                        }
+                        if (monitor.possibleDuplicateOf || monitor.possibleUpdateOf || monitor.splitSuspect) {
+                          gateMissing.push('קיים חשד כפילות / פיצול פתוח');
+                        }
+                        if (monitor.duplicateSkuLines || monitor.suspiciousUnitLines) {
+                          gateMissing.push('שורות מק״ט כפולות או יחידה חשודה');
+                        }
+                        if (monitor.intakeType === 'inquiry' || monitor.intakeType === 'internal_note' || monitor.isInternalRecord || monitor.isDepositOnly) {
+                          gateMissing.push('פנייה / רשומה פנימית / פיקדון בלבד');
+                        }
+                        const blockedByGate = gateMissing.length > 0;
+                        return (
+                          <button
+                            type="button"
+                            disabled={isBusy || blockedByGate}
+                            title={blockedByGate ? `חסום לקומקס: ${gateMissing.join(' · ')}` : 'עומד בשער קומקס'}
+                            onClick={() => void onApproveOrderMonitor(monitor)}
+                            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                          >
+                            <ClipboardCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{blockedByGate ? `חסום לקומקס (${gateMissing[0]})` : 'אשר להזנה בקומקס'}</span>
+                          </button>
+                        );
+                      })()}
 
                       <button
                         type="button"

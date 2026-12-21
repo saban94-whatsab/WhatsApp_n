@@ -193,7 +193,7 @@ export interface OrderUnrecognizedItem {
   matchedAtIL?: string;
 }
 
-export type IntakeClassification = 'order' | 'inquiry';
+export type IntakeClassification = 'order' | 'inquiry' | 'delivery_share' | 'exception' | 'internal_note';
 
 export interface OrderMonitorDoc {
   id: string;
@@ -202,9 +202,23 @@ export interface OrderMonitorDoc {
   rawPhone: string;
   customerNo: string;
   accountName?: string;
+  companyName?: string;
   comaxCustomerId?: string;
   senderName?: string;
   contactName: string;
+  customerMatchStatus?: 'matched' | 'unmatched' | 'ambiguous' | 'not_found' | 'management' | 'unknown';
+  matchSource?: 'sender' | 'text' | 'quoted' | 'none';
+  missingFields?: string[];
+  possibleDuplicateOf?: string | null;
+  possibleUpdateOf?: string | null;
+  splitSuspect?: boolean;
+  splitSuspectOf?: string | null;
+  operationalNotes?: string[];
+  isInternalRecord?: boolean;
+  isDepositOnly?: boolean;
+  duplicateSkuLines?: boolean;
+  suspiciousUnitLines?: boolean;
+  intakeStatus?: string;
   sourceGroupId?: string;
   sourceGroupName?: string;
   waMessageId?: string;

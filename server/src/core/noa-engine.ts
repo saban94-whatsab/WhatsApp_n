@@ -1,4 +1,5 @@
 import type { ServerConfig } from '../types/index.ts';
+import { ApprovedReplyStore } from '../memory/approved-reply-store.ts';
 import { ContactMemoryStore } from '../memory/contact-memory.ts';
 import { ControlCorrectionStore } from '../memory/control-correction-store.ts';
 import { OrderMonitorStore } from '../memory/order-monitor-store.ts';
@@ -28,6 +29,7 @@ export class NoaEngine {
   readonly monitors: OrderMonitorStore;
   readonly businessEvents: BusinessEventsIndex;
   readonly controlCorrections: ControlCorrectionStore;
+  readonly approvedReplies: ApprovedReplyStore;
   readonly webhookIdempotency: WebhookIdempotencyStore;
   readonly catalog: CatalogMatcher;
   readonly customerRegistry: CustomerSiteRegistry;
@@ -54,6 +56,7 @@ export class NoaEngine {
     this.monitors = new OrderMonitorStore({ dataDir: config.dataDir });
     this.businessEvents = new BusinessEventsIndex({ dataDir: config.dataDir });
     this.controlCorrections = new ControlCorrectionStore({ dataDir: config.dataDir });
+    this.approvedReplies = new ApprovedReplyStore({ dataDir: config.dataDir });
     this.webhookIdempotency = new WebhookIdempotencyStore({ dataDir: config.dataDir });
     this.catalog = new CatalogMatcher(undefined, config.dataDir);
     this.customerRegistry = new CustomerSiteRegistry({ dataDir: config.dataDir });
@@ -102,6 +105,7 @@ export class NoaEngine {
       this.monitors.init(),
       this.businessEvents.init(),
       this.controlCorrections.init(),
+      this.approvedReplies.init(),
       this.webhookIdempotency.init(),
       this.dynamicConfig.init(),
       this.catalog.init(),
@@ -120,6 +124,7 @@ export class NoaEngine {
       this.monitors.flush(),
       this.businessEvents.flush(),
       this.controlCorrections.flush(),
+      this.approvedReplies.flush(),
       this.webhookIdempotency.flush(),
       this.dynamicConfig.flush(),
       this.customerRegistry.flush(),

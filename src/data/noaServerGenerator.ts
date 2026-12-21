@@ -222,6 +222,17 @@ const csvEnv = (name, def = '') => String(process.env[name] || def).split(',').m
 // ==============================================================================
 const NOA_DYNAMIC_CONFIG_URL = process.env.NOA_DYNAMIC_CONFIG_URL || ${JSON.stringify(configEndpointUrl)};
 const NOA_SERVER_SECRET = process.env.NOA_SERVER_SECRET || '';
+const NOA_BRIDGE_READ_TOKEN = process.env.NOA_BRIDGE_READ_TOKEN || process.env.MUSE_BRIDGE_TOKEN || '';
+const NOA_CONTROL_WRITE_TOKEN = process.env.NOA_CONTROL_WRITE_TOKEN || '';
+const SERVER_HOST = '127.0.0.1';
+const ALLOWED_ORIGINS = new Set([
+  'https://wts-app-noa.vercel.app',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  ...csvEnv('ALLOWED_ORIGINS', '')
+]);
 const NOA_CONTACTS_API_URL = process.env.NOA_CONTACTS_API_URL || (
   NOA_DYNAMIC_CONFIG_URL
     ? NOA_DYNAMIC_CONFIG_URL.replace(/\\/api\\/noa\\/config(?:\\?.*)?$/i, '/api/noa/contacts')
@@ -4716,12 +4727,108 @@ function getOrderMonitorStatusLabelServer(status) {
   }
 }
 
+const LEGACY_BACKFILL_REVIEW_REASON_SERVER = 'שיוך לקוח לא מאומת — ממתין לתיקון ולאימות מול הודעה מקורית';
+const KNOWN_DEPOSIT_SKUS_SERVER = new Set(['60002', '60004', '60006', '60060']);
+const INTERNAL_STAFF_GROUP_IDS_SERVER = new Set([
+  '972505227724-1495359481@g.us',
+  '120363425596690234@g.us',
+  '972505227724-1444274028@g.us',
+  '120363029681391313@g.us'
+]);
+const INTERNAL_STAFF_ROLES_SERVER = new Set(['employee', 'manager', 'admin', 'staff', 'owner']);
+
+function evaluateComaxApprovalGateServer(rec = {}) {
+  const missing = [];
+  if (rec.customerMatchStatus !== 'matched' || !String(rec.customerNo || '').trim()) {
+    missing.push('שיוך לקוח ודאי עם מספר לקוח חסר');
+  }
+  const verified = Array.isArray(rec.verifiedItems) ? rec.verifiedItems : [];
+  const validProducts = verified.filter((v) => {
+    const sku = String(v?.sku || '').trim();
+    const nm = String(v?.name || v?.productName || '');
+    return sku && sku !== 'GEN' && !KNOWN_DEPOSIT_SKUS_SERVER.has(sku) && !/הובל|מנוף/.test(nm) && v?.status !== 'MANUAL_REVIEW';
+  });
+  if (validProducts.length === 0) {
+    missing.push('חסרה לפחות שורת מוצר אחת מאומתת');
+  }
+  const unrec = Array.isArray(rec.unrecognizedItems) ? rec.unrecognizedItems : [];
+  if (unrec.length > 0 || verified.some((v) => v?.status === 'MANUAL_REVIEW')) {
+    missing.push('קיימים פריטים לא מזוהים או שורות לבדיקה ידנית');
+  }
+  if (!String(rec.address || rec.targetSite || '').trim()) {
+    missing.push('כתובת אתר חסרה');
+  }
+  if (rec.possibleDuplicateOf) {
+    missing.push('חשד לכפילות תוכן פתוח');
+  }
+  if (rec.possibleUpdateOf) {
+    missing.push('חשד לעדכון של הזמנה קודמת');
+  }
+  if (rec.splitSuspect) {
+    missing.push('חשד לפיצול הודעה (אותו מק״ט בכמויות עולות)');
+  }
+  if (rec.duplicateSkuLines) {
+    missing.push('קיימות שורות מק״ט כפולות לא מאוחדות');
+  }
+  if (rec.suspiciousUnitLines) {
+    missing.push('קיימות שורות עם יחידת מידה חשודה');
+  }
+  if (rec.intakeType === 'inquiry') {
+    missing.push('רשומת פנייה ללא הזמנה אינה מקודמת לקומקס');
+  }
+  if (rec.intakeType === 'internal_note' || rec.isInternalRecord) {
+    missing.push('רשומה פנימית אינה הזמנת לקוח');
+  }
+  if (rec.intakeType === 'delivery_share') {
+    missing.push('רשומת שיתוף/תעודה אינה הזמנה לקומקס');
+  }
+  if (rec.isDepositOnly) {
+    missing.push('שורת פיקדון בלבד ללא מוצרים אינה הזמנה');
+  }
+  return { allowed: missing.length === 0, missingFields: missing };
+}
+
+function quarantineLegacyBackfillMonitorsServer() {
+  let quarantined = 0;
+  for (const m of orderMonitorsStore) {
+    const isGroupRecord = Boolean(m.sourceGroupId || m.triggerSource === 'whatsapp_orders_group' || m.sourceChannel === 'whatsapp_group');
+    if (!isGroupRecord) continue;
+    const missingMatchStatus = !m.customerMatchStatus;
+    const gate = evaluateComaxApprovalGateServer(m);
+    const invalidApproved = m.status === 'approved_for_comax' && !gate.allowed;
+    if (missingMatchStatus || invalidApproved) {
+      if (!m.customerMatchStatus) m.customerMatchStatus = 'unmatched';
+      if (!m.matchSource) m.matchSource = 'none';
+      if (m.status === 'approved_for_comax') {
+        m.status = 'pending_rami_approval';
+        m.statusLabel = getOrderMonitorStatusLabelServer(m.status);
+      }
+      m.intakeStatus = 'MANUAL_REVIEW';
+      const updatedGate = evaluateComaxApprovalGateServer(m);
+      m.missingFields = Array.from(new Set([...(Array.isArray(m.missingFields) ? m.missingFields : []), ...updatedGate.missingFields]));
+      if (!String(m.approvalReason || '').includes(LEGACY_BACKFILL_REVIEW_REASON_SERVER)) {
+        m.approvalReason = m.approvalReason
+          ? \`\${LEGACY_BACKFILL_REVIEW_REASON_SERVER} · \${m.approvalReason}\`
+          : LEGACY_BACKFILL_REVIEW_REASON_SERVER;
+      }
+      m.updatedAt = new Date().toISOString();
+      m.updatedAtMs = Date.now();
+      quarantined += 1;
+    }
+  }
+  if (quarantined > 0) {
+    saveOrderMonitorsStore();
+  }
+  return { total: orderMonitorsStore.length, quarantined };
+}
+
 function ensureOrderMonitorsLoaded() {
   if (orderMonitorsLoaded) return orderMonitorsStore;
   orderMonitorsLoaded = true;
   ensureMemoryDirs();
   const saved = readJsonSafe(ORDER_MONITORS_FILE, null);
   orderMonitorsStore = Array.isArray(saved) ? saved : [];
+  quarantineLegacyBackfillMonitorsServer();
   return orderMonitorsStore;
 }
 
@@ -5235,11 +5342,12 @@ function parseOrderLineSkuQtyUnitServer(line = '') {
   }
 
   const trailingNum = working.match(/^(.+?)\\s*(?:[-–—×*:]|\\bכמות\\s*[:\\-]?)\\s*(\\d+(?:\\.\\d+)?)\\s*$/);
-  if (trailingNum && trailingNum[1].trim().length >= 2 && !/^(?:008|107|181|235|603|700|980|18|16|15|25|28)$/.test(trailingNum[2])) {
+  if (trailingNum && trailingNum[1].trim().length >= 2 && !/(?:מסלול|יום|קוטר|מידה)\\s*$/i.test(trailingNum[1].trim()) && !/^(?:008|107|181|235|603|700|980|18|16|15|25|28|42\\.5)$/.test(trailingNum[2])) {
     return {
       explicitSku,
       lineNumber,
       qty: Math.max(0.1, Number(trailingNum[2]) || 1),
+      hasExplicitQty: true,
       unit: /בלה|באלה|סומסום|טיט/i.test(working)
         ? 'בלה'
         : /מכולה/i.test(working)
@@ -5261,6 +5369,7 @@ function parseOrderLineSkuQtyUnitServer(line = '') {
       explicitSku,
       lineNumber,
       qty: Math.max(0.1, Number(leadingNum[1]) || 1),
+      hasExplicitQty: true,
       unit: /בלה|באלה|סומסום|טיט/i.test(working)
         ? 'בלה'
         : /מכולה/i.test(working)
@@ -5281,7 +5390,8 @@ function parseOrderLineSkuQtyUnitServer(line = '') {
   return {
     explicitSku,
     lineNumber,
-    qty: 1,
+    qty: null,
+    hasExplicitQty: false,
     unit: /בלה|באלה|סומסום|טיט/i.test(working)
       ? 'בלה'
       : /מכולה/i.test(working)
@@ -5290,7 +5400,7 @@ function parseOrderLineSkuQtyUnitServer(line = '') {
           ? 'דלי'
           : /לטקס|sikalatex/i.test(working)
             ? "ג'ריקן"
-            : "יח'",
+            : '',
     cleanText: working || line
   };
 }
@@ -5344,6 +5454,34 @@ function matchFromBuiltInLogisticsDict(queryText, explicitSku = '') {
   return null;
 }
 
+function isOperationalLineServer(line = '') {
+  const clean = String(line || '').replace(/^[\\-*•\\s]+/, '').trim();
+  if (!clean) return false;
+  return /^(?:יטופל|טופל|טופלה|בטיפול|אושר|מאושר|הוזן|בוצע|סגור|הוקצה|הצבה\\s+ליום\\s+[א-ת0-9]+|מסלול\\s+\\d+|נשלח\\s+לסידור|עודכן\\s+סידור|התקבל|הועבר\\s+לטיפול)(?:\\b|\\s|$|[.,!])/i.test(clean);
+}
+
+function isSuspiciousUnitMismatchServer(requestedUnit = '', catalogUnit = '', productName = '') {
+  const req = normalizeOrderUnitServer(requestedUnit || '');
+  const cat = normalizeOrderUnitServer(catalogUnit || '');
+  const name = String(productName || '');
+  if (!req) return false;
+  if (/בלוק/.test(name) && /קרטון|גליל/.test(req)) return true;
+  if (/דלי|פריימר|אקווה/.test(name) && /גליל|קרטון/.test(req)) return true;
+  if (/קרטון/.test(cat) && /גליל|שק|בלה/.test(req)) return true;
+  if (/חבילה|קופסה/.test(cat) && /ק["״]?ג|קג|ליטר|גליל/.test(req)) return true;
+  if (cat && req && cat !== req && !(cat === "יח'" || req === "יח'")) {
+    if ((/משטח/.test(cat) && /שק|בלה/.test(req)) || (/שק/.test(cat) && /משטח/.test(req))) return false;
+    return true;
+  }
+  return false;
+}
+
+function isDepositLineServer(line = '', sku = '') {
+  const cleanSku = String(sku || '').trim();
+  if (KNOWN_DEPOSIT_SKUS_SERVER.has(cleanSku)) return true;
+  return /(?:\\b60002\\b|\\b60004\\b|\\b60006\\b|\\b60060\\b|פיקדון|פקדון|משטח\\s*סבן)/i.test(String(line || ''));
+}
+
 async function parseOrderMaterialsServer(rawText = '', preExtractedLines = null, senderName = '') {
   const rawLines = Array.isArray(preExtractedLines)
     ? preExtractedLines
@@ -5352,15 +5490,25 @@ async function parseOrderMaterialsServer(rawText = '', preExtractedLines = null,
   const extraSenders = senderName ? [senderName] : [];
   const verifiedItems = [];
   const unrecognizedItems = [];
+  const operationalNotes = [];
+  let suspiciousUnitLines = false;
+  let sawDepositLine = false;
 
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i];
     if (isSenderOrMetadataLine(line, extraSenders)) continue;
+    if (isOperationalLineServer(line)) {
+      operationalNotes.push(String(line).trim());
+      continue;
+    }
     const parsed = parseOrderLineSkuQtyUnitServer(line);
     const requestedQty = parsed.qty;
     const requestedUnit = parsed.unit;
     const cleanedDesc = parsed.cleanText || line;
     const lineWithoutLeadingQty = line.replace(/^\\s*\\d+(?:\\.\\d+)?\\s+(?:של\\s+)?/, '').trim();
+    if (isDepositLineServer(line, parsed.explicitSku)) {
+      sawDepositLine = true;
+    }
 
     let matchedProd = parsed.explicitSku
       ? await matchProductFromCatalog(parsed.explicitSku).catch(() => null)
@@ -5387,26 +5535,34 @@ async function parseOrderMaterialsServer(rawText = '', preExtractedLines = null,
     }
 
     if (matchedProd && (matchedProd.sku || matchedProd.name) && Number.isFinite(requestedQty) && requestedQty > 0) {
-      const resolvedUnit = normalizeOrderUnitServer(
-        requestedUnit && requestedUnit !== "יח'"
-          ? requestedUnit
-          : (matchedProd.unit || requestedUnit || "יח'")
-      );
+      const resolvedSku = String(matchedProd.sku || parsed.explicitSku || '').trim();
+      const resolvedName = String(matchedProd.name || cleanedDesc).trim();
+      const unitMismatch = isSuspiciousUnitMismatchServer(requestedUnit, matchedProd.unit || '', resolvedName);
+      if (unitMismatch) suspiciousUnitLines = true;
+      const resolvedUnit = unitMismatch
+        ? normalizeOrderUnitServer(requestedUnit)
+        : normalizeOrderUnitServer(
+            requestedUnit && requestedUnit !== "יח'"
+              ? requestedUnit
+              : (matchedProd.unit || requestedUnit || "יח'")
+          );
       const resolvedDeposit = normalizeDepositFieldServer(
         matchedProd.deposit,
-        \`\${matchedProd.name || cleanedDesc} \${resolvedUnit}\`
+        \`\${resolvedName} \${resolvedUnit}\`
       );
-      const resolvedName = String(matchedProd.name || cleanedDesc).trim();
+      if (isDepositLineServer(line, resolvedSku)) sawDepositLine = true;
       verifiedItems.push({
         id: \`vi_\${Date.now().toString(36)}_\${i}\`,
         lineNumber: parsed.lineNumber || verifiedItems.length + 1,
         rawText: line,
-        sku: String(matchedProd.sku || parsed.explicitSku || 'GEN').trim(),
+        sku: resolvedSku || 'GEN',
         name: resolvedName,
         productName: resolvedName,
         qty: requestedQty,
         quantity: requestedQty,
         unit: resolvedUnit,
+        status: unitMismatch ? 'MANUAL_REVIEW' : 'OK',
+        reviewReason: unitMismatch ? \`יחידת מידה חשודה מול הקטלוג (\${requestedUnit} ≠ \${matchedProd.unit || ''})\` : undefined,
         unitOrDeposit: resolvedDeposit && !/^ללא/i.test(resolvedDeposit)
           ? \`\${resolvedUnit} (\${resolvedDeposit})\`
           : resolvedUnit,
@@ -5416,11 +5572,12 @@ async function parseOrderMaterialsServer(rawText = '', preExtractedLines = null,
         matchedBy: parsed.explicitSku ? 'exact_sku_and_catalog' : 'catalog_and_dictionary'
       });
     } else if (!isSenderOrMetadataLine(line, extraSenders)) {
+      const hasValidQty = Number.isFinite(requestedQty) && requestedQty > 0;
       unrecognizedItems.push({
         id: \`ui_\${Date.now().toString(36)}_\${i}_\${nodeCrypto.randomBytes(2).toString('hex')}\`,
         rawText: line,
-        requestedQty: Number.isFinite(requestedQty) && requestedQty > 0 ? requestedQty : 1,
-        requestedUnit,
+        requestedQty: hasValidQty ? requestedQty : null,
+        requestedUnit: requestedUnit || '',
         status: 'unrecognized',
         statusLabel: 'לא מזוהה / לבדיקה',
         assignedSku: parsed.explicitSku || '',
@@ -5429,7 +5586,46 @@ async function parseOrderMaterialsServer(rawText = '', preExtractedLines = null,
     }
   }
 
-  return { verifiedItems, unrecognizedItems };
+  // Duplicate SKU lines inside same message: merge ONLY when explicit qty & unit are identical; else flag MANUAL_REVIEW
+  let duplicateSkuLines = false;
+  const dedupedVerified = [];
+  const bySku = new Map();
+  for (const item of verifiedItems) {
+    const skuKey = String(item.sku || '').trim();
+    if (!skuKey || skuKey === 'GEN') {
+      dedupedVerified.push(item);
+      continue;
+    }
+    const prev = bySku.get(skuKey);
+    if (!prev) {
+      bySku.set(skuKey, item);
+      dedupedVerified.push(item);
+    } else if (prev.qty === item.qty && prev.unit === item.unit) {
+      // Exact identical duplicate line -> keep single entry
+      continue;
+    } else {
+      duplicateSkuLines = true;
+      prev.status = 'MANUAL_REVIEW';
+      item.status = 'MANUAL_REVIEW';
+      prev.reviewReason = prev.reviewReason || 'שורות מק״ט כפולות באותה הודעה עם כמות/יחידה שונה';
+      item.reviewReason = item.reviewReason || 'שורות מק״ט כפולות באותה הודעה עם כמות/יחידה שונה';
+      dedupedVerified.push(item);
+    }
+  }
+
+  const nonDepositProductCount =
+    dedupedVerified.filter((v) => !KNOWN_DEPOSIT_SKUS_SERVER.has(String(v.sku || '')) && !isDepositLineServer(v.rawText || v.name || '', v.sku)).length +
+    unrecognizedItems.filter((u) => !isDepositLineServer(u.rawText || '', u.assignedSku)).length;
+  const isDepositOnly = sawDepositLine && nonDepositProductCount === 0;
+
+  return {
+    verifiedItems: dedupedVerified,
+    unrecognizedItems,
+    operationalNotes,
+    duplicateSkuLines,
+    suspiciousUnitLines,
+    isDepositOnly
+  };
 }
 
 function findOrderMonitorByIdOrPhone(idOrPhone) {
@@ -5739,25 +5935,45 @@ function classifyIntakeTypeServer({
   verifiedItems = [],
   unrecognizedItems = [],
   exceptionType = 'none',
-  sourceGroupId = ''
+  sourceGroupId = '',
+  operationalNotes = [],
+  isDepositOnly = false,
+  isInternalGroup = false
 } = {}) {
   const norm = normalizeHebrewServer(rawText || '');
   const nonContainerVerified = (verifiedItems || []).filter(
-    (v) => v.sku !== 'CONT-SWAP' && !/החלפת\\s*מכולה/i.test(v.name || '')
+    (v) => v.sku !== 'CONT-SWAP' && !KNOWN_DEPOSIT_SKUS_SERVER.has(String(v.sku || '')) && !/החלפת\\s*מכולה/i.test(v.name || '')
   );
   const isDeliveryShareSignal =
     String(sourceGroupId || '').trim() === '120363029681391313@g.us' ||
     /(?:צילום\\s*תעודה|תעודת\\s*משלוח|שיתוף\\s*(?:מיקום|נסיעה)|יצאתי\\s*לנסיעה|waze|maps\\.google|הוכחת\\s*מסירה)/i.test(norm);
 
-  const hasExplicitOrderKeywordsAndQty =
-    /(?:\\[\\d{3,6}\\]|מק"?ט\\s*\\d{3,6}|\\b(?:מלט|בטון|איטונג|בלוק|בלוקים|חול|שומשום|חצץ|סומסום|מצע|טיט|דבק|סופר\\s*7|ad\\s*700|פח|פלטה|משטח|משטחים|שק|שקים|בלה|בלות|גליל|גלילים|קרטון)\\b)/i.test(norm) &&
-    /\\d+/.test(norm);
-
   if (isDeliveryShareSignal && nonContainerVerified.length === 0) {
     return {
-      intakeType: 'inquiry',
-      label: 'פניה',
+      intakeType: 'delivery_share',
+      label: 'שיתוף/תעודה',
       reason: 'תיעוד נסיעה / צילום תעודת משלוח / שיתוף מיקום מהשטח'
+    };
+  }
+  if (isDepositOnly) {
+    return {
+      intakeType: 'inquiry',
+      label: 'פיקדון בלבד',
+      reason: 'שורת פיקדון בלבד ללא מוצרים — אינה הזמנה וממתינה לבדיקה ידנית'
+    };
+  }
+  if (nonContainerVerified.length === 0 && (unrecognizedItems || []).length === 0 && (operationalNotes || []).length > 0) {
+    return {
+      intakeType: 'internal_note',
+      label: 'הערה פנימית',
+      reason: 'הודעה תפעולית פנימית ללא שורות מוצר להזמנה'
+    };
+  }
+  if (isInternalGroup && nonContainerVerified.length === 0 && (unrecognizedItems || []).length === 0) {
+    return {
+      intakeType: 'internal_note',
+      label: 'הערה פנימית',
+      reason: 'הודעה מקבוצה פנימית ללא לקוח או מוצרים מזוהים'
     };
   }
   if (nonContainerVerified.length > 0) {
@@ -5767,6 +5983,10 @@ function classifyIntakeTypeServer({
       reason: \`זוהו \${nonContainerVerified.length} שורות מוצר/מק״ט מאומתות להזמנה\`
     };
   }
+
+  const hasExplicitOrderKeywordsAndQty =
+    /(?:\\[\\d{3,6}\\]|מק"?ט\\s*\\d{3,6}|\\b(?:מלט|בטון|איטונג|בלוק|בלוקים|חול|שומשום|חצץ|סומסום|מצע|טיט|דבק|סופר\\s*7|ad\\s*700|פח|פלטה|משטח|משטחים|שק|שקים|בלה|בלות|גליל|גלילים|קרטון)\\b)/i.test(norm) &&
+    /\\d+/.test(norm);
 
   const isQuestionOrLogistics =
     exceptionType === 'container_swap' ||
@@ -5817,6 +6037,63 @@ function shouldNormalizeCustomerInquiryServer(text, effectiveLocation = null, cu
   return true;
 }
 
+function detectDuplicateUpdateOrSplitServer({ sourceGroupId = '', verifiedItems = [], rawRequestText = '', nowMs = Date.now(), excludeId = '' }) {
+  const windowMs = 2 * 60 * 60 * 1000;
+  let possibleDuplicateOf = null;
+  let possibleUpdateOf = null;
+  let splitSuspect = false;
+  let splitSuspectOf = null;
+
+  const sigOf = (items = []) => items.map((v) => \`\${String(v.sku || '').trim()}:\${Number(v.qty || 0)}:\${String(v.unit || '').trim()}\`).filter((s) => !s.startsWith(':')).sort();
+  const currSig = sigOf(verifiedItems);
+  const currNormText = String(rawRequestText || '').replace(/\\s+/g, ' ').trim();
+  const currSkuQty = new Map();
+  for (const v of verifiedItems) {
+    const sku = String(v.sku || '').trim();
+    if (sku && sku !== 'GEN' && Number.isFinite(Number(v.qty))) {
+      currSkuQty.set(sku, Number(v.qty));
+    }
+  }
+
+  for (const prev of orderMonitorsStore) {
+    if (!prev || prev.id === excludeId) continue;
+    if (sourceGroupId && String(prev.sourceGroupId || '') !== String(sourceGroupId)) continue;
+    const prevMs = Number(prev.createdAtMs || 0);
+    if (!prevMs || Math.abs(nowMs - prevMs) > windowMs) continue;
+
+    const prevNormText = String(prev.rawRequestText || '').replace(/\\s+/g, ' ').trim();
+    if (currNormText && prevNormText && currNormText === prevNormText && !possibleDuplicateOf) {
+      possibleDuplicateOf = prev.id;
+    }
+
+    const prevItems = Array.isArray(prev.verifiedItems) ? prev.verifiedItems : [];
+    const prevSig = sigOf(prevItems);
+    if (currSig.length > 0 && prevSig.length > 0) {
+      if (currSig.length === prevSig.length && currSig.every((s, idx) => s === prevSig[idx])) {
+        possibleDuplicateOf = possibleDuplicateOf || prev.id;
+      } else if (currSig.length > prevSig.length && prevSig.every((s) => currSig.includes(s))) {
+        possibleDuplicateOf = possibleDuplicateOf || prev.id;
+        possibleUpdateOf = possibleUpdateOf || prev.id;
+      }
+    }
+
+    if (currSkuQty.size > 0 && prevItems.length > 0) {
+      for (const pv of prevItems) {
+        const sku = String(pv.sku || '').trim();
+        if (!sku || !currSkuQty.has(sku)) continue;
+        const currQ = currSkuQty.get(sku);
+        const prevQ = Number(pv.qty || 0);
+        if (prevQ > 0 && currQ > prevQ && currQ - prevQ <= 2 && currSig.length <= 2 && prevItems.length <= 2) {
+          splitSuspect = true;
+          splitSuspectOf = splitSuspectOf || prev.id;
+        }
+      }
+    }
+  }
+
+  return { possibleDuplicateOf, possibleUpdateOf, splitSuspect, splitSuspectOf };
+}
+
 async function upsertOrderMonitorFromInput({
   rawPhone = '',
   rawChatId = '',
@@ -5827,6 +6104,10 @@ async function upsertOrderMonitorFromInput({
   intakeType = '',
   intakeTypeReason = '',
   rawRequestText = '',
+  quotedText = '',
+  quotedAuthor = '',
+  isInternalGroup = false,
+  senderRole = '',
   address = '',
   unloadingType = '',
   requestedTime = '',
@@ -5840,9 +6121,11 @@ async function upsertOrderMonitorFromInput({
   }
   ensureOrderMonitorsLoaded();
   const meta = extractOrderMetadataServer(rawRequestText);
+  const quotedMeta = quotedText ? extractOrderMetadataServer(quotedText) : {};
   const matchedGroup = findWatchedOrderGroupServer(sourceGroupId, sourceGroupName);
   const resolvedGroupId = String(sourceGroupId || matchedGroup?.id || '').trim();
   const resolvedGroupName = String(sourceGroupName || matchedGroup?.name || '').trim();
+  const internalGroupFlag = Boolean(isInternalGroup || INTERNAL_STAFF_GROUP_IDS_SERVER.has(resolvedGroupId));
 
   const cleanPhoneInput = String(rawPhone || '').includes('@g.us') ? '' : String(rawPhone || '').trim();
   const cleanChatInput = String(rawChatId || '').includes('@g.us') ? '' : String(rawChatId || '').trim();
@@ -5870,58 +6153,61 @@ async function upsertOrderMonitorFromInput({
     const existingByWaId = orderMonitorsStore.find((m) => m.waMessageId && m.waMessageId === cleanWaId);
     if (existingByWaId) return existingByWaId;
   }
-  const recentDup = orderMonitorsStore.find((m) =>
-    m.phoneKey === phoneKey &&
-    String(m.sourceGroupId || '') === resolvedGroupId &&
-    String(m.rawRequestText || '').trim() === normReqText &&
-    Math.abs(Date.now() - Number(m.createdAtMs || 0)) < 120000
-  );
-  if (recentDup) {
-    return recentDup;
-  }
 
   const isSyntheticGroupKey = phoneKey.startsWith('grp_');
-  let contactDoc = isSyntheticGroupKey ? null : readContactMemoryDisk(phoneKey);
-  if (!isSyntheticGroupKey && !phoneKey.startsWith('lid_')) {
-    for (const rawId of [...meta.whatsappIds, cleanChatInput, cleanPhoneInput]) {
-      const lidKey = normalizeContactPhoneKey(rawId);
-      if (lidKey && lidKey.startsWith('lid_') && lidKey !== phoneKey) {
-        const orphanLidDoc = readContactMemoryDisk(lidKey);
-        if (orphanLidDoc) {
-          contactDoc = contactDoc
-            ? mergeContactMemoryDocs(contactDoc, orphanLidDoc, phoneKey)
-            : mergeContactMemoryDocs(orphanLidDoc, {}, phoneKey);
-          try {
-            const orphanPath = contactFilePath(lidKey);
-            if (fs.existsSync(orphanPath)) fs.unlinkSync(orphanPath);
-            contactMemoryCache.delete(lidKey);
-          } catch {}
-        }
-      }
-    }
-  }
+  const isStaffSender = INTERNAL_STAFF_ROLES_SERVER.has(String(senderRole || '').toLowerCase());
+  let contactDoc = (isSyntheticGroupKey || isStaffSender) ? null : readContactMemoryDisk(phoneKey);
 
-  let resolvedName = String(
-    meta.accountName ||
-    customerName ||
-    contactDoc?.identity?.displayName ||
-    meta.senderName ||
-    contactDoc?.business_context?.companyName ||
-    meta.companyName ||
-    (resolvedGroupName ? \`פנייה מ-\${resolvedGroupName}\` : '') ||
-    ''
-  ).trim();
-  let resolvedCustomerNo = String(customerNo || meta.customerId || contactDoc?.business_context?.customerNo || '').trim();
-  let pastOrdersSummary = '';
+  // Strict customer attribution from current message -> quotedText -> staff/internal guard -> sender identity ONLY (NEVER from group name or nearby messages)
+  let resolvedName = '';
+  let resolvedCustomerNo = String(customerNo || '').trim();
+  let customerMatchStatus = 'unmatched';
+  let matchSource = 'none';
+  let candidateCustomers = [];
 
-  if (!isSyntheticGroupKey && (!resolvedName || !resolvedCustomerNo)) {
+  if (meta.customerId || meta.accountName || meta.companyName) {
+    resolvedName = String(meta.accountName || meta.companyName || customerName || '').trim();
+    resolvedCustomerNo = String(resolvedCustomerNo || meta.customerId || '').trim();
+    matchSource = 'text';
+    customerMatchStatus = resolvedCustomerNo ? 'matched' : 'unmatched';
+  } else if (quotedMeta.customerId || quotedMeta.accountName || quotedMeta.companyName) {
+    resolvedName = String(quotedMeta.accountName || quotedMeta.companyName || '').trim();
+    resolvedCustomerNo = String(resolvedCustomerNo || quotedMeta.customerId || '').trim();
+    matchSource = 'quoted';
+    customerMatchStatus = resolvedCustomerNo ? 'matched' : 'unmatched';
+  } else if (internalGroupFlag || isStaffSender) {
+    // Internal dispatch group or staff without explicit customer in text/quoted: NEVER inherit staff or group name as customer
+    resolvedName = '';
+    resolvedCustomerNo = '';
+    matchSource = 'none';
+    customerMatchStatus = isStaffSender && !internalGroupFlag ? 'management' : 'unmatched';
+  } else if (!isSyntheticGroupKey) {
+    resolvedName = String(customerName || contactDoc?.identity?.displayName || contactDoc?.business_context?.companyName || meta.senderName || '').trim();
+    resolvedCustomerNo = String(resolvedCustomerNo || contactDoc?.business_context?.customerNo || '').trim();
     const custRes = await callSabanBackend('find_customer', { phone: phoneKey, sender_phone: phoneKey }).catch(() => null);
     if (custRes?.found) {
-      resolvedName = resolvedName || String(custRes.customerName || custRes.firstName || '').trim();
-      resolvedCustomerNo = resolvedCustomerNo || String(custRes.customerNo || '').trim();
+      if (Array.isArray(custRes.candidates) && custRes.candidates.length > 1) {
+        customerMatchStatus = 'ambiguous';
+        candidateCustomers = custRes.candidates.map((c) => ({
+          customerNo: String(c.customerNo || ''),
+          name: String(c.customerName || c.name || '')
+        }));
+        resolvedCustomerNo = '';
+        matchSource = 'sender';
+      } else {
+        resolvedName = resolvedName || String(custRes.customerName || custRes.firstName || '').trim();
+        resolvedCustomerNo = resolvedCustomerNo || String(custRes.customerNo || '').trim();
+        matchSource = 'sender';
+        customerMatchStatus = resolvedCustomerNo ? 'matched' : 'unmatched';
+      }
+    } else if (resolvedCustomerNo) {
+      matchSource = 'sender';
+      customerMatchStatus = 'matched';
     }
   }
-  if (!isSyntheticGroupKey) {
+
+  let pastOrdersSummary = '';
+  if (!isSyntheticGroupKey && customerMatchStatus === 'matched') {
     const ordersRes = await callSabanBackend('get_orders', { phone: phoneKey }).catch(() => null);
     if (ordersRes?.ok && Array.isArray(ordersRes.orders) && ordersRes.orders.length > 0) {
       pastOrdersSummary = \`\${ordersRes.orders.length} תעודות משלוח קודמות\`;
@@ -5929,33 +6215,58 @@ async function upsertOrderMonitorFromInput({
   }
 
   const exceptionInfo = detectLogisticsExceptionServer(rawRequestText);
-  const { verifiedItems, unrecognizedItems } = await parseOrderMaterialsServer(rawRequestText, meta.productLines, meta.senderName);
+  const parsedMaterials = await parseOrderMaterialsServer(rawRequestText, meta.productLines, meta.senderName);
+  const { verifiedItems, unrecognizedItems, operationalNotes, duplicateSkuLines, suspiciousUnitLines, isDepositOnly } = parsedMaterials;
   const depositsSummary = extractDepositsSummaryServer(rawRequestText, verifiedItems);
   const intakeInfo = classifyIntakeTypeServer({
     rawText: rawRequestText,
     verifiedItems,
     unrecognizedItems,
     exceptionType: exceptionInfo.exceptionType,
-    sourceGroupId: resolvedGroupId
+    sourceGroupId: resolvedGroupId,
+    operationalNotes,
+    isDepositOnly,
+    isInternalGroup: internalGroupFlag
   });
-  const finalIntakeType = (intakeType === 'order' || intakeType === 'inquiry') ? intakeType : intakeInfo.intakeType;
+  const finalIntakeType = (intakeType === 'order' || intakeType === 'inquiry' || intakeType === 'delivery_share' || intakeType === 'internal_note')
+    ? intakeType
+    : intakeInfo.intakeType;
   const finalIntakeReason = String(intakeTypeReason || intakeInfo.reason || '').slice(0, 240);
 
-  const requiresApproval = Boolean(exceptionInfo.hasException || unrecognizedItems.length > 0 || Boolean(depositsSummary));
-  const initialStatus = requiresApproval ? 'pending_rami_approval' : 'approved_for_comax';
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
+  const dupInfo = detectDuplicateUpdateOrSplitServer({
+    sourceGroupId: resolvedGroupId,
+    verifiedItems,
+    rawRequestText: normReqText,
+    nowMs
+  });
+
   const hasCraneInItems = verifiedItems.some((v) => v.sku === '18075' || /מנוף/.test(v.name || ''));
-  const resolvedAddress = String(
-    address ||
-    meta.targetSite ||
-    (verifiedItems.some((v) => v.sku === '18075') ? 'רמת גן-גבעתיים' : '')
-  ).slice(0, 300);
-  const resolvedUnloading = String(
-    unloadingType ||
-    meta.unloadingType ||
-    (hasCraneInItems ? 'מנוף' : '')
-  ).slice(0, 80);
+  // NEVER invent address from SKU 18075!
+  const resolvedAddress = String(address || meta.targetSite || '').slice(0, 300);
+  const resolvedUnloading = String(unloadingType || meta.unloadingType || (hasCraneInItems ? 'מנוף' : '')).slice(0, 80);
+
+  const isInternalRecord = finalIntakeType === 'internal_note' || (internalGroupFlag && customerMatchStatus !== 'matched' && verifiedItems.length === 0);
+  // NEVER auto-approve incoming records to approved_for_comax
+  const initialStatus = 'pending_rami_approval';
+
+  const draftGate = evaluateComaxApprovalGateServer({
+    customerMatchStatus,
+    customerNo: resolvedCustomerNo,
+    verifiedItems,
+    unrecognizedItems,
+    address: resolvedAddress,
+    possibleDuplicateOf: dupInfo.possibleDuplicateOf,
+    possibleUpdateOf: dupInfo.possibleUpdateOf,
+    splitSuspect: dupInfo.splitSuspect,
+    duplicateSkuLines,
+    suspiciousUnitLines,
+    intakeType: finalIntakeType,
+    isInternalRecord,
+    isDepositOnly
+  });
+  const intakeStatus = draftGate.allowed ? 'READY_FOR_RAMI' : 'MANUAL_REVIEW';
 
   const monitor = {
     id: \`ord_\${nowMs.toString(36)}_\${nodeCrypto.randomBytes(2).toString('hex')}\`,
@@ -5970,13 +6281,27 @@ async function upsertOrderMonitorFromInput({
     sourceGroupName: resolvedGroupName || undefined,
     intakeType: finalIntakeType,
     intakeTypeReason: finalIntakeReason,
-    customerName: resolvedName || phoneKey,
-    contactName: resolvedName || phoneKey,
-    accountName: meta.accountName || meta.companyName || resolvedName || phoneKey,
-    comaxCustomerId: meta.customerId || resolvedCustomerNo || '',
+    intakeStatus,
+    customerName: resolvedName || '',
+    contactName: resolvedName || '',
+    accountName: meta.accountName || resolvedName || '',
+    comaxCustomerId: resolvedCustomerNo || '',
     senderName: meta.senderName || '',
-    companyName: meta.companyName || contactDoc?.business_context?.companyName || '',
+    companyName: meta.companyName || (customerMatchStatus === 'matched' ? (contactDoc?.business_context?.companyName || '') : ''),
     customerNo: resolvedCustomerNo,
+    customerMatchStatus,
+    matchSource,
+    candidateCustomers: candidateCustomers.length > 0 ? candidateCustomers : undefined,
+    missingFields: draftGate.missingFields,
+    possibleDuplicateOf: dupInfo.possibleDuplicateOf,
+    possibleUpdateOf: dupInfo.possibleUpdateOf,
+    splitSuspect: dupInfo.splitSuspect,
+    splitSuspectOf: dupInfo.splitSuspectOf,
+    operationalNotes,
+    isInternalRecord,
+    isDepositOnly,
+    duplicateSkuLines,
+    suspiciousUnitLines,
     pastOrdersSummary,
     rawRequestText: String(rawRequestText || '').slice(0, 3000),
     address: resolvedAddress,
@@ -5986,14 +6311,16 @@ async function upsertOrderMonitorFromInput({
     notes: [
       resolvedGroupName ? \`קבוצת מקור: \${resolvedGroupName}\` : '',
       meta.senderName ? \`איש קשר/שולח: \${meta.senderName}\` : '',
-      meta.orderNumber ? \`הזמנת מקור בקומקס: #\${meta.orderNumber}\` : ''
+      meta.orderNumber ? \`הזמנת מקור בקומקס: #\${meta.orderNumber}\` : '',
+      operationalNotes.length ? \`הערות תפעול: \${operationalNotes.join(' | ')}\` : ''
     ].filter(Boolean).join(' · '),
     status: initialStatus,
     statusLabel: getOrderMonitorStatusLabelServer(initialStatus),
-    exceptionFlag: exceptionInfo.hasException,
+    exceptionFlag: exceptionInfo.hasException || dupInfo.splitSuspect || Boolean(dupInfo.possibleDuplicateOf) || duplicateSkuLines || suspiciousUnitLines,
     exceptionType: exceptionInfo.exceptionType,
-    exceptionReason: exceptionInfo.reason,
-    requiresDepositCheck: Boolean(depositsSummary),
+    exceptionReason: exceptionInfo.reason || (dupInfo.splitSuspect ? 'חשד לפיצול הזמנה בכמויות עולות' : dupInfo.possibleUpdateOf ? 'חשד לעדכון הזמנה קודמת' : dupInfo.possibleDuplicateOf ? 'חשד לכפילות תוכן' : ''),
+    approvalReason: draftGate.allowed ? '' : draftGate.missingFields.join(' · '),
+    requiresDepositCheck: Boolean(depositsSummary || isDepositOnly),
     depositsSummary,
     openDepositsSummary: depositsSummary,
     verifiedItems,
@@ -6003,7 +6330,7 @@ async function upsertOrderMonitorFromInput({
     inquiryOpened: Boolean(resolvedGroupId) || exceptionInfo.hasException || triggerSource === 'whatsapp_orders_group' || triggerSource === 'whatsapp_customer_inquiry',
     waMessageId: cleanWaId || undefined,
     triggerSource,
-    sourceChannel: triggerSource === 'ui_ingest' ? 'manual' : 'whatsapp',
+    sourceChannel: triggerSource === 'ui_ingest' ? 'manual' : (resolvedGroupId ? 'whatsapp_group' : 'whatsapp'),
     localTimestamp: formatIsraelTimestampFull(nowMs),
     localTimeIL: formatIsraelTimestampFull(nowMs),
     createdAt: nowIso,
@@ -6017,8 +6344,7 @@ async function upsertOrderMonitorFromInput({
   saveOrderMonitorsStore();
   broadcastOrderMonitorSSE(monitor);
 
-  if (!isSyntheticGroupKey) {
-    // שמירה / עדכון אוטומטי של הלקוח במאגר הלקוחות (דיסק + ענן) ואיחוד @lid בכל פנייה
+  if (!isSyntheticGroupKey && !isStaffSender && customerMatchStatus === 'matched') {
     const safeIdentifiers = Array.from(new Set([
       phoneKey,
       cleanPhoneInput,
@@ -6029,50 +6355,38 @@ async function upsertOrderMonitorFromInput({
       contactDoc = createEmptyContactMemory(phoneKey, safeIdentifiers);
       contactDoc.identity.role = 'business';
       contactDoc.identity.displayName = resolvedName || phoneKey;
-      console.log(\`👤 [מאגר לקוחות] נשמר לקוח חדש במאגר: \${contactDoc.identity.displayName} (\${phoneKey})\`);
-    } else {
-      contactDoc.rawIdentifiers = Array.from(new Set([...(contactDoc.rawIdentifiers || []), ...safeIdentifiers])).slice(0, 25);
-      if (resolvedName && (!contactDoc.identity?.displayName || contactDoc.identity.displayName === phoneKey)) {
-        contactDoc.identity.displayName = resolvedName;
-      }
-      if (!contactDoc.identity?.role || contactDoc.identity.role === 'unknown') {
-        contactDoc.identity.role = 'business';
-      }
     }
     linkContactAliases(phoneKey, safeIdentifiers);
-
     recordContactTurn(contactDoc, {
       role: 'user',
       text: triggerSource === 'whatsapp_orders_group' ? normReqText : '',
-      mediaSummary: resolvedGroupName ? \`קבוצת \${resolvedGroupName} [\${finalIntakeType === 'order' ? 'הזמנה' : 'פניה'}]\` : '',
-      stage: initialStatus === 'pending_rami_approval' ? 'RAMI_APPROVAL_WAIT' : 'COMAX_READY',
+      mediaSummary: resolvedGroupName ? \`קבוצת \${resolvedGroupName} [\${finalIntakeType}]\` : '',
+      stage: 'RAMI_APPROVAL_WAIT',
       intent: finalIntakeType === 'order' ? 'GROUP_CUSTOMER_ORDER' : 'GROUP_CUSTOMER_INQUIRY',
       businessPatch: {
-        customerNo: resolvedCustomerNo || contactDoc.business_context?.customerNo || '',
+        customerNo: resolvedCustomerNo,
         companyName: resolvedName || contactDoc.business_context?.companyName || '',
         sites: resolvedAddress ? [resolvedAddress] : [],
         defaultUnloading: resolvedUnloading || contactDoc.business_context?.defaultUnloading || '',
-        openOrdersSummary: \`[\${monitor.localTimestamp}] [\${finalIntakeType === 'order' ? 'הזמנה' : 'פניה'}] \${String(rawRequestText || '').slice(0, 220)}\`,
+        openOrdersSummary: \`[\${monitor.localTimestamp}] [\${finalIntakeType}] \${String(rawRequestText || '').slice(0, 220)}\`,
         lastOrderAt: nowIso
       },
       syncCloud: true
     });
   }
 
-  // תיעוד הפנייה במאגר הפניות החיות של הסוכנת (agentState.customerInquiries)
   if (!Array.isArray(agentState.customerInquiries)) {
     agentState.customerInquiries = [];
   }
   const inqId = \`inq_\${monitor.id}\`;
   if (!agentState.customerInquiries.some((x) => x.id === inqId)) {
-    const typeTag = finalIntakeType === 'order' ? 'הזמנה' : 'פניה';
     agentState.customerInquiries.unshift({
       id: inqId,
       phone: phoneKey,
       phoneKey,
-      contactName: resolvedGroupName ? \`\${resolvedName || phoneKey} · \${resolvedGroupName}\` : (resolvedName || phoneKey),
+      contactName: resolvedGroupName ? \`\${resolvedName || 'לקוח לא מזוהה'} · \${resolvedGroupName}\` : (resolvedName || 'לקוח לא מזוהה'),
       scope: 'business',
-      summary: \`[\${typeTag}] \${String(rawRequestText || '').slice(0, 480)}\`,
+      summary: \`[\${finalIntakeType}] \${String(rawRequestText || '').slice(0, 480)}\`,
       status: 'handed_off',
       timestamp: nowIso
     });
@@ -6083,30 +6397,6 @@ async function upsertOrderMonitorFromInput({
   if (notifyRamiFlag && !agentState.allMuted) {
     const alertText = formatOrderMonitorWhatsAppAlert(monitor);
     notifyRami(alertText).catch(() => {});
-    const typeEmojiTitle = finalIntakeType === 'order' ? '📦 הזמנה' : '💬 פניה';
-    sendOneSignalPushToRami({
-      title: monitor.exceptionFlag
-        ? \`🚨 חריג [\${typeEmojiTitle}] · \${resolvedGroupName || monitor.customerName}\`
-        : resolvedGroupName
-          ? \`\${typeEmojiTitle} מקבוצת \${resolvedGroupName} · \${monitor.customerName}\`
-          : \`\${typeEmojiTitle} לראמי · \${monitor.customerName}\`,
-      message: [
-        finalIntakeReason,
-        monitor.exceptionReason || \`\${verifiedItems.length} מזוהים · \${unrecognizedItems.length} לבדיקה\`,
-        monitor.depositsSummary || ''
-      ].filter(Boolean).join(' · '),
-      dedupKey: \`order_monitor:\${monitor.id}\`,
-      category: monitor.exceptionFlag ? 'handoff' : 'task',
-      url: '/?screen=group_intake',
-      ignoreMute: true,
-      data: {
-        monitorId: monitor.id,
-        phoneKey: monitor.phoneKey,
-        status: monitor.status,
-        sourceGroupId: resolvedGroupId,
-        intakeType: finalIntakeType
-      }
-    }).catch(() => {});
   }
 
   return monitor;
@@ -6115,9 +6405,23 @@ async function upsertOrderMonitorFromInput({
 function approveOrderMonitorServer(idOrPhone, actor = 'ראמי') {
   const m = findOrderMonitorByIdOrPhone(idOrPhone);
   if (!m) return null;
+  const gate = evaluateComaxApprovalGateServer(m);
+  if (m.status !== 'comax_recorded' && (m.sourceGroupId || m.sourceChannel === 'whatsapp_group') && !gate.allowed) {
+    m.status = 'pending_rami_approval';
+    m.statusLabel = getOrderMonitorStatusLabelServer(m.status);
+    m.intakeStatus = 'MANUAL_REVIEW';
+    m.missingFields = gate.missingFields;
+    m.approvalReason = gate.missingFields.join(' · ');
+    m.updatedAt = new Date().toISOString();
+    m.updatedAtMs = Date.now();
+    saveOrderMonitorsStore();
+    broadcastOrderMonitorSSE(m);
+    return { blocked: true, missingFields: gate.missingFields, monitor: m };
+  }
   if (m.status !== 'comax_recorded') {
     m.status = 'approved_for_comax';
     m.statusLabel = getOrderMonitorStatusLabelServer(m.status);
+    m.intakeStatus = 'READY_FOR_RAMI';
   }
   m.ramiApprovedAt = new Date().toISOString();
   m.ramiApprovedBy = actor;
@@ -6155,16 +6459,16 @@ function matchOrderUnrecognizedItemServer(idOrPhone, { itemId = '', itemIndex = 
     qty: Number(target.requestedQty || 1),
     quantity: Number(target.requestedQty || 1),
     unit: String(unit || target.requestedUnit || 'יחידה').trim(),
+    status: 'OK',
     depositLabel: '',
     depositNote: '',
     source: 'manual_match',
     matchedBy: 'rami_manual'
   });
 
-  if (m.status === 'pending_rami_approval' && !m.exceptionFlag && m.unrecognizedItems.length === 0) {
-    m.status = 'approved_for_comax';
-    m.statusLabel = getOrderMonitorStatusLabelServer(m.status);
-  }
+  const gate = evaluateComaxApprovalGateServer(m);
+  m.missingFields = gate.missingFields;
+  m.intakeStatus = gate.allowed ? 'READY_FOR_RAMI' : 'MANUAL_REVIEW';
   m.updatedAt = new Date().toISOString();
   m.updatedAtMs = Date.now();
   syncOrderMonitorToRamiTask(m);
@@ -8186,6 +8490,10 @@ async function handleRamiControlCommand(msg) {
       await replyTarget(\`⚠️ לא נמצאה רשומת ניטור עבור "\${approveCmd[1]}". שלח "ממתינים" לרשימה.\`);
       return true;
     }
+    if (updated.blocked) {
+      await replyTarget(\`🛑 לא ניתן לאשר לקומקס: \${(updated.missingFields || []).join(' · ')}\`);
+      return true;
+    }
     await replyTarget(formatOrderMonitorWhatsAppAlert(updated, { headline: 'אושר על ידי רמי — מוכן להזנה בקומקס ✅' }));
     return true;
   }
@@ -8356,18 +8664,35 @@ async function handleRamiControlCommand(msg) {
 // ==============================================================================
 const PORT = Number(process.env.BRIDGE_PORT || process.env.PORT || 3001);
 const app = express();
-// תמיכה מלאה בחיבור מעמודי HTTPS (Vercel / AI Studio) אל http://localhost:3001 (Chrome Private Network Access) + מנהרות ngrok/cloudflared
+// CORS קשיח לפי Allowlist בלבד (אין שימוש ב-wildcard *) + סגירת CORS מוחלטת ב-/control/v1/*
 app.use((req, res, next) => {
+  const reqPath = String(req.path || '');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  if (reqPath.startsWith('/control/v1') || reqPath.startsWith('/bridge/v1')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+  if (reqPath.startsWith('/control/v1')) {
+    res.charset = 'utf-8';
+    if (req.method === 'OPTIONS') {
+      return res.status(403).json({ ok: false, error: 'cors_disabled_for_control_route' });
+    }
+    return next();
+  }
+
   const origin = req.headers.origin;
-  res.setHeader('Access-Control-Allow-Origin', origin || '*');
-  res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+  if (origin && ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, Accept, Last-Event-ID, X-Requested-With, X-API-Key, Cache-Control, Pragma, ngrok-skip-browser-warning, bypass-tunnel-reminder'
+    'Content-Type, Authorization, Accept, Last-Event-ID, X-Requested-With, X-API-Key, X-Bridge-Token, Cache-Control, Pragma'
   );
   res.setHeader('Access-Control-Max-Age', '86400');
-  if (req.headers['access-control-request-private-network'] === 'true') {
+  if (origin && ALLOWED_ORIGINS.has(origin) && req.headers['access-control-request-private-network'] === 'true') {
     res.setHeader('Access-Control-Allow-Private-Network', 'true');
   }
   res.charset = 'utf-8';
@@ -8376,9 +8701,79 @@ app.use((req, res, next) => {
   }
   return next();
 });
-app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+function extractHeaderTokenServer(req) {
+  const auth = String(req.headers.authorization || '').trim();
+  if (/^Bearer\\s+/i.test(auth)) return auth.replace(/^Bearer\\s+/i, '').trim();
+  return String(req.headers['x-bridge-token'] || req.headers['x-api-key'] || '').trim();
+}
+
+function extractControlHeaderTokenServer(req) {
+  const auth = String(req.headers.authorization || '').trim();
+  if (/^Bearer\\s+/i.test(auth)) return auth.replace(/^Bearer\\s+/i, '').trim();
+  return String(req.headers['x-control-token'] || '').trim();
+}
+
+function isLoopbackRemoteSocketServer(rawAddr) {
+  const ip = String(rawAddr || '').trim();
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+}
+
+function timingSafeTokenEqualServer(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length === 0 || ba.length !== bb.length) return false;
+  return nodeCrypto.timingSafeEqual(ba, bb);
+}
+
+// אימות קשיח לגשר Muse לקריאה בלבד (/bridge/v1/*), אימות נפרד ל-/control/v1/* וחסימת טוקן הגשר בשאר הנתיבים
+app.use((req, res, next) => {
+  const reqPath = String(req.path || '');
+  const suppliedToken = extractHeaderTokenServer(req);
+  const isBridgePath = reqPath.startsWith('/bridge/v1');
+  const isControlPath = reqPath.startsWith('/control/v1');
+
+  if (isBridgePath) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return res.status(405).json({ ok: false, readOnly: true, error: 'method_not_allowed_readonly_bridge' });
+    }
+    if (!NOA_BRIDGE_READ_TOKEN || NOA_BRIDGE_READ_TOKEN.length < 32) {
+      return res.status(503).json({ ok: false, readOnly: true, error: 'bridge_token_not_configured' });
+    }
+    if (!suppliedToken || !timingSafeTokenEqualServer(suppliedToken, NOA_BRIDGE_READ_TOKEN)) {
+      return res.status(401).json({ ok: false, readOnly: true, error: 'unauthorized_bridge_token' });
+    }
+    return next();
+  }
+
+  if (isControlPath) {
+    const controlToken = extractControlHeaderTokenServer(req);
+    const anySupplied = controlToken || suppliedToken;
+    // חסימת טוקן הקריאה של Muse ב-403 בכל נסיון גישה ל-/control/v1/*
+    if (NOA_BRIDGE_READ_TOKEN && anySupplied && timingSafeTokenEqualServer(anySupplied, NOA_BRIDGE_READ_TOKEN)) {
+      return res.status(403).json({ ok: false, error: 'bridge_token_forbidden' });
+    }
+    // Fail-closed: דורש NOA_CONTROL_WRITE_TOKEN ייעודי, 32+ תווים ונפרד מטוקן הקריאה
+    if (!NOA_CONTROL_WRITE_TOKEN || NOA_CONTROL_WRITE_TOKEN.length < 32 || (NOA_BRIDGE_READ_TOKEN && timingSafeTokenEqualServer(NOA_CONTROL_WRITE_TOKEN, NOA_BRIDGE_READ_TOKEN))) {
+      return res.status(503).json({ ok: false, error: 'control_write_token_not_configured' });
+    }
+    if (!isLoopbackRemoteSocketServer(req.socket?.remoteAddress)) {
+      return res.status(403).json({ ok: false, error: 'control_route_loopback_only' });
+    }
+    if (!controlToken || !timingSafeTokenEqualServer(controlToken, NOA_CONTROL_WRITE_TOKEN)) {
+      return res.status(401).json({ ok: false, error: 'unauthorized' });
+    }
+    return next();
+  }
+
+  // חסימת טוקן הגשר בכל נתיב שאינו /bridge/v1/* (כולל /api/send וכל נתיב כתיבה/אישור/הגדרה)
+  if (NOA_BRIDGE_READ_TOKEN && suppliedToken && timingSafeTokenEqualServer(suppliedToken, NOA_BRIDGE_READ_TOKEN)) {
+    return res.status(403).json({ ok: false, readOnly: true, error: 'bridge_token_forbidden_on_write_or_admin_route' });
+  }
+  return next();
+});
 
 let latestQrDataUrl = '';
 let isNoaReady = false;
@@ -8747,6 +9142,14 @@ app.post('/api/order-monitors/ingest', async (req, res) => {
 app.post('/api/order-monitors/:id/approve', (req, res) => {
   const updated = approveOrderMonitorServer(req.params.id, String(req.body?.actor || 'רמי'));
   if (!updated) return res.status(404).json({ ok: false, error: 'monitor_not_found' });
+  if (updated.blocked) {
+    return res.status(409).json({
+      ok: false,
+      error: 'comax_gate_blocked',
+      missingFields: updated.missingFields || [],
+      monitor: updated.monitor
+    });
+  }
   return res.json({ ok: true, monitor: updated, tasks: noaTasks });
 });
 
@@ -8778,6 +9181,12 @@ app.get('/api/group-intake/status', (_req, res) => {
   return res.json({ ok: true, ...buildGroupIntakeStatusSnapshot() });
 });
 
+app.post('/api/group-intake/quarantine-legacy', (_req, res) => {
+  ensureOrderMonitorsLoaded();
+  const result = quarantineLegacyBackfillMonitorsServer();
+  return res.json({ ok: true, ...result });
+});
+
 app.post('/api/group-intake/check-now', async (req, res) => {
   try {
     const limit = Math.min(100, Math.max(1, Number(req.body?.limit || 50)));
@@ -8794,6 +9203,640 @@ app.post('/api/group-intake/check-now', async (req, res) => {
   } catch (err) {
     return res.status(500).json({ ok: false, error: err?.message || 'group_check_failed' });
   }
+});
+
+// ==============================================================================
+// מסנן פרטיות קשיח + נתיבי גשר Muse לקריאה בלבד (/bridge/v1/*)
+// ==============================================================================
+const FORBIDDEN_BRIDGE_KEYS_SERVER = new Set([
+  'personal_context', 'personalContext', 'recent_turns', 'recentTurns',
+  'relationshipNotes', 'preferences', 'toneRules', 'lastPersonalNoteAt',
+  'custodySnapshot', 'serverSecret', 'bridgeReadOnlyToken', 'controlWriteToken',
+  'geminiApiKey', 'anthropicApiKey', 'oneSignalRestApiKey',
+  'whatsappAccessToken', 'whatsappAppSecret', 'whatsappVerifyToken',
+  'qr', 'qrDataUrl', 'session'
+]);
+const PERSONAL_CONTENT_RE_SERVER = /(?:ג['׳]?ולי|julie|174921535742203|972508898001|0508898001|ניל|אדל|משמורת|מזונות|גירושין|סיכום\\s+אישי|הערה\\s+אישית|שיחה\\s+אישית|שיחה\\s+פרטית|פרופיל\\s+משפחתי|custody)/i;
+const FULL_PHONE_RE_SERVER = /(?:\\+?972[-\\s]?5\\d[-\\s]?\\d{3}[-\\s]?\\d{4}|\\b05\\d[-\\s]?\\d{3}[-\\s]?\\d{4}\\b|\\b972\\d{8,10}(?=-\\d+@g\\.us)|\\b\\d{11,16}@(?:lid|s\\.whatsapp\\.net|c\\.us)\\b|\\blid_\\d{8,}\\b)/gi;
+
+function maskPhoneForBridgeServer(val = '') {
+  const digits = onlyDigits(String(val || ''));
+  if (!digits) return '';
+  return digits.length >= 4 ? \`[טלפון-מוסתר:**\${digits.slice(-4)}]\` : '[מזהה-מוסתר]';
+}
+
+function redactTextForBridgeServer(input = '') {
+  if (!input) return '';
+  return String(input).replace(FULL_PHONE_RE_SERVER, (m) => {
+    const d = onlyDigits(m);
+    return d.length >= 4 ? \`[טלפון-מוסתר:**\${d.slice(-4)}]\` : '[מזהה-מוסתר]';
+  });
+}
+
+function deepSanitizeForBridgeServer(value) {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactTextForBridgeServer(value);
+  if (typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => deepSanitizeForBridgeServer(item));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (FORBIDDEN_BRIDGE_KEYS_SERVER.has(k)) continue;
+    out[k] = deepSanitizeForBridgeServer(v);
+  }
+  return out;
+}
+
+function isPersonalBridgeRecord(text = '', phoneOrId = '') {
+  if (PERSONAL_CONTENT_RE_SERVER.test(String(text || ''))) return true;
+  if (PERSONAL_CONTENT_RE_SERVER.test(String(phoneOrId || ''))) return true;
+  if (phoneOrId && isJulieContactServer(phoneOrId)) return true;
+  return false;
+}
+
+function sanitizeMonitorForBridgeServer(rec = {}) {
+  return deepSanitizeForBridgeServer({
+    id: rec.id,
+    status: rec.status,
+    intakeType: rec.intakeType,
+    intakeStatus: rec.intakeStatus || (evaluateComaxApprovalGateServer(rec).allowed ? 'READY_FOR_RAMI' : 'MANUAL_REVIEW'),
+    customerRef: maskPhoneForBridgeServer(rec.phoneKey || rec.rawPhone || ''),
+    customerName: rec.customerName || '',
+    customerNo: rec.customerNo || '',
+    companyName: rec.companyName || '',
+    customerMatchStatus: rec.customerMatchStatus || 'unmatched',
+    matchSource: rec.matchSource || 'none',
+    candidateCustomers: rec.candidateCustomers || undefined,
+    sourceGroupId: rec.sourceGroupId || undefined,
+    sourceGroupName: rec.sourceGroupName || undefined,
+    sourceChannel: rec.sourceChannel || undefined,
+    waMessageId: rec.waMessageId || undefined,
+    senderName: rec.senderName || '',
+    missingFields: rec.missingFields || [],
+    possibleDuplicateOf: rec.possibleDuplicateOf ?? null,
+    possibleUpdateOf: rec.possibleUpdateOf ?? null,
+    splitSuspect: Boolean(rec.splitSuspect),
+    splitSuspectOf: rec.splitSuspectOf ?? null,
+    operationalNotes: rec.operationalNotes || [],
+    isInternalRecord: Boolean(rec.isInternalRecord),
+    isDepositOnly: Boolean(rec.isDepositOnly),
+    duplicateSkuLines: Boolean(rec.duplicateSkuLines),
+    suspiciousUnitLines: Boolean(rec.suspiciousUnitLines),
+    linkedTaskId: rec.linkedTaskId || undefined,
+    isTest: Boolean(rec.isTest),
+    rawRequestText: redactTextForBridgeServer(rec.rawRequestText || ''),
+    verifiedItems: rec.verifiedItems || [],
+    unrecognizedItems: rec.unrecognizedItems || [],
+    depositsSummary: rec.depositsSummary || '',
+    address: rec.address || '',
+    unloadingType: rec.unloadingType || '',
+    requestedTime: rec.requestedTime || '',
+    comaxOrderNumber: rec.comaxOrderNumber || '',
+    approvalReason: rec.approvalReason || '',
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt
+  });
+}
+
+function filterInquiriesForBridgeServer() {
+  const list = Array.isArray(agentState.customerInquiries) ? agentState.customerInquiries : [];
+  return list
+    .filter((inq) => {
+      if (inq.privateForRami || inq.scope === 'personal') return false;
+      const hay = [inq.summary, inq.contactName, inq.reason].filter(Boolean).join(' ');
+      return !isPersonalBridgeRecord(hay, inq.phoneKey || inq.phone || '');
+    })
+    .map((inq) => deepSanitizeForBridgeServer({
+      id: inq.id,
+      contactRef: maskPhoneForBridgeServer(inq.phoneKey || inq.phone || ''),
+      displayName: inq.contactName || '',
+      summary: inq.summary || '',
+      status: inq.status || 'open',
+      timestamp: inq.timestamp || ''
+    }));
+}
+
+function filterTasksForBridgeServer() {
+  return (Array.isArray(noaTasks) ? noaTasks : [])
+    .filter((t) => t.kind === 'work' && !isPersonalBridgeRecord([t.title, t.place, t.description].filter(Boolean).join(' '), ''))
+    .map((t) => deepSanitizeForBridgeServer({
+      id: t.id,
+      status: t.status,
+      kind: t.kind,
+      title: t.title,
+      dueDate: t.dueDate,
+      dueTime: t.dueTime,
+      place: t.place
+    }));
+}
+
+function verifyPrivacyCleanServer(payload) {
+  const walk = (node) => {
+    if (node === null || node === undefined) return true;
+    if (typeof node === 'string') {
+      if (PERSONAL_CONTENT_RE_SERVER.test(node)) return false;
+      const stripped = node.replace(/\\[טלפון-מוסתר:\\*\\*\\d{4}\\]/g, '');
+      const hit = FULL_PHONE_RE_SERVER.test(stripped);
+      FULL_PHONE_RE_SERVER.lastIndex = 0;
+      return !hit;
+    }
+    if (typeof node !== 'object') return true;
+    if (Array.isArray(node)) return node.every(walk);
+    for (const [k, v] of Object.entries(node)) {
+      if (FORBIDDEN_BRIDGE_KEYS_SERVER.has(k)) return false;
+      if (!walk(v)) return false;
+    }
+    return true;
+  };
+  return walk(payload);
+}
+
+function buildBridgeSnapshotServer() {
+  ensureOrderMonitorsLoaded();
+  const monitors = orderMonitorsStore
+    .filter((m) => !isPersonalBridgeRecord(m.rawRequestText || m.customerName || '', m.phoneKey || ''))
+    .slice(0, 200)
+    .map(sanitizeMonitorForBridgeServer);
+  const exceptions = monitors.filter((m) =>
+    m.intakeStatus === 'MANUAL_REVIEW' ||
+    m.status === 'pending_rami_approval' ||
+    (Array.isArray(m.unrecognizedItems) && m.unrecognizedItems.length > 0)
+  );
+  const inquiries = filterInquiriesForBridgeServer();
+  const tasks = filterTasksForBridgeServer();
+  const payload = {
+    ok: true,
+    readOnly: true,
+    configVersion: LIVE_CONFIG.version,
+    timestamp: new Date().toISOString(),
+    whatsappConnected: Boolean(isNoaReady),
+    commandMode: agentState.commandMode,
+    allMuted: Boolean(agentState.allMuted),
+    orderMonitors: monitors,
+    exceptions,
+    inquiries,
+    tasks,
+    counts: {
+      orderMonitors: monitors.length,
+      exceptions: exceptions.length,
+      openInquiries: inquiries.filter((i) => i.status !== 'closed').length,
+      workTasks: tasks.length
+    }
+  };
+  return { ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) };
+}
+
+app.get('/bridge/v1/health', (_req, res) => {
+  const snap = buildBridgeSnapshotServer();
+  const groupStatus = buildGroupIntakeStatusSnapshot();
+  const payload = {
+    ok: true,
+    service: 'noa-server-v2_secure_bridge',
+    readOnly: true,
+    configVersion: snap.configVersion,
+    whatsappConnected: snap.whatsappConnected,
+    commandMode: snap.commandMode,
+    timestamp: new Date().toISOString(),
+    groupIntake: deepSanitizeForBridgeServer({
+      backfillInProgress: groupStatus.backfillInProgress,
+      lastBackfillAt: groupStatus.lastBackfillAt,
+      dedupCount: groupStatus.dedupCount,
+      reconnectAttempts: groupStatus.reconnectAttempts
+    }),
+    counts: snap.counts
+  };
+  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) && snap.personalDataFiltered });
+});
+
+app.get('/bridge/v1/group-intake-status', (_req, res) => {
+  const payload = { ok: true, readOnly: true, ...deepSanitizeForBridgeServer(buildGroupIntakeStatusSnapshot()) };
+  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+});
+
+app.get('/bridge/v1/snapshot', (_req, res) => {
+  res.json(buildBridgeSnapshotServer());
+});
+
+app.get('/bridge/v1/order-monitors', (_req, res) => {
+  const snap = buildBridgeSnapshotServer();
+  const payload = { ok: true, readOnly: true, count: snap.orderMonitors.length, orderMonitors: snap.orderMonitors };
+  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+});
+
+app.get('/bridge/v1/exceptions', (_req, res) => {
+  const snap = buildBridgeSnapshotServer();
+  const intakeExceptions = deepSanitizeForBridgeServer(groupIntakeState.exceptions.slice(0, 100));
+  const payload = {
+    ok: true,
+    readOnly: true,
+    count: snap.exceptions.length,
+    intakeExceptionsCount: intakeExceptions.length,
+    exceptions: snap.exceptions,
+    intakeExceptions,
+    openBusinessInquiries: snap.inquiries.filter((i) => i.status !== 'closed')
+  };
+  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+});
+
+app.get('/bridge/v1/inquiries', (_req, res) => {
+  const inquiries = filterInquiriesForBridgeServer();
+  const payload = { ok: true, readOnly: true, count: inquiries.length, inquiries };
+  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+});
+
+app.get('/bridge/v1/tasks', (_req, res) => {
+  const tasks = filterTasksForBridgeServer();
+  const payload = { ok: true, readOnly: true, count: tasks.length, tasks };
+  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+});
+
+app.get('/bridge/v1/catalog', async (_req, res) => {
+  const rows = await fetchLogisticsCatalogRows('').catch(() => []);
+  const catalog = deepSanitizeForBridgeServer(Array.isArray(rows) ? rows.slice(0, 300) : []);
+  const payload = { ok: true, readOnly: true, count: catalog.length, catalog };
+  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+});
+
+app.get('/bridge/v1/daily-report', (_req, res) => {
+  const snap = buildBridgeSnapshotServer();
+  const payload = {
+    ok: true,
+    readOnly: true,
+    date: nowIL().date,
+    configVersion: snap.configVersion,
+    whatsappConnected: snap.whatsappConnected,
+    summary: snap.counts,
+    orderGroups: deepSanitizeForBridgeServer(WATCHED_ORDER_GROUPS_SERVER)
+  };
+  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+});
+
+app.get('/bridge/v1/business-events', (req, res) => {
+  const snap = buildBridgeSnapshotServer();
+  const sinceRaw = String(req.query.since || '').trim();
+  const sinceMs = sinceRaw ? Date.parse(sinceRaw) : 0;
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 50)));
+  const events = [];
+  for (const m of snap.orderMonitors) {
+    const tsMs = Date.parse(m.updatedAt || m.createdAt || '') || 0;
+    if (sinceMs && tsMs <= sinceMs) continue;
+    events.push({
+      id: \`ev_mon_\${m.id}\`,
+      eventType: m.intakeStatus === 'MANUAL_REVIEW' ? 'order_monitor_manual_review' : 'order_monitor_updated',
+      entityId: m.id,
+      sourceGroupId: m.sourceGroupId || null,
+      sourceGroupName: m.sourceGroupName || null,
+      customerMatchStatus: m.customerMatchStatus || 'unmatched',
+      matchSource: m.matchSource || 'none',
+      missingFields: m.missingFields || [],
+      possibleDuplicateOf: m.possibleDuplicateOf ?? null,
+      timestamp: m.updatedAt || m.createdAt
+    });
+  }
+  for (const inq of snap.inquiries) {
+    const tsMs = Date.parse(inq.timestamp || '') || 0;
+    if (sinceMs && tsMs <= sinceMs) continue;
+    events.push({
+      id: \`ev_inq_\${inq.id}\`,
+      eventType: 'business_inquiry',
+      entityId: inq.id,
+      summary: inq.summary || '',
+      status: inq.status || 'open',
+      timestamp: inq.timestamp || new Date().toISOString()
+    });
+  }
+  events.sort((a, b) => Date.parse(a.timestamp || '') - Date.parse(b.timestamp || ''));
+  const slice = events.slice(0, limit);
+  const nextCursor = slice.length > 0 ? slice[slice.length - 1].timestamp : (sinceRaw || new Date().toISOString());
+  const payload = {
+    ok: true,
+    readOnly: true,
+    events: slice,
+    count: slice.length,
+    hasMore: events.length > limit,
+    nextCursor,
+    serverTime: new Date().toISOString()
+  };
+  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+});
+
+// ==============================================================================
+// שליחת מענה מאושר בלבד (Approval-Gated Send) — /control/v1/approved-reply
+// ==============================================================================
+const APPROVED_REPLIES_FILE_SERVER = path.join(__dirname, 'data', 'approved_replies.json');
+const APPROVED_REPLY_CORR_RE = /^corr_[a-zA-Z0-9_-]{4,80}$/;
+const APPROVED_REPLY_SHA256_RE = /^[a-fA-F0-9]{64}$/;
+const APPROVED_REPLY_MAX_WINDOW_MS = 30 * 60 * 1000;
+const APPROVED_REPLY_MAX_TEXT_LEN = 4000;
+const APPROVED_REPLY_FORBIDDEN_FIELDS = ['phone', 'to', 'jid', 'chatId', 'recipient', 'target', 'phoneKey', 'rawPhone'];
+const APPROVED_REPLY_MGMT_RE = /(?:הראל|ורד|אידלסון|harel|vered|idelson)/i;
+const APPROVED_REPLY_FAMILY_RE = /(?:ג['׳]?ולי|julie|ניל|אדל|174921535742203|972508898001|0508898001)/i;
+const approvedReplyInFlight = new Set();
+const approvedReplyRateBuckets = new Map();
+let approvedRepliesLoaded = false;
+let approvedRepliesState = { version: 1, records: {}, audit: [] };
+
+function loadApprovedRepliesStoreServer() {
+  if (approvedRepliesLoaded) return approvedRepliesState;
+  approvedRepliesLoaded = true;
+  ensureMemoryDirs();
+  const saved = readJsonSafe(APPROVED_REPLIES_FILE_SERVER, null);
+  if (saved && typeof saved === 'object') {
+    approvedRepliesState = {
+      version: 1,
+      records: saved.records && typeof saved.records === 'object' ? saved.records : {},
+      audit: Array.isArray(saved.audit) ? saved.audit.slice(-2000) : []
+    };
+  }
+  return approvedRepliesState;
+}
+
+function saveApprovedRepliesStoreServer() {
+  const keys = Object.keys(approvedRepliesState.records);
+  if (keys.length > 1000) {
+    for (const k of keys.slice(0, keys.length - 1000)) {
+      delete approvedRepliesState.records[k];
+    }
+  }
+  if (approvedRepliesState.audit.length > 2000) {
+    approvedRepliesState.audit = approvedRepliesState.audit.slice(-2000);
+  }
+  writeJsonAtomic(APPROVED_REPLIES_FILE_SERVER, approvedRepliesState);
+}
+
+function emitApprovedReplyAuditServer(rec) {
+  const entry = {
+    corrId: rec.corrId,
+    inquiryId: rec.inquiryId,
+    textSha256: rec.textSha256,
+    status: rec.status,
+    ...(rec.errorCode ? { errorCode: rec.errorCode } : {}),
+    ...(rec.messageId ? { messageId: rec.messageId } : {}),
+    ts: new Date().toISOString()
+  };
+  approvedRepliesState.audit.push(entry);
+  // לוג ביקורת נקי: בלי טוקן, בלי טלפון מלא, בלי תוכן ההודעה
+  console.info(JSON.stringify({ event: 'approved_reply_audit', ...entry }));
+}
+
+function formatApprovedReplyStatusServer(rec) {
+  return {
+    corrId: rec.corrId,
+    inquiryId: rec.inquiryId,
+    textSha256: rec.textSha256,
+    status: rec.status,
+    approvedAt: rec.approvedAt,
+    expiresAt: rec.expiresAt,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+    ...(rec.sentAt ? { sentAt: rec.sentAt } : {}),
+    ...(rec.messageId ? { messageId: rec.messageId } : {}),
+    ...(rec.errorCode ? { errorCode: rec.errorCode } : {})
+  };
+}
+
+function checkApprovedReplyRateLimitServer(req, res, next) {
+  const now = Date.now();
+  const key = String(req.socket?.remoteAddress || 'local').slice(0, 64);
+  const windowMs = 60_000;
+  const maxReq = 20;
+  const cutoff = now - windowMs;
+  const kept = (approvedReplyRateBuckets.get(key) || []).filter((ts) => ts > cutoff);
+  if (kept.length >= maxReq) {
+    res.setHeader('Retry-After', '60');
+    return res.status(429).json({ ok: false, error: 'too_many_requests' });
+  }
+  kept.push(now);
+  approvedReplyRateBuckets.set(key, kept);
+  return next();
+}
+
+function validateApprovedReplyRecipientServer(inq) {
+  const targetRaw = String(inq.chatId || inq.phoneKey || inq.phone || '').trim();
+  if (!targetRaw) return { ok: false, errorCode: 'recipient_missing' };
+  if (targetRaw.includes('@g.us') || targetRaw.startsWith('grp_')) {
+    return { ok: false, errorCode: 'group_reply_forbidden' };
+  }
+  const combinedMeta = [inq.contactName, inq.displayName, inq.senderName, inq.reason, inq.summary].filter(Boolean).join(' ');
+  const normTarget = normalizeContactPhoneKey(targetRaw);
+  const contactDoc = normTarget ? readContactMemoryDisk(normTarget) : null;
+  if (
+    inq.privateForRami ||
+    inq.scope === 'personal' ||
+    isJulieContactServer(targetRaw) ||
+    isJulieContactServer(inq.phoneKey || '') ||
+    (contactDoc && isPersonalOnlyContact(contactDoc)) ||
+    isPersonalBridgeRecord(combinedMeta, targetRaw) ||
+    APPROVED_REPLY_FAMILY_RE.test(combinedMeta)
+  ) {
+    return { ok: false, errorCode: 'family_or_personal_blocked' };
+  }
+  if (
+    isHarelBlocked(targetRaw) ||
+    isHarelBlocked(inq.phoneKey || '') ||
+    contactDoc?.identity?.isHarel ||
+    contactDoc?.identity?.role === 'blocked' ||
+    inq.customerMatchStatus === 'management' ||
+    APPROVED_REPLY_MGMT_RE.test(String(inq.contactName || inq.displayName || '')) ||
+    APPROVED_REPLY_MGMT_RE.test(String(inq.senderName || ''))
+  ) {
+    return { ok: false, errorCode: 'management_recipient_blocked' };
+  }
+  if (inq.isTest) {
+    const ownerNorm = normalizeContactPhoneKey(getOwnerPhone() || '972508861080');
+    const trainingNorm = normalizeContactPhoneKey('972508861080');
+    const isAllowedTrainingLine = Boolean(
+      inq.allowApprovedReplyTest === true &&
+      normTarget &&
+      (normTarget === trainingNorm || (ownerNorm && normTarget === ownerNorm))
+    );
+    if (!isAllowedTrainingLine) {
+      return { ok: false, errorCode: 'test_record_blocked' };
+    }
+  }
+  return { ok: true, targetChatId: targetRaw };
+}
+
+function recordRejectedApprovedReplyServer({ corrId, inquiryId, textSha256, approvedAt, expiresAt, errorCode }) {
+  loadApprovedRepliesStoreServer();
+  if (approvedRepliesState.records[corrId]) return approvedRepliesState.records[corrId];
+  const now = new Date().toISOString();
+  const rec = {
+    corrId,
+    inquiryId,
+    textSha256: String(textSha256 || '').toLowerCase(),
+    status: 'rejected',
+    approvedAt,
+    expiresAt,
+    createdAt: now,
+    updatedAt: now,
+    errorCode
+  };
+  approvedRepliesState.records[corrId] = rec;
+  emitApprovedReplyAuditServer(rec);
+  saveApprovedRepliesStoreServer();
+  return rec;
+}
+
+app.use('/control/v1/approved-reply', checkApprovedReplyRateLimitServer);
+
+app.post('/control/v1/approved-reply', async (req, res) => {
+  try {
+    loadApprovedRepliesStoreServer();
+    const body = (req.body && typeof req.body === 'object') ? req.body : {};
+    for (const k of APPROVED_REPLY_FORBIDDEN_FIELDS) {
+      if (body[k] !== undefined && body[k] !== null && body[k] !== '') {
+        return res.status(400).json({ ok: false, error: 'recipient_fields_forbidden' });
+      }
+    }
+
+    const corrId = String(body.corrId || '').trim();
+    const inquiryId = String(body.inquiryId || '').trim();
+    const text = typeof body.text === 'string' ? body.text : '';
+    const textSha256 = String(body.textSha256 || '').trim().toLowerCase();
+    const approvedAt = String(body.approvedAt || '').trim();
+    const expiresAt = String(body.expiresAt || '').trim();
+
+    if (!APPROVED_REPLY_CORR_RE.test(corrId)) {
+      return res.status(400).json({ ok: false, error: 'invalid_corr_id' });
+    }
+    if (!inquiryId || inquiryId.length > 120) {
+      return res.status(400).json({ ok: false, error: 'invalid_inquiry_id' });
+    }
+    if (!text || text.length > APPROVED_REPLY_MAX_TEXT_LEN) {
+      return res.status(400).json({ ok: false, error: 'invalid_text' });
+    }
+    if (!APPROVED_REPLY_SHA256_RE.test(textSha256)) {
+      return res.status(400).json({ ok: false, error: 'invalid_text_sha256' });
+    }
+
+    // בדיקת idempotency לפני שליחה
+    const existing = approvedRepliesState.records[corrId];
+    if (existing) {
+      if (!timingSafeTokenEqualServer(String(existing.textSha256 || '').toLowerCase(), textSha256)) {
+        return res.status(409).json({ ok: false, error: 'corr_id_hash_conflict', ...formatApprovedReplyStatusServer(existing) });
+      }
+      return res.status(existing.status === 'sent' ? 200 : 409).json({
+        ok: existing.status === 'sent',
+        duplicate: true,
+        ...formatApprovedReplyStatusServer(existing)
+      });
+    }
+
+    const computedHash = nodeCrypto.createHash('sha256').update(text, 'utf8').digest('hex').toLowerCase();
+    if (!timingSafeTokenEqualServer(computedHash, textSha256)) {
+      const rej = recordRejectedApprovedReplyServer({ corrId, inquiryId, textSha256, approvedAt, expiresAt, errorCode: 'hash_mismatch' });
+      return res.status(400).json({ ok: false, error: 'hash_mismatch', ...formatApprovedReplyStatusServer(rej) });
+    }
+
+    const approvedAtMs = Date.parse(approvedAt);
+    const expiresAtMs = Date.parse(expiresAt);
+    const nowMs = Date.now();
+    if (!Number.isFinite(approvedAtMs) || !Number.isFinite(expiresAtMs) || expiresAtMs <= approvedAtMs || (expiresAtMs - approvedAtMs) > APPROVED_REPLY_MAX_WINDOW_MS || approvedAtMs > nowMs + 60_000) {
+      const rej = recordRejectedApprovedReplyServer({ corrId, inquiryId, textSha256, approvedAt, expiresAt, errorCode: 'invalid_approval_window' });
+      return res.status(400).json({ ok: false, error: 'invalid_approval_window', ...formatApprovedReplyStatusServer(rej) });
+    }
+    if (nowMs > expiresAtMs) {
+      const rej = recordRejectedApprovedReplyServer({ corrId, inquiryId, textSha256, approvedAt, expiresAt, errorCode: 'approval_expired' });
+      return res.status(400).json({ ok: false, error: 'approval_expired', ...formatApprovedReplyStatusServer(rej) });
+    }
+
+    const inqList = Array.isArray(agentState.customerInquiries) ? agentState.customerInquiries : [];
+    const inquiry = inqList.find((x) => x && x.id === inquiryId) || null;
+    if (!inquiry) {
+      const rej = recordRejectedApprovedReplyServer({ corrId, inquiryId, textSha256, approvedAt, expiresAt, errorCode: 'inquiry_not_found' });
+      return res.status(404).json({ ok: false, error: 'inquiry_not_found', ...formatApprovedReplyStatusServer(rej) });
+    }
+
+    const recipCheck = validateApprovedReplyRecipientServer(inquiry);
+    if (!recipCheck.ok) {
+      const rej = recordRejectedApprovedReplyServer({ corrId, inquiryId, textSha256, approvedAt, expiresAt, errorCode: recipCheck.errorCode });
+      return res.status(403).json({ ok: false, error: recipCheck.errorCode, ...formatApprovedReplyStatusServer(rej) });
+    }
+
+    if (approvedReplyInFlight.has(corrId)) {
+      return res.status(409).json({ ok: false, error: 'request_in_flight', corrId });
+    }
+
+    const nowIso = new Date().toISOString();
+    const pendingRec = {
+      corrId,
+      inquiryId,
+      textSha256,
+      status: 'pending',
+      approvedAt,
+      expiresAt,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    approvedReplyInFlight.add(corrId);
+    approvedRepliesState.records[corrId] = pendingRec;
+    emitApprovedReplyAuditServer(pendingRec);
+    saveApprovedRepliesStoreServer();
+
+    if (!clientNoa || !isNoaReady) {
+      approvedReplyInFlight.delete(corrId);
+      pendingRec.status = 'failed';
+      pendingRec.errorCode = 'whatsapp_not_ready';
+      pendingRec.updatedAt = new Date().toISOString();
+      emitApprovedReplyAuditServer(pendingRec);
+      saveApprovedRepliesStoreServer();
+      return res.status(503).json({ ok: false, error: 'whatsapp_not_ready', ...formatApprovedReplyStatusServer(pendingRec) });
+    }
+
+    try {
+      const sentObj = await sendAsNoa(recipCheck.targetChatId, text);
+      approvedReplyInFlight.delete(corrId);
+      if (!sentObj) {
+        pendingRec.status = 'failed';
+        pendingRec.errorCode = 'send_blocked_or_empty';
+        pendingRec.updatedAt = new Date().toISOString();
+        emitApprovedReplyAuditServer(pendingRec);
+        saveApprovedRepliesStoreServer();
+        return res.status(502).json({ ok: false, error: 'send_blocked_or_empty', ...formatApprovedReplyStatusServer(pendingRec) });
+      }
+      const sentAt = new Date().toISOString();
+      pendingRec.status = 'sent';
+      pendingRec.sentAt = sentAt;
+      pendingRec.updatedAt = sentAt;
+      const messageId = sentObj?.id?._serialized || sentObj?.id || '';
+      if (messageId) pendingRec.messageId = String(messageId);
+      delete pendingRec.errorCode;
+      emitApprovedReplyAuditServer(pendingRec);
+      saveApprovedRepliesStoreServer();
+      return res.status(200).json({ ok: true, duplicate: false, ...formatApprovedReplyStatusServer(pendingRec) });
+    } catch (_) {
+      approvedReplyInFlight.delete(corrId);
+      pendingRec.status = 'failed';
+      pendingRec.errorCode = 'send_failed';
+      pendingRec.updatedAt = new Date().toISOString();
+      emitApprovedReplyAuditServer(pendingRec);
+      saveApprovedRepliesStoreServer();
+      return res.status(502).json({ ok: false, error: 'send_failed', ...formatApprovedReplyStatusServer(pendingRec) });
+    }
+  } catch (_) {
+    return res.status(500).json({ ok: false, error: 'internal_error' });
+  }
+});
+
+app.get('/control/v1/approved-reply/:corrId', (req, res) => {
+  loadApprovedRepliesStoreServer();
+  const corrId = String(req.params.corrId || '').trim();
+  if (!APPROVED_REPLY_CORR_RE.test(corrId)) {
+    return res.status(400).json({ ok: false, error: 'invalid_corr_id' });
+  }
+  const rec = approvedRepliesState.records[corrId];
+  if (!rec) {
+    return res.status(404).json({ ok: false, error: 'not_found' });
+  }
+  return res.json({ ok: true, ...formatApprovedReplyStatusServer(rec) });
+});
+
+app.all('/control/v1/approved-reply', (_req, res) => {
+  return res.status(405).json({ ok: false, error: 'method_not_allowed' });
+});
+
+app.all('/control/v1/approved-reply/:corrId', (_req, res) => {
+  return res.status(405).json({ ok: false, error: 'method_not_allowed' });
 });
 
 app.get('/api/messages', (req, res) => {
@@ -9522,9 +10565,10 @@ function initWhatsAppClients() {
       const groupId = rawFrom.includes('@g.us') ? rawFrom : (rawTo.includes('@g.us') ? rawTo : '');
       if (!groupId) return false;
       waId = String(msg?.id?._serialized || '').trim();
-      if (waId && ingestedGroupWaIds.has(waId)) {
-        if (groupIntakeState.dedup[waId]) {
-          groupIntakeState.dedup[waId].lastSeenAt = nowIso;
+      const existingDedup = waId ? groupIntakeState.dedup[waId] : null;
+      if (waId && ingestedGroupWaIds.has(waId) && existingDedup?.processingState !== 'failed') {
+        if (existingDedup) {
+          existingDedup.lastSeenAt = nowIso;
           saveGroupIntakeState();
         }
         emitGroupIntakeLog({ waMessageId: waId, sourceGroupId: groupId, action: 'duplicate', status: 'SKIPPED_DUPLICATE', reason: 'duplicate_wa_message_id', durationMs: Date.now() - startMs });
@@ -9590,6 +10634,10 @@ function initWhatsAppClients() {
       }
 
       const groupFallbackKey = 'grp_' + onlyDigits(resolvedGroupId).slice(-14);
+      const isInternalGroup = INTERNAL_STAFF_GROUP_IDS_SERVER.has(resolvedGroupId);
+      const quotedMsg = msg.hasQuotedMsg ? await msg.getQuotedMessage().catch(() => null) : null;
+      const quotedText = String(quotedMsg?.body || quotedMsg?.caption || '').trim();
+      const quotedAuthor = String(quotedMsg?.author || quotedMsg?._data?.notifyName || '').trim();
       const candidatePhone =
         phoneInText ||
         authorContact?.number ||
@@ -9600,11 +10648,7 @@ function initWhatsAppClients() {
         msgMeta.senderName ||
         (nameFromTextMatch && nameFromTextMatch[1]) ||
         msgMeta.companyName ||
-        authorContact?.pushname ||
-        authorContact?.name ||
-        msg?._data?.notifyName ||
-        resolvedGroupName ||
-        'פנייה מקבוצת וואטסאפ'
+        (!isInternalGroup ? (authorContact?.pushname || authorContact?.name || msg?._data?.notifyName || '') : '')
       ).trim().slice(0, 120);
 
       const addressFromTextMatch = bodyStr.match(/(?:כתובת|אתר|יעד)\\s*[:\\-]\\s*([^\\n]+)/i);
@@ -9628,6 +10672,9 @@ function initWhatsAppClients() {
         sourceGroupId: resolvedGroupId,
         sourceGroupName: resolvedGroupName,
         rawRequestText: fullReqText,
+        quotedText,
+        quotedAuthor,
+        isInternalGroup,
         address,
         triggerSource: 'whatsapp_orders_group',
         waMessageId: waId,
@@ -9638,10 +10685,12 @@ function initWhatsAppClients() {
         throw new Error('upsertOrderMonitorFromInput returned null');
       }
 
+      const finalIntakeStatus = createdMonitor.intakeStatus || 'MANUAL_REVIEW';
       if (waId && groupIntakeState.dedup[waId]) {
         groupIntakeState.dedup[waId].intakeId = createdMonitor.id || '';
         groupIntakeState.dedup[waId].intakeType = createdMonitor.intakeType || 'order';
-        groupIntakeState.dedup[waId].status = (createdMonitor.unrecognizedItems || []).length > 0 ? 'MANUAL_REVIEW' : 'READY_FOR_RAMI';
+        groupIntakeState.dedup[waId].status = finalIntakeStatus;
+        groupIntakeState.dedup[waId].processingState = 'processed';
         groupIntakeState.dedup[waId].lastSeenAt = new Date().toISOString();
       }
       gMeta.lastSuccessfulIntakeAt = new Date().toISOString();
@@ -9653,7 +10702,7 @@ function initWhatsAppClients() {
         sourceGroupName: resolvedGroupName,
         action: 'processed',
         intakeType: createdMonitor.intakeType || 'order',
-        status: (createdMonitor.unrecognizedItems || []).length > 0 ? 'MANUAL_REVIEW' : 'READY_FOR_RAMI',
+        status: finalIntakeStatus,
         reason: 'ingested_and_monitored',
         durationMs: Date.now() - startMs
       });
@@ -9814,10 +10863,10 @@ function initWhatsAppClients() {
   });
 }
 
-app.listen(PORT, '0.0.0.0', async () => {
-  console.log(\`🚀 שרת נועה AI מאוחד (noa_server_v2_3_2.mjs) פעיל על פורט \${PORT} (v\${LIVE_CONFIG.version})\`);
-  console.log(\`🌐 כתובת מקומית: http://localhost:\${PORT}/api/send (תומך Private Network Access)\`);
-  console.log(\`🔗 לחיבור מממשק HTTPS מרוחק/נייד, הרץ מנהרה: npx cloudflared tunnel --url http://localhost:\${PORT}\`);
+app.listen(PORT, SERVER_HOST, async () => {
+  console.log(\`🚀 שרת נועה AI מאוחד (noa_server_v2_secure_bridge.mjs) פעיל מקומית על http://\${SERVER_HOST}:\${PORT} (v\${LIVE_CONFIG.version})\`);
+  console.log(\`🌐 כתובת מקומית: http://\${SERVER_HOST}:\${PORT}/api/send (תומך Private Network Access, CORS מוגבל)\`);
+  console.log(\`🛡️ גשר Muse לקריאה בלבד: http://\${SERVER_HOST}:\${PORT}/bridge/v1/health (GET/HEAD בלבד)\`);
   console.log(
     ONESIGNAL_REST_API_KEY
       ? \`🔔 OneSignal Push פעיל (App ID: \${ONESIGNAL_APP_ID} · יעדים: \${ONESIGNAL_TARGET_EXTERNAL_IDS.join(', ')})\`
