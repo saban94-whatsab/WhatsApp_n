@@ -27,7 +27,11 @@ import { evaluateComaxApprovalGate, type OrderMonitorStore } from '../memory/ord
 import type { TaskStore } from '../memory/task-store.ts';
 import type { CustomerSiteRegistry } from '../integrations/customer-site-registry.ts';
 import type { OrderNormalizer } from '../integrations/order-normalizer.ts';
-import { formatIsraelTimestamp, isSelfNormalizedEcho } from '../integrations/order-normalizer.ts';
+import {
+  formatIsraelTimestamp,
+  isMetadataOnlyMessage,
+  isSelfNormalizedEcho,
+} from '../integrations/order-normalizer.ts';
 import type { WhatsappBridgeAdapter } from '../integrations/whatsapp-bridge.ts';
 import {
   containsPersonalSummary,
@@ -199,7 +203,10 @@ export class WhatsappGroupOnlineIntake {
   private readonly normalizer: OrderNormalizer;
   private readonly bridge: WhatsappBridgeAdapter;
   private readonly concurrency: number;
+  private readonly reminderDelayMinutes: number;
   private readonly senderIdentities?: SenderIdentityEntry[];
+  private readonly notifiedWaIds = new Set<string>();
+  private readonly sentUnifiedReminderKeys = new Set<string>();
   private readonly silentOperationalLog: Array<{
     ts: string;
     waMessageId: string;
@@ -251,6 +258,7 @@ export class WhatsappGroupOnlineIntake {
     normalizer: OrderNormalizer;
     bridge: WhatsappBridgeAdapter;
     concurrency?: number;
+    reminderDelayMinutes?: number;
     senderIdentities?: SenderIdentityEntry[];
   }) {
     this.filePath = resolveSafePath(options.dataDir, 'whatsapp-group-intake-state.json');
@@ -261,7 +269,19 @@ export class WhatsappGroupOnlineIntake {
     this.normalizer = options.normalizer;
     this.bridge = options.bridge;
     this.concurrency = Math.max(1, Math.min(8, options.concurrency ?? DEFAULT_CONCURRENCY));
+    const parsedDelay = Number(options.reminderDelayMinutes ?? process.env.ORDER_REMINDER_DELAY_MINUTES ?? 30);
+    this.reminderDelayMinutes = Number.isFinite(parsedDelay) && parsedDelay >= 1 && parsedDelay <= 1440
+      ? Math.floor(parsedDelay)
+      : 30;
     this.senderIdentities = options.senderIdentities;
+  }
+
+  getInitialAlertCount(): number {
+    return this.notifiedWaIds.size;
+  }
+
+  getReminderDelayMinutes(): number {
+    return this.reminderDelayMinutes;
   }
 
   getSilentOperationalLog() {
@@ -912,6 +932,47 @@ export class WhatsappGroupOnlineIntake {
       };
     }
 
+    // 1b. Skip metadata-only messages (e.g., "New client at id: 13", icon sender lines, phones, LIDs) — NO record, NO card, NO alert
+    if (!hasLoc && !msg.hasMedia && bodyStr && isMetadataOnlyMessage(bodyStr, String(msg.senderName || ''))) {
+      if (waMessageId) {
+        this.recordDedup({
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          intakeId: '',
+          intakeType: 'internal_note',
+          status: 'SKIPPED_DUPLICATE',
+          firstSeenAt: nowIso,
+          lastSeenAt: nowIso,
+          processingState: 'skipped',
+          skipReason: 'metadata_only_message',
+          isTest: msg.isTest,
+        });
+        await this.flush();
+      }
+      emitIntakeLog({
+        event: 'whatsapp_group_intake',
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        action: 'skipped',
+        intakeType: 'internal_note',
+        status: 'SKIPPED_DUPLICATE',
+        reason: 'metadata_only_message',
+        durationMs: Date.now() - startMs,
+      });
+      return {
+        accepted: false,
+        duplicate: false,
+        skipped: true,
+        skipReason: 'metadata_only_message',
+        waMessageId,
+        sourceGroupId,
+        sourceGroupName,
+        status: 'SKIPPED_DUPLICATE',
+      };
+    }
+
     // 2. Persistent dedup check BEFORE normalization or task creation (allow retry on previously failed records!)
     if (waMessageId) {
       const existing = this.dedup.get(waMessageId);
@@ -1542,12 +1603,57 @@ export class WhatsappGroupOnlineIntake {
         newContactReason,
       });
 
-      // Stage 6: Persist OrderMonitor or Inquiry (NEVER swallow errors, NEVER auto-promote to approved_for_comax!)
+      // Stage 6: Persist OrderMonitor or Inquiry strictly deduplicated by waMessageId (NEVER swallow errors, NEVER auto-promote to approved_for_comax!)
+      const hasLoc = Boolean(msg.location && (msg.location.latitude != null || msg.location.lat != null));
+      if (!hasLoc && !msg.hasMedia && bodyStr && isMetadataOnlyMessage(bodyStr, senderName)) {
+        this.recordDedup({
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          intakeId: '',
+          intakeType: 'internal_note',
+          status: 'SKIPPED_DUPLICATE',
+          firstSeenAt: this.dedup.get(waMessageId)?.firstSeenAt || nowIso,
+          lastSeenAt: nowIso,
+          processingState: 'skipped',
+          skipReason: 'metadata_only_message',
+          isTest,
+        });
+        await this.flush();
+        return;
+      }
+
+      const reminderAfterDate = new Date(receivedDate.getTime() + this.reminderDelayMinutes * 60_000);
+      const reminderAfterAt = reminderAfterDate.toISOString();
+      const reminderParts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Jerusalem',
+        hour12: false,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      }).formatToParts(reminderAfterDate);
+      const rPart = (type: string) => reminderParts.find((p) => p.type === type)?.value || '';
+      const reminderDueDate = `${rPart('year')}-${rPart('month')}-${rPart('day')}`;
+      const reminderDueTime = `${rPart('hour') === '24' ? '00' : rPart('hour')}:${rPart('minute')}`;
+
+      const existingMonitorByWa = this.monitors.findMonitorByWaMessageId(waMessageId);
+      const existingInquiryByWa = this.monitors.findInquiryByWaMessageId(waMessageId);
       let intakeId = '';
       let linkedMonitorId: string | undefined;
       let linkedInquiryId: string | undefined;
+      let isExistingRecord = false;
 
-      if (classified.intakeType === 'order') {
+      if (existingMonitorByWa) {
+        intakeId = existingMonitorByWa.id;
+        linkedMonitorId = existingMonitorByWa.id;
+        isExistingRecord = true;
+      } else if (existingInquiryByWa) {
+        intakeId = existingInquiryByWa.id;
+        linkedInquiryId = existingInquiryByWa.id;
+        isExistingRecord = true;
+      } else if (classified.intakeType === 'order') {
         const monitorStatus: OrderMonitorRecord['status'] =
           gate.allowed && intakeStatus === 'READY_FOR_RAMI'
             ? 'pending_rami_approval'
@@ -1593,6 +1699,7 @@ export class WhatsappGroupOnlineIntake {
             isNewContact,
             newContactReason,
             alertCard,
+            reminderAfterAt,
             isTest,
             rawRequestText: fullRawText.slice(0, 4000),
             normalizedLines: normalized.lines,
@@ -1659,19 +1766,21 @@ export class WhatsappGroupOnlineIntake {
           newContactReason,
           contactPhoneMasked: isNewContact ? maskedPhone : undefined,
           alertCard,
+          reminderAfterAt,
           isTest,
         });
         intakeId = inquiry.id;
         linkedInquiryId = inquiry.id;
       }
 
-      // Stage 7: Create single structured Hebrew task for Rami using compact max-3-line alertCard (deduplicated by waMessageId)
-      const task = await this.tasks.create({
+      // Stage 7: Create single structured Hebrew task for Rami scheduled AFTER reminderDelayMinutes (NEVER immediate!), deduplicated by waMessageId
+      const existingTaskByWa = this.tasks.findByWaMessageId(waMessageId);
+      const task = existingTaskByWa || (await this.tasks.create({
         kind: 'work',
         title: alertCard.split('\n')[0] || `קליטה מקבוצת ${sourceGroupName}`,
         description: alertCard,
-        dueDate: receivedAtIso.slice(0, 10),
-        dueTime: receivedAtIl.slice(-5),
+        dueDate: reminderDueDate,
+        dueTime: reminderDueTime,
         place: normalized.address || sourceGroupName,
         sourceGroupId,
         sourceGroupName,
@@ -1679,16 +1788,26 @@ export class WhatsappGroupOnlineIntake {
         linkedMonitorId,
         linkedInquiryId,
         intakeStatus,
+        reminderAfterAt,
         isTest,
-      });
+      }));
 
-      if (linkedMonitorId) {
-        await this.monitors.attachMonitorTaskId(linkedMonitorId, task.id);
-      } else if (linkedInquiryId) {
-        await this.monitors.attachInquiryTaskId(linkedInquiryId, task.id);
+      if (!isExistingRecord) {
+        if (linkedMonitorId) {
+          await this.monitors.attachMonitorTaskId(linkedMonitorId, task.id);
+        } else if (linkedInquiryId) {
+          await this.monitors.attachInquiryTaskId(linkedInquiryId, task.id);
+        }
+        // Single initial card alert per waMessageId (no immediate ⏰ reminder!)
+        if (!this.notifiedWaIds.has(waMessageId)) {
+          this.notifiedWaIds.add(waMessageId);
+          process.stdout.write(
+            `${JSON.stringify({ event: 'group_intake_single_alert', waMessageId, intakeId, sourceGroupId, reminderAfterAt })}\n`,
+          );
+        }
       }
 
-      if (intakeStatus === 'MANUAL_REVIEW' || classified.intakeType === 'exception') {
+      if (!isExistingRecord && (intakeStatus === 'MANUAL_REVIEW' || classified.intakeType === 'exception')) {
         this.pushException({
           kind: 'manual_review',
           sourceGroupId,
@@ -2058,6 +2177,82 @@ export class WhatsappGroupOnlineIntake {
       groups,
       exceptions: this.exceptions.slice(0, 50),
     };
+  }
+
+  /**
+   * Evaluates active order-monitor / inquiry tasks and emits AT MOST ONE unified reminder
+   * strictly AFTER reminderDelayMinutes (default 30 min) if the record is still unhandled.
+   */
+  async evaluateDueOrderReminders(nowMs = Date.now()): Promise<Array<{
+    key: string;
+    taskId: string;
+    waMessageId?: string;
+    linkedMonitorId?: string;
+    linkedInquiryId?: string;
+    text: string;
+    sentAt: string;
+  }>> {
+    await this.init();
+    const tasks = this.tasks.list();
+    const sent: Array<{
+      key: string;
+      taskId: string;
+      waMessageId?: string;
+      linkedMonitorId?: string;
+      linkedInquiryId?: string;
+      text: string;
+      sentAt: string;
+    }> = [];
+    const nowIso = new Date(nowMs).toISOString();
+
+    for (const task of tasks) {
+      if (task.status !== 'active' || task.notify === false) continue;
+      if (!task.linkedMonitorId && !task.linkedInquiryId) continue;
+      if (task.reminderSentAt) continue;
+
+      const key = String(task.waMessageId || task.linkedMonitorId || task.linkedInquiryId || task.id).trim();
+      if (!key || this.sentUnifiedReminderKeys.has(key)) continue;
+
+      const dueAtMs = task.reminderAfterAt
+        ? Date.parse(task.reminderAfterAt)
+        : (Date.parse(task.createdAt || '') + this.reminderDelayMinutes * 60_000);
+      if (!Number.isFinite(dueAtMs) || nowMs < dueAtMs) continue;
+
+      const monitor = task.linkedMonitorId ? this.monitors.getMonitor(task.linkedMonitorId) : null;
+      const inquiry = task.linkedInquiryId ? this.monitors.getInquiry(task.linkedInquiryId) : null;
+      if (monitor && (monitor.resolved || monitor.status === 'comax_recorded' || monitor.status === 'closed' || monitor.handledByOwnerAt || monitor.reminderSentAt)) {
+        continue;
+      }
+      if (inquiry && (inquiry.status === 'resolved' || inquiry.handledByOwnerAt || inquiry.reminderSentAt)) {
+        continue;
+      }
+
+      const label = (monitor?.customerName || inquiry?.displayName || task.sourceGroupName || 'לקוח').trim();
+      const firstLine = (monitor?.alertCard || inquiry?.alertCard || task.title || '').split('\n')[0].trim();
+      const reminderText = `⏰ תזכורת פנייה פתוחה (${this.reminderDelayMinutes} דק׳): ${firstLine || label}`;
+
+      this.sentUnifiedReminderKeys.add(key);
+      await this.tasks.markReminderSent(task.id, nowIso);
+      await this.monitors.markReminderSent({
+        monitorId: monitor?.id,
+        inquiryId: inquiry?.id,
+        timestampIso: nowIso,
+      });
+
+      const entry = {
+        key,
+        taskId: task.id,
+        waMessageId: task.waMessageId,
+        linkedMonitorId: monitor?.id,
+        linkedInquiryId: inquiry?.id,
+        text: reminderText,
+        sentAt: nowIso,
+      };
+      sent.push(entry);
+      process.stdout.write(`${JSON.stringify({ event: 'group_intake_unified_reminder', ...entry })}\n`);
+    }
+
+    return sent;
   }
 
   close(): void {

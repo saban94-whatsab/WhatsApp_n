@@ -110,6 +110,8 @@ export interface NoaTask {
   linkedMonitorId?: string;
   linkedInquiryId?: string;
   intakeStatus?: GroupIntakeProcessingStatus;
+  reminderAfterAt?: string;
+  reminderSentAt?: string;
   isTest?: boolean;
   lastRunAt: string;
   createdAt: string;
@@ -364,6 +366,8 @@ export interface OrderMonitorRecord {
   handledByOwnerAt?: string;
   handledByOwnerNote?: string;
   alertCard?: string;
+  reminderAfterAt?: string;
+  reminderSentAt?: string;
   linkedTaskId?: string;
   isTest?: boolean;
   rawRequestText: string;
@@ -430,6 +434,8 @@ export interface InquiryRecord {
   handledByOwnerAt?: string;
   handledByOwnerNote?: string;
   alertCard?: string;
+  reminderAfterAt?: string;
+  reminderSentAt?: string;
   linkedTaskId?: string;
   isTest?: boolean;
   allowApprovedReplyTest?: boolean;
@@ -492,6 +498,7 @@ export interface ServerConfig {
   rateLimitMaxRequests: number;
   maxBodyBytes: string;
   maxBrainToolRounds: number;
+  orderReminderDelayMinutes?: number;
 }
 
 export interface ToolContext {

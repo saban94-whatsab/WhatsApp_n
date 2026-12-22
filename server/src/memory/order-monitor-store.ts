@@ -251,6 +251,8 @@ export class OrderMonitorStore {
       ...(input.handledByOwnerAt ? { handledByOwnerAt: input.handledByOwnerAt } : {}),
       ...(input.handledByOwnerNote ? { handledByOwnerNote: input.handledByOwnerNote } : {}),
       ...(input.alertCard ? { alertCard: input.alertCard } : {}),
+      ...(input.reminderAfterAt ? { reminderAfterAt: input.reminderAfterAt } : {}),
+      ...(input.reminderSentAt ? { reminderSentAt: input.reminderSentAt } : {}),
       ...(input.linkedTaskId ? { linkedTaskId: input.linkedTaskId } : {}),
       ...(input.isTest !== undefined ? { isTest: Boolean(input.isTest) } : {}),
       rawRequestText: input.rawRequestText,
@@ -429,6 +431,8 @@ export class OrderMonitorStore {
     handledByOwnerAt?: string;
     handledByOwnerNote?: string;
     alertCard?: string;
+    reminderAfterAt?: string;
+    reminderSentAt?: string;
     linkedTaskId?: string;
     isTest?: boolean;
     chatId?: string;
@@ -470,6 +474,8 @@ export class OrderMonitorStore {
       ...(input.handledByOwnerAt ? { handledByOwnerAt: input.handledByOwnerAt } : {}),
       ...(input.handledByOwnerNote ? { handledByOwnerNote: input.handledByOwnerNote } : {}),
       ...(input.alertCard ? { alertCard: input.alertCard } : {}),
+      ...(input.reminderAfterAt ? { reminderAfterAt: input.reminderAfterAt } : {}),
+      ...(input.reminderSentAt ? { reminderSentAt: input.reminderSentAt } : {}),
       ...(input.linkedTaskId ? { linkedTaskId: input.linkedTaskId } : {}),
       ...(input.isTest !== undefined ? { isTest: Boolean(input.isTest) } : {}),
       ...(input.allowApprovedReplyTest ? { allowApprovedReplyTest: true } : {}),
@@ -495,6 +501,39 @@ export class OrderMonitorStore {
     inq.linkedTaskId = taskId;
     await this.flush();
     return inq;
+  }
+
+  async markReminderSent(opts: {
+    monitorId?: string;
+    inquiryId?: string;
+    timestampIso?: string;
+  }): Promise<{ monitor: OrderMonitorRecord | null; inquiry: InquiryRecord | null }> {
+    await this.init();
+    const ts = opts.timestampIso || new Date().toISOString();
+    let monitor: OrderMonitorRecord | null = null;
+    let inquiry: InquiryRecord | null = null;
+    let changed = false;
+    if (opts.monitorId) {
+      const m = this.monitors.find((x) => x.id === opts.monitorId);
+      if (m && !m.reminderSentAt) {
+        m.reminderSentAt = ts;
+        m.updatedAt = ts;
+        monitor = m;
+        changed = true;
+      }
+    }
+    if (opts.inquiryId) {
+      const i = this.inquiries.find((x) => x.id === opts.inquiryId);
+      if (i && !i.reminderSentAt) {
+        i.reminderSentAt = ts;
+        inquiry = i;
+        changed = true;
+      }
+    }
+    if (changed) {
+      await this.flush();
+    }
+    return { monitor, inquiry };
   }
 
   listInquiries(onlyOpen = false): InquiryRecord[] {

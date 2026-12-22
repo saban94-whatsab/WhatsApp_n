@@ -100,6 +100,7 @@ export interface NoaRoutingConfig {
   customerOrdersGroupName?: string;
   watchedOrderGroups?: Array<{id: string; name: string}>;
   autoNormalizeCustomerInquiries?: boolean;
+  reminderDelayMinutes?: number;
   senderIdentities?: Array<{
     role: 'owner' | 'management' | 'driver' | 'staff';
     displayName: string;

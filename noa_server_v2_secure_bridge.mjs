@@ -696,6 +696,7 @@ let LIVE_CONFIG = {
     "customerOrdersGroupId": "120363390702096083@g.us",
     "customerOrdersGroupName": "הזמנות לקוחות בלבד ח.סבן",
     "autoNormalizeCustomerInquiries": true,
+    "reminderDelayMinutes": 30,
     "senderIdentities": [
       {
         "role": "owner",
@@ -3274,6 +3275,8 @@ function startNoaTasksEngine() {
     const n = nowIL();
     for (const t of noaTasks) {
       if (t.status !== 'active' || !t.dueTime || !taskDueToday(t, n) || t.lastRemindedDate === n.date) continue;
+      // Order monitor / group inquiry tasks are handled exclusively by the delayed unified reminder evaluator (never immediate!)
+      if (t.sourceType === 'order_monitor' || t.linkedMonitorId) continue;
       const at = hm2min(t.dueTime);
       if (n.min >= at - (t.leadMin ?? 15) && n.min <= at + 120) {
         t.lastRemindedDate = n.date;
@@ -3289,6 +3292,10 @@ function startNoaTasksEngine() {
           data: { taskId: t.id, kind: t.kind, dueTime: t.dueTime || '' }
         }).catch(() => {});
       }
+    }
+
+    if (typeof evaluatePendingOrderRemindersServer === 'function') {
+      evaluatePendingOrderRemindersServer({ nowMs: Date.now() });
     }
 
     if (n.min >= dailyMin && n.min <= dailyMin + 90 && agentState.lastDailyReportDate !== n.date) {
@@ -6094,11 +6101,27 @@ function normalizePhoneIL(raw = '') {
 
 const KNOWN_HEADER_SENDER_NAMES_SERVER = new Set(['איתן']);
 
+const SYSTEM_CLIENT_ID_PATTERN_SERVER =
+  /^(?:new\s+)?(?:client|contact|lead|user|customer|chat|sender|group|msg|message|wa)\s*(?:at\s+)?id\s*[:#\-]?\s*[A-Za-z0-9._@\-]+\s*$/i;
+const GENERIC_ID_ONLY_PATTERN_SERVER = /^(?:id|lid|jid|wa_id|msg_id)\s*[:#\-]\s*[A-Za-z0-9._@\-]+\s*$/i;
+const PURE_SERIAL_PREFIX_PATTERN_SERVER = /^\d{1,6}\s*:\s*$/;
+const LEADING_SERIAL_PREFIX_PATTERN_SERVER = /^\s*\d{1,6}\s*:\s+(?=\S)/;
+
+function stripLeadingSerialPrefixServer(line = '') {
+  const clean = stripInvisibleDirectionMarksServer(line).trim();
+  if (!clean) return '';
+  if (/^(?:כמות|מק[״"']?ט|sku|שעה|כתובת|יעד|לקוח|חברה)\s*:/i.test(clean)) return clean;
+  return clean.replace(LEADING_SERIAL_PREFIX_PATTERN_SERVER, '').trim();
+}
+
 function isSenderOrMetadataLine(line = '', extraSenderNames = []) {
   const clean = stripInvisibleDirectionMarksServer(line).replace(/^[•*\-–—]+\s*/, '').trim();
   if (!clean) return true;
   if (/^[👤📱📞☎️🪪🏢🕒📌💬🧾👥🧭📍⚠️🟠🟢🪵✅📦🚚]/.test(clean)) return true;
-  if (/@(?:lid|s\.whatsapp\.net|c\.us|g\.us)\b/i.test(clean)) return true;
+  if (SYSTEM_CLIENT_ID_PATTERN_SERVER.test(clean)) return true;
+  if (GENERIC_ID_ONLY_PATTERN_SERVER.test(clean)) return true;
+  if (PURE_SERIAL_PREFIX_PATTERN_SERVER.test(clean)) return true;
+  if (/@(?:lid|s\.whatsapp\.net|c\.us|g\.us)\b/i.test(clean) || /^lid_\d+$/i.test(clean)) return true;
   const compactPhone = clean.replace(/[\s\-()]/g, '');
   if (/^\+?972\d{8,10}$/.test(compactPhone)) return true;
   if (/^05\d[\s-]?\d{3}[\s-]?\d{4}$/.test(clean)) return true;
@@ -6112,6 +6135,17 @@ function isSenderOrMetadataLine(line = '', extraSenderNames = []) {
     if (sNorm && normClean === sNorm && !isLikelyProductLineServer(clean)) return true;
   }
   return false;
+}
+
+function isMetadataOnlyMessageServer(rawText = '', extraSenderNames = []) {
+  const senders = Array.isArray(extraSenderNames) ? extraSenderNames : (extraSenderNames ? [extraSenderNames] : []);
+  const lines = stripInvisibleDirectionMarksServer(rawText)
+    .replace(/\r\n/g, '\n')
+    .split(/\n|;/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  return lines.every((l) => isSenderOrMetadataLine(l, senders));
 }
 
 function formatNormalizedOrderForDisplay(order = {}) {
@@ -6249,6 +6283,12 @@ function extractOrderMetadataServer(rawText = '') {
       continue;
     }
 
+    const strippedSerialLine = stripLeadingSerialPrefixServer(cleanNoBullet);
+    if (!strippedSerialLine || isSenderOrMetadataLine(strippedSerialLine, senderName ? [senderName] : [])) {
+      filteredMetaLines.push(line);
+      continue;
+    }
+
     if (
       /(?:מס[׳']?\s*(?:לקוח|הזמנה)\s*(?:קומקס)?|לקוח\s*\/\s*חשבון|חותמת\s*זמן)\s*[:\-]/i.test(cleanNoBullet) &&
       !isLikelyProductLineServer(cleanNoBullet)
@@ -6334,7 +6374,7 @@ function extractOrderMetadataServer(rawText = '') {
       continue;
     }
 
-    intermediateLines.push(cleanNoBullet);
+    intermediateLines.push(strippedSerialLine);
   }
 
   const productLines = [];
@@ -6385,7 +6425,10 @@ function extractOrderMetadataServer(rawText = '') {
 }
 
 function parseOrderLineSkuQtyUnitServer(line = '') {
-  let working = String(line || '').trim();
+  let working = stripLeadingSerialPrefixServer(String(line || '').trim());
+  if (!working || isSenderOrMetadataLine(working)) {
+    return { explicitSku: '', lineNumber: null, qty: null, hasExplicitQty: false, unit: '', cleanText: '', isMetadata: true };
+  }
   let explicitSku = '';
   let lineNumber = null;
 
@@ -6462,7 +6505,12 @@ function parseOrderLineSkuQtyUnitServer(line = '') {
   }
 
   const trailingNum = working.match(/^(.+?)\s*(?:[-–—×*:]|\bכמות\s*[:\-]?)\s*(\d+(?:\.\d+)?)\s*$/);
-  if (trailingNum && trailingNum[1].trim().length >= 2 && !/(?:מסלול|יום|קוטר|מידה)\s*$/i.test(trailingNum[1].trim()) && !/^(?:008|107|181|235|603|700|980|18|16|15|25|28|42\.5)$/.test(trailingNum[2])) {
+  if (
+    trailingNum &&
+    trailingNum[1].trim().length >= 2 &&
+    !/(?:מסלול|יום|קוטר|מידה|id|client|contact|user|chat|msg|wa|קולור|צבע|גוון)\s*$/i.test(trailingNum[1].trim()) &&
+    !/^(?:008|107|181|235|603|700|980|18|16|15|25|28|42\.5)$/.test(trailingNum[2])
+  ) {
     return {
       explicitSku,
       lineNumber,
@@ -6615,13 +6663,16 @@ async function parseOrderMaterialsServer(rawText = '', preExtractedLines = null,
   let sawDepositLine = false;
 
   for (let i = 0; i < rawLines.length; i++) {
-    const line = rawLines[i];
-    if (isSenderOrMetadataLine(line, extraSenders)) continue;
+    const rawLineInput = rawLines[i];
+    if (isSenderOrMetadataLine(rawLineInput, extraSenders)) continue;
+    const line = stripLeadingSerialPrefixServer(rawLineInput);
+    if (!line || isSenderOrMetadataLine(line, extraSenders)) continue;
     if (isOperationalLineServer(line)) {
       operationalNotes.push(String(line).trim());
       continue;
     }
     const parsed = parseOrderLineSkuQtyUnitServer(line);
+    if (parsed.isMetadata) continue;
     const requestedQty = parsed.qty;
     const requestedUnit = parsed.unit;
     const cleanedDesc = parsed.cleanText || line;
@@ -6804,38 +6855,71 @@ function formatOrderMonitorWhatsAppAlert(monitor, opts = {}) {
   });
 }
 
+const inFlightMonitorPromisesServer = new Map();
+const notifiedMonitorWaIdsServer = new Set();
+const sentUnifiedReminderKeysServer = new Set();
+
+function getOrderReminderDelayMinutesServer(overrideMinutes) {
+  const raw = overrideMinutes ?? process.env.ORDER_REMINDER_DELAY_MINUTES ?? LIVE_CONFIG?.routingConfig?.reminderDelayMinutes ?? 30;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return 30;
+  return Math.min(1440, Math.floor(n));
+}
+
+function formatIlDateAndHmServer(tsMs) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jerusalem',
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit'
+  }).formatToParts(new Date(tsMs));
+  const get = (t) => parts.find((p) => p.type === t)?.value || '';
+  const hh = get('hour') === '24' ? '00' : get('hour');
+  return {
+    date: `${get('year')}-${get('month')}-${get('day')}`,
+    hm: `${hh}:${get('minute')}`
+  };
+}
+
 function syncOrderMonitorToRamiTask(monitor) {
   if (!monitor) return null;
-  const taskId = monitor.linkedTaskId || `om_${monitor.id.slice(-6)}`;
-  const existingIdx = noaTasks.findIndex((t) => t.id === taskId);
-  const now = nowIL();
-  const isDone = monitor.status === 'comax_recorded';
+  const cleanWaId = String(monitor.waMessageId || '').trim();
+  const existingByWa = cleanWaId ? noaTasks.findIndex((t) => t.waMessageId === cleanWaId) : -1;
+  const taskId = existingByWa >= 0 ? noaTasks[existingByWa].id : (monitor.linkedTaskId || `om_${monitor.id.slice(-6)}`);
+  const existingIdx = existingByWa >= 0 ? existingByWa : noaTasks.findIndex((t) => t.id === taskId);
+  const existingTask = existingIdx >= 0 ? noaTasks[existingIdx] : null;
+  const delayMin = getOrderReminderDelayMinutesServer();
+  const baseMs = Number(monitor.createdAtMs) || Date.now();
+  const reminderAfterMs = existingTask?.reminderAfterMs || (baseMs + delayMin * 60 * 1000);
+  const dueIl = formatIlDateAndHmServer(reminderAfterMs);
+  const isDone = monitor.status === 'comax_recorded' || monitor.status === 'closed' || Boolean(monitor.handledByOwnerAt);
   const unrecCount = (monitor.unrecognizedItems || []).length;
   const intakeTag = (monitor.intakeType || ((monitor.verifiedItems || []).length > 0 ? 'order' : 'inquiry')) === 'order' ? 'הזמנה' : 'פניה';
-  const prefix = monitor.exceptionFlag
-    ? `🚨 חריג לוגיסטי [${intakeTag}]`
-    : monitor.sourceGroupName
-      ? `👥 ${monitor.sourceGroupName} [${intakeTag}]`
-      : monitor.triggerSource === 'whatsapp_orders_group'
-        ? `👥 קבוצת הזמנות [${intakeTag}]`
-        : `🧾 לקוח לראמי [${intakeTag}]`;
-  const titleParts = [
-    prefix,
+  const shortFirstLine = String(monitor.alertCard || '').split('\n')[0].trim();
+  const titleText = shortFirstLine || [
+    monitor.sourceGroupName ? `👥 ${monitor.sourceGroupName} [${intakeTag}]` : `🧾 ${intakeTag} לראמי`,
     monitor.customerName || monitor.phoneKey,
-    monitor.depositsSummary ? '(בדיקת פיקדונות)' : '',
-    unrecCount > 0 ? `(${unrecCount} לא מזוהים)` : '',
-    monitor.comaxOrderNumber ? `[קומקס #${monitor.comaxOrderNumber}]` : ''
-  ].filter(Boolean);
+    unrecCount > 0 ? `(${unrecCount} לא מזוהים)` : ''
+  ].filter(Boolean).join(' · ');
 
   const taskObj = {
     id: taskId,
     kind: 'work',
-    title: titleParts.join(' · ').slice(0, 140),
-    dueDate: now.date,
+    sourceType: 'order_monitor',
+    linkedMonitorId: monitor.id,
+    waMessageId: cleanWaId || '',
+    title: titleText.slice(0, 140),
+    dueDate: dueIl.date,
     dow: null,
-    dueTime: now.hm,
-    place: monitor.address || 'החרש 10 / הוד השרון · ח. סבן',
-    leadMin: 5,
+    dueTime: dueIl.hm,
+    place: monitor.address || monitor.sourceGroupName || 'החרש 10 / הוד השרון · ח. סבן',
+    leadMin: 0,
+    reminderDelayMin: delayMin,
+    reminderAfterMs,
+    reminderSentAt: existingTask?.reminderSentAt || '',
     status: isDone ? 'done' : 'active'
   };
 
@@ -6848,6 +6932,59 @@ function syncOrderMonitorToRamiTask(monitor) {
   broadcastTaskSSE(taskObj);
   monitor.linkedTaskId = taskId;
   return taskObj;
+}
+
+function evaluatePendingOrderRemindersServer({ nowMs = Date.now(), delayMinutes } = {}) {
+  const delayMin = getOrderReminderDelayMinutesServer(delayMinutes);
+  const sent = [];
+  for (const t of noaTasks) {
+    if (t.status !== 'active') continue;
+    if (t.sourceType !== 'order_monitor' && !t.linkedMonitorId) continue;
+    if (t.reminderSentAt) continue;
+    const dedupKey = String(t.waMessageId || t.linkedMonitorId || t.id).trim();
+    if (!dedupKey || sentUnifiedReminderKeysServer.has(dedupKey)) continue;
+
+    const mon = t.linkedMonitorId
+      ? orderMonitorsStore.find((m) => m.id === t.linkedMonitorId)
+      : (t.waMessageId ? orderMonitorsStore.find((m) => m.waMessageId === t.waMessageId) : null);
+    if (mon && (mon.status === 'comax_recorded' || mon.status === 'closed' || mon.resolved || mon.handledByOwnerAt || mon.reminderSentAt)) {
+      continue;
+    }
+
+    const dueAtMs = Number(t.reminderAfterMs) || ((Number(mon?.createdAtMs) || nowMs) + delayMin * 60 * 1000);
+    if (nowMs < dueAtMs) continue;
+
+    const sentIso = new Date(nowMs).toISOString();
+    const nIl = formatIlDateAndHmServer(nowMs);
+    const label = String(mon?.alertCard || t.title || '').split('\n')[0].trim() || mon?.customerName || 'פנייה פתוחה';
+    const text = `⏰ תזכורת פנייה פתוחה (${delayMin} דק׳): ${label}`;
+
+    t.reminderSentAt = sentIso;
+    t.lastRemindedDate = nIl.date;
+    sentUnifiedReminderKeysServer.add(dedupKey);
+    if (mon) {
+      mon.reminderSentAt = sentIso;
+      mon.updatedAt = sentIso;
+      mon.updatedAtMs = nowMs;
+    }
+    saveNoaTasks();
+    if (mon) saveOrderMonitorsStore();
+
+    if (!agentState.allMuted) {
+      notifyRami(text).catch(() => {});
+    }
+    sendOneSignalPushToRami({
+      title: '⏰ תזכורת פנייה פתוחה',
+      message: label.slice(0, 140),
+      dedupKey: `order_reminder:${dedupKey}`,
+      category: 'task_reminder',
+      url: '/?screen=knowledge',
+      ignoreMute: true,
+      data: { taskId: t.id, monitorId: mon?.id || '', waMessageId: t.waMessageId || '' }
+    }).catch(() => {});
+    sent.push({ key: dedupKey, taskId: t.id, monitorId: mon?.id || '', text, sentAt: sentIso });
+  }
+  return sent;
 }
 
 const GROUP_INTAKE_STATE_PATH = path.join(__dirname, 'data', 'whatsapp-group-intake-state.json');
@@ -7365,7 +7502,22 @@ async function upsertOrderMonitorFromInput({
   if (cleanWaId) {
     const existingByWaId = orderMonitorsStore.find((m) => m.waMessageId && m.waMessageId === cleanWaId);
     if (existingByWaId) return existingByWaId;
+    if (inFlightMonitorPromisesServer.has(cleanWaId)) {
+      return await inFlightMonitorPromisesServer.get(cleanWaId);
+    }
   }
+
+  // Metadata-only message guard: NEVER create an order monitor, inquiry, task, or card!
+  if (normReqText && isMetadataOnlyMessageServer(normReqText, [customerName, meta.senderName].filter(Boolean))) {
+    return {
+      __metadataOnly: true,
+      id: '',
+      intakeType: 'internal_note',
+      intakeStatus: 'SKIPPED_DUPLICATE'
+    };
+  }
+
+  const runUpsertWork = async () => {
 
   const isSyntheticGroupKey = phoneKey.startsWith('grp_');
   const isStaffSender = INTERNAL_STAFF_ROLES_SERVER.has(String(senderRole || '').toLowerCase());
@@ -7636,6 +7788,15 @@ async function upsertOrderMonitorFromInput({
     updatedAtMs: nowMs
   };
 
+  // Final pre-insert dedup guard by waMessageId (prevents concurrent race duplicates!)
+  if (cleanWaId) {
+    const lateDup = orderMonitorsStore.find((m) => m.waMessageId && m.waMessageId === cleanWaId);
+    if (lateDup) return lateDup;
+  }
+
+  const compactAlertCard = formatOrderMonitorWhatsAppAlert(monitor);
+  monitor.alertCard = compactAlertCard;
+
   syncOrderMonitorToRamiTask(monitor);
   orderMonitorsStore.unshift(monitor);
   saveOrderMonitorsStore();
@@ -7676,11 +7837,11 @@ async function upsertOrderMonitorFromInput({
     agentState.customerInquiries = [];
   }
   const inqId = `inq_${monitor.id}`;
-  const compactAlertCard = formatOrderMonitorWhatsAppAlert(monitor);
-  monitor.alertCard = compactAlertCard;
-  if (!agentState.customerInquiries.some((x) => x.id === inqId)) {
+  const existingInq = agentState.customerInquiries.some((x) => x.id === inqId || (cleanWaId && x.waMessageId === cleanWaId));
+  if (!existingInq) {
     agentState.customerInquiries.unshift({
       id: inqId,
+      waMessageId: cleanWaId || undefined,
       phone: phoneKey,
       phoneKey,
       sourceGroupId: resolvedGroupId || undefined,
@@ -7701,13 +7862,26 @@ async function upsertOrderMonitorFromInput({
     saveAgentState();
   }
 
-  if (notifyRamiFlag && !agentState.allMuted && !INTERNAL_ROLE_SET_SERVER.has(resolvedSenderIdentity.role)) {
-    notifyRami(compactAlertCard).catch(() => {});
-  } else if (notifyRamiFlag && !agentState.allMuted && staffForwardedOrder) {
-    notifyRami(compactAlertCard).catch(() => {});
+  // Single initial alert guard: AT MOST ONE card alert per waMessageId (never immediate ⏰ reminder!)
+  const alertKey = cleanWaId || monitor.id;
+  if (notifyRamiFlag && !agentState.allMuted && !notifiedMonitorWaIdsServer.has(alertKey)) {
+    if (!INTERNAL_ROLE_SET_SERVER.has(resolvedSenderIdentity.role) || staffForwardedOrder) {
+      notifiedMonitorWaIdsServer.add(alertKey);
+      notifyRami(compactAlertCard).catch(() => {});
+    }
   }
 
   return monitor;
+  };
+
+  if (cleanWaId) {
+    const p = runUpsertWork().finally(() => {
+      inFlightMonitorPromisesServer.delete(cleanWaId);
+    });
+    inFlightMonitorPromisesServer.set(cleanWaId, p);
+    return await p;
+  }
+  return await runUpsertWork();
 }
 
 function approveOrderMonitorServer(idOrPhone, actor = 'ראמי') {
@@ -12059,6 +12233,31 @@ function initWhatsAppClients() {
 
       if (!createdMonitor) {
         throw new Error('upsertOrderMonitorFromInput returned null');
+      }
+
+      if (createdMonitor.__metadataOnly) {
+        if (waId && groupIntakeState.dedup[waId]) {
+          groupIntakeState.dedup[waId].intakeId = '';
+          groupIntakeState.dedup[waId].intakeType = 'internal_note';
+          groupIntakeState.dedup[waId].status = 'SKIPPED_DUPLICATE';
+          groupIntakeState.dedup[waId].processingState = 'skipped';
+          groupIntakeState.dedup[waId].skipReason = 'metadata_only_message';
+          groupIntakeState.dedup[waId].lastSeenAt = new Date().toISOString();
+        }
+        gMeta.lastCheckedAt = new Date().toISOString();
+        gMeta.lastError = null;
+        saveGroupIntakeState();
+        emitGroupIntakeLog({
+          waMessageId: waId,
+          sourceGroupId: resolvedGroupId,
+          sourceGroupName: resolvedGroupName,
+          action: 'skipped',
+          intakeType: 'internal_note',
+          status: 'SKIPPED_DUPLICATE',
+          reason: 'metadata_only_message',
+          durationMs: Date.now() - startMs
+        });
+        return true;
       }
 
       if (createdMonitor.__silentHandled) {

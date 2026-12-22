@@ -23,6 +23,7 @@ import { runBridgeEnvHardeningTests } from './bridge-env-hardening-tests.ts';
 import { runOwnerFullReadTests } from './owner-full-read-tests.ts';
 import { runHebrewNormalizeIntakeTests } from './hebrew-normalize-intake-tests.ts';
 import { runSenderIdentityAlertTests } from './sender-identity-alert-tests.ts';
+import { runSingleAlertMetadataTests } from './single-alert-metadata-tests.ts';
 
 const TEST_SECRET = 'unit-test-secret-token-2026';
 const TEST_WEBHOOK_SECRET = 'unit-test-meta-app-secret-2026';
@@ -777,6 +778,7 @@ async function runTests(): Promise<void> {
     await runOwnerFullReadTests();
     await runHebrewNormalizeIntakeTests();
     await runSenderIdentityAlertTests();
+    await runSingleAlertMetadataTests();
 
     console.log('ALL_NOA_SERVER_TESTS_PASSED');
   } finally {

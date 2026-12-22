@@ -300,6 +300,7 @@ export function loadServerConfig(overrides: Partial<ServerConfig> = {}): ServerC
     rateLimitMaxRequests: parsePositiveInt(process.env.NOA_RATE_LIMIT_MAX_REQUESTS, 120, 5, 10_000),
     maxBodyBytes: '1mb',
     maxBrainToolRounds: parsePositiveInt(process.env.NOA_MAX_TOOL_ROUNDS, 4, 1, 8),
+    orderReminderDelayMinutes: parsePositiveInt(process.env.ORDER_REMINDER_DELAY_MINUTES, 30, 1, 1440),
   };
 
   return {

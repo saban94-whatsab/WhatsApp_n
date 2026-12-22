@@ -53,6 +53,8 @@ export class TaskStore {
     linkedMonitorId?: string;
     linkedInquiryId?: string;
     intakeStatus?: NoaTask['intakeStatus'];
+    reminderAfterAt?: string;
+    reminderSentAt?: string;
     isTest?: boolean;
   }): Promise<NoaTask> {
     await this.init();
@@ -85,6 +87,8 @@ export class TaskStore {
       ...(input.linkedMonitorId ? { linkedMonitorId: input.linkedMonitorId } : {}),
       ...(input.linkedInquiryId ? { linkedInquiryId: input.linkedInquiryId } : {}),
       ...(input.intakeStatus ? { intakeStatus: input.intakeStatus } : {}),
+      ...(input.reminderAfterAt ? { reminderAfterAt: input.reminderAfterAt } : {}),
+      ...(input.reminderSentAt ? { reminderSentAt: input.reminderSentAt } : {}),
       ...(input.isTest !== undefined ? { isTest: Boolean(input.isTest) } : {}),
       lastRunAt: '',
       createdAt: now,
@@ -112,6 +116,17 @@ export class TaskStore {
     const now = new Date().toISOString();
     task.lastRunAt = now;
     task.updatedAt = now;
+    await this.flush();
+    return task;
+  }
+
+  async markReminderSent(id: string, timestampIso = new Date().toISOString()): Promise<NoaTask | null> {
+    await this.init();
+    const task = this.tasks.find((t) => t.id === id);
+    if (!task || task.reminderSentAt) return task || null;
+    task.reminderSentAt = timestampIso;
+    task.lastRunAt = timestampIso;
+    task.updatedAt = timestampIso;
     await this.flush();
     return task;
   }

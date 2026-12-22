@@ -23,6 +23,18 @@ const SELF_ECHO_PATTERNS = [
 
 const METADATA_ICON_PREFIX = /^(?:👤|📱|📞|☎️|☎|🪪|📍|🏷️?)\s*/u;
 const WA_JID_PATTERN = /@(?:lid|s\.whatsapp\.net|g\.us|c\.us)\b/i;
+const SYSTEM_CLIENT_ID_PATTERN =
+  /^(?:new\s+)?(?:client|contact|lead|user|customer|chat|sender|group|msg|message|wa)\s*(?:at\s+)?id\s*[:#\-]?\s*[A-Za-z0-9._@\-]+\s*$/i;
+const PURE_SERIAL_PREFIX_PATTERN = /^\d{1,6}\s*:\s*$/;
+const LEADING_SERIAL_PREFIX_PATTERN = /^\s*\d{1,6}\s*:\s+(?=\S)/;
+const GENERIC_ID_ONLY_PATTERN = /^(?:id|lid|jid|wa_id|msg_id)\s*[:#\-]\s*[A-Za-z0-9._@\-]+\s*$/i;
+
+export function stripLeadingSerialPrefix(rawLine: string): string {
+  const s = String(rawLine || '').trim();
+  if (!s) return '';
+  if (/^(?:כמות|מק[״"']?ט|sku|שעה|כתובת|יעד|לקוח|חברה)\s*:/i.test(s)) return s;
+  return s.replace(LEADING_SERIAL_PREFIX_PATTERN, '').trim();
+}
 
 export function formatIsraelTimestamp(date = new Date()): string {
   return new Intl.DateTimeFormat('en-GB', {
@@ -43,13 +55,17 @@ export function isSelfNormalizedEcho(text: string): boolean {
 }
 
 export function isMetadataLine(rawLine: string, senderNameHint = ''): boolean {
-  const line = rawLine.trim();
+  const line = String(rawLine || '').replace(/^[•*\-–—]+\s*/, '').trim();
   if (!line) return true;
   if (METADATA_ICON_PREFIX.test(line)) return true;
-  if (/^(?:כתובת|יעד|אספקה\s+ל|פריקה|שעה\s+מבוקשת)\s*[:\-]/i.test(line)) return true;
-  if (WA_JID_PATTERN.test(line)) return true;
+  if (SYSTEM_CLIENT_ID_PATTERN.test(line)) return true;
+  if (GENERIC_ID_ONLY_PATTERN.test(line)) return true;
+  if (PURE_SERIAL_PREFIX_PATTERN.test(line)) return true;
+  if (/^(?:כתובת|יעד|אספקה\s+ל|פריקה|שעה\s+מבוקשת|מזהה\s*שולח|שולח|איש\s*קשר|מזמין)\s*[:\-]/i.test(line)) return true;
+  if (WA_JID_PATTERN.test(line) || /^lid_\d+$/i.test(line)) return true;
   // Pure phone numbers (e.g., 972526596565, +972-52-659-6565, 052-659-6565).
   if (/^\+?[\d\s\-()]{8,18}$/.test(line)) return true;
+  if (/^(?:\+?972|0)5\d[\d\-\s()]{7,11}$/.test(line)) return true;
   // Normalized sender header line matching known sender name.
   if (senderNameHint) {
     const cleanSender = senderNameHint.trim().toLowerCase();
@@ -57,6 +73,15 @@ export function isMetadataLine(rawLine: string, senderNameHint = ''): boolean {
     if (cleanSender && cleanLine === cleanSender) return true;
   }
   return false;
+}
+
+export function isMetadataOnlyMessage(rawText: string, senderNameHint = ''): boolean {
+  const lines = String(rawText || '')
+    .split(/\r?\n|;/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  return lines.every((l) => isMetadataLine(l, senderNameHint));
 }
 
 const OPERATIONAL_LINE_PATTERNS = [
@@ -111,7 +136,10 @@ const STRICT_PRIMARY_KEYWORDS = [
 ];
 
 function extractQuantityStrict(line: string): { qty: number | null; unitHint?: string; reason?: string } {
-  const s = line.trim();
+  const s = stripLeadingSerialPrefix(String(line || '').trim());
+  if (!s || isMetadataLine(s)) {
+    return { qty: null, reason: 'שורת מטא-דאטה — לא כמות מוצר' };
+  }
   // Block guessing whenever ambiguous markers appear
   if (/\[\s*כמות\s*\?\s*\]|\?|כמות\s+לא\s+ברורה|בערך|לברר\s+כמות/i.test(s)) {
     return { qty: null, reason: 'כמות לא חד-משמעית (?) — חובה לאמת' };
@@ -153,8 +181,8 @@ function extractQuantityStrict(line: string): { qty: number | null; unitHint?: s
     const val = Number(leadingMatch[1]);
     if (Number.isFinite(val) && val > 0 && val <= 10_000) return { qty: val };
   }
-  // Priority 3: trailing number ONLY when NOT preceded by size keywords (e.g. "כפפות 10", "מסמר 6", "קוטר 60")
-  if (!/(?:מסמר|מסמרים|בורג|ברגים|דיבל|כפפות|מידה|קוטר|עובי|גודל|רוחב|מסלול|יום)\s+\d+(?:\.\d+)?\s*$/i.test(s)) {
+  // Priority 3: trailing number ONLY when NOT preceded by size/id keywords
+  if (!/(?:מסמר|מסמרים|בורג|ברגים|דיבל|כפפות|מידה|קוטר|עובי|גודל|רוחב|מסלול|יום|id|client|contact|קולור|צבע|גוון)\s+\d+(?:\.\d+)?\s*$/i.test(s)) {
     const trailing = s.match(/\s+(\d+(?:\.\d+)?)\s*$/);
     if (trailing) {
       const val = Number(trailing[1]);
@@ -382,12 +410,16 @@ export class OrderNormalizer {
       if (isMetadataLine(rawLine, senderName)) {
         continue;
       }
-      if (isOperationalLine(rawLine)) {
-        operationalNotes.push(rawLine);
+      const cleanLine = stripLeadingSerialPrefix(rawLine);
+      if (!cleanLine || isMetadataLine(cleanLine, senderName)) {
         continue;
       }
-      const match = this.matcher.matchProductFromCatalog(rawLine);
-      const qtyResult = extractQuantityStrict(rawLine);
+      if (isOperationalLine(cleanLine)) {
+        operationalNotes.push(cleanLine);
+        continue;
+      }
+      const match = this.matcher.matchProductFromCatalog(cleanLine);
+      const qtyResult = extractQuantityStrict(cleanLine);
       const qty = qtyResult.qty;
       lineNumber += 1;
 

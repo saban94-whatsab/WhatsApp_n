@@ -513,6 +513,7 @@ export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
     customerOrdersGroupId: '120363390702096083@g.us',
     customerOrdersGroupName: 'הזמנות לקוחות בלבד ח.סבן',
     autoNormalizeCustomerInquiries: true,
+    reminderDelayMinutes: 30,
     senderIdentities: [
       {
         role: 'owner',

@@ -94,6 +94,7 @@ export class NoaEngine {
       customerRegistry: this.customerRegistry,
       normalizer: this.normalizer,
       bridge: this.whatsappBridge,
+      reminderDelayMinutes: config.orderReminderDelayMinutes,
     });
   }
 
