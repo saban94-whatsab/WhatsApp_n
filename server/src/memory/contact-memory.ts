@@ -204,6 +204,12 @@ export class ContactMemoryStore {
     isFriend?: boolean;
     isHarel?: boolean;
     isPersonalOnly?: boolean;
+    awaitingOwnerDictation?: boolean;
+    ownerDictationStatus?: 'awaiting_owner_dictation' | 'allow_normal' | 'do_not_reply';
+    ownerDictationText?: string;
+    ownerDictationAt?: string;
+    ownerDictationBy?: string;
+    neutralAckSentAt?: string;
     business_context?: Partial<ContactMemoryDocument['business_context']>;
     personal_context?: Partial<ContactMemoryDocument['personal_context']>;
     conversation_state?: Partial<ContactMemoryDocument['conversation_state']>;
@@ -267,6 +273,26 @@ export class ContactMemoryStore {
       isFriend,
       isHarel,
       isPersonalOnly: isPersonalOnly || role === 'family' || role === 'friend',
+      ...(input.awaitingOwnerDictation !== undefined
+        ? { awaitingOwnerDictation: input.awaitingOwnerDictation }
+        : base.identity.awaitingOwnerDictation !== undefined
+          ? { awaitingOwnerDictation: base.identity.awaitingOwnerDictation }
+          : {}),
+      ...(input.ownerDictationStatus ?? base.identity.ownerDictationStatus
+        ? { ownerDictationStatus: input.ownerDictationStatus ?? base.identity.ownerDictationStatus }
+        : {}),
+      ...(input.ownerDictationText ?? base.identity.ownerDictationText
+        ? { ownerDictationText: String(input.ownerDictationText ?? base.identity.ownerDictationText).slice(0, 1000) }
+        : {}),
+      ...(input.ownerDictationAt ?? base.identity.ownerDictationAt
+        ? { ownerDictationAt: input.ownerDictationAt ?? base.identity.ownerDictationAt }
+        : {}),
+      ...(input.ownerDictationBy ?? base.identity.ownerDictationBy
+        ? { ownerDictationBy: input.ownerDictationBy ?? base.identity.ownerDictationBy }
+        : {}),
+      ...(input.neutralAckSentAt ?? base.identity.neutralAckSentAt
+        ? { neutralAckSentAt: input.neutralAckSentAt ?? base.identity.neutralAckSentAt }
+        : {}),
     };
 
     if (!base.identity.isPersonalOnly && input.business_context) {
@@ -395,6 +421,38 @@ export class ContactMemoryStore {
     await this.flush();
 
     return { contact: updated, mergedKeys };
+  }
+
+  async recordOwnerDictation(input: {
+    phoneKey: string;
+    action: 'allow_normal' | 'do_not_reply';
+    dictationText?: string;
+    displayName?: string;
+    role?: string;
+    actor?: string;
+  }): Promise<ContactMemoryDocument> {
+    await this.init();
+    const now = new Date().toISOString();
+    const existing = this.find(input.phoneKey);
+    const nextRole = input.role || (input.action === 'allow_normal' ? (existing?.identity.role === 'unknown' ? 'customer' : existing?.identity.role) : existing?.identity.role || 'unknown');
+    return this.upsert({
+      phoneKey: existing?.phoneKey || input.phoneKey,
+      displayName: input.displayName ?? existing?.identity.displayName,
+      role: nextRole,
+      awaitingOwnerDictation: false,
+      ownerDictationStatus: input.action,
+      ownerDictationText: String(input.dictationText || '').slice(0, 1000),
+      ownerDictationAt: now,
+      ownerDictationBy: String(input.actor || 'ראמי').slice(0, 80),
+      personal_context: input.dictationText
+        ? {
+            relationshipNotes: [existing?.personal_context.relationshipNotes, `[הכתבת ראמי] ${String(input.dictationText).slice(0, 400)}`]
+              .filter(Boolean)
+              .join(' | ')
+              .slice(0, 1000),
+          }
+        : undefined,
+    });
   }
 
   count(): number {

@@ -14,6 +14,7 @@ import {
   DEFAULT_ORDERS_SHEET_TAB,
   toOrderedRowValues,
 } from './google-sheets-orders.ts';
+import { extractHebrewAddressFromText } from '../core/address-extractor.ts';
 
 const SELF_ECHO_PATTERNS = [
   /מס['׳]?\s*לקוח\s*קומקס\s*:/i,
@@ -85,7 +86,7 @@ export function isMetadataOnlyMessage(rawText: string, senderNameHint = ''): boo
 }
 
 const OPERATIONAL_LINE_PATTERNS = [
-  /^(?:יטופל|טופל|בטיפול|אושר|מאושר|נשלח|סגור|בוצע|רשום|הוזמן|התקבל|קיבלתי|תודה|אוקיי|ok|סבבה|מעולה|מצוין|לבדוק|ממתין|בדרך|יצא\s+לדרך|כן|לא|סומן)[\s!.\-]*$/i,
+  /^(?:יטופל|טופל|בטיפול|אושר|מאושר|נשלח|סגור|בוצע|רשום|הוזמן|התקבל|קיבלתי|תודה|אוקיי|ok|סבבה|מעולה|מצוין|לבדוק|בודק|בודקת|מברר|מבררים|ממתין|בדרך|יצא\s+לדרך|כן|לא|סומן)[\s!.\-]*$/i,
   /^הצבה\s+ל(?:יום\s+)?[א-ת'׳0-9\/.\-\s]+$/i,
   /^מסלול\s*#?\s*\d+[\s\-–:a-zא-ת0-9]*$/i,
   /^(?:מעקב|תזכורת|סטטוס|הערה\s+פנימית|לידיעתכם|נא\s+לטפל|נא\s+לאשר)[\s:!.\-]*$/i,
@@ -221,8 +222,7 @@ function extractDatePartsIl(date = new Date()): { receiptDate: string; time: str
 }
 
 function extractAddress(text: string): string {
-  const m = text.match(/(?:כתובת|יעד|לאתר|אתר|אספקה\s+ל)\s*[:\-]?\s*([^\n,;|]{3,80})/i);
-  return m ? m[1].trim() : '';
+  return extractHebrewAddressFromText(text).address;
 }
 
 function extractUnloading(text: string): string {
@@ -350,7 +350,12 @@ export class OrderNormalizer {
       };
     }
 
-    const address = input.address || extractAddress(rawText);
+    const parsedAddr = input.address
+      ? extractHebrewAddressFromText(`כתובת: ${input.address}`)
+      : extractHebrewAddressFromText(rawText);
+    const address = input.address || parsedAddr.address;
+    const addressPartial = parsedAddr.partial;
+    const addressMissingHouseNumber = parsedAddr.missingHouseNumber;
     const unloadingType = input.unloadingType || extractUnloading(rawText);
     const requestedTime = input.requestedTime || extractRequestedTime(rawText);
     const explicitComaxNo = input.explicitComaxNo || extractComaxCustomerNo(rawText);
@@ -416,6 +421,14 @@ export class OrderNormalizer {
       }
       if (isOperationalLine(cleanLine)) {
         operationalNotes.push(cleanLine);
+        continue;
+      }
+      // Skip pure standalone address line (already captured into address field) and pure sender name header
+      const lineAddrCheck = extractHebrewAddressFromText(cleanLine);
+      if (lineAddrCheck.address && !/(?:מלט|חול|סומסום|טיט|דבק|רובה|בלוק|גבס|רשת|פריימר|סיקה|קרטון|שק|בלה|משטח)/i.test(cleanLine)) {
+        continue;
+      }
+      if (senderName && cleanLine.toLowerCase() === senderName.toLowerCase()) {
         continue;
       }
       const match = this.matcher.matchProductFromCatalog(cleanLine);
@@ -806,6 +819,8 @@ export class OrderNormalizer {
       transportSummary: transports.join(', '),
       comaxCustomerNo: blockedUnknownCustomer ? '' : comaxCustomerNo,
       address: deliveryAddressForSheet,
+      ...(addressPartial ? { addressPartial: true } : {}),
+      ...(addressMissingHouseNumber ? { addressMissingHouseNumber: true } : {}),
       unloadingType,
       requestedTime,
       timestampIl,

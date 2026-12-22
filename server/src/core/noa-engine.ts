@@ -95,6 +95,7 @@ export class NoaEngine {
       normalizer: this.normalizer,
       bridge: this.whatsappBridge,
       reminderDelayMinutes: config.orderReminderDelayMinutes,
+      groupAggregationWindowSeconds: config.groupAggregationWindowSeconds,
     });
   }
 

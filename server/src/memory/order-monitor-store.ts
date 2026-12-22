@@ -181,7 +181,14 @@ export class OrderMonitorStore {
   findMonitorByWaMessageId(waMessageId: string): OrderMonitorRecord | null {
     const id = String(waMessageId || '').trim();
     if (!id) return null;
-    return this.monitors.find((m) => m.waMessageId === id || m.sourceMessageId === id) || null;
+    return (
+      this.monitors.find(
+        (m) =>
+          m.waMessageId === id ||
+          m.sourceMessageId === id ||
+          (Array.isArray(m.mergedWaMessageIds) && m.mergedWaMessageIds.includes(id)),
+      ) || null
+    );
   }
 
   async upsertMonitor(input: Omit<OrderMonitorRecord, 'id' | 'createdAt' | 'updatedAt' | 'resolved' | 'comaxOrderNumber' | 'inquiryNote'> & {
@@ -202,8 +209,18 @@ export class OrderMonitorStore {
         : null;
     const existing = existingById || existingBySource;
     if (existing) {
+      const mergedIds = Array.from(
+        new Set([
+          ...(Array.isArray(existing.mergedWaMessageIds) ? existing.mergedWaMessageIds : []),
+          ...(existing.waMessageId ? [existing.waMessageId] : []),
+          ...(Array.isArray(input.mergedWaMessageIds) ? input.mergedWaMessageIds : []),
+          ...(lookupWaId ? [lookupWaId] : []),
+        ].filter(Boolean)),
+      );
       Object.assign(existing, input, {
-        ...(lookupWaId ? { waMessageId: existing.waMessageId || lookupWaId, sourceMessageId: existing.sourceMessageId || lookupWaId } : {}),
+        waMessageId: existing.waMessageId || lookupWaId || undefined,
+        sourceMessageId: existing.sourceMessageId || lookupWaId || undefined,
+        ...(mergedIds.length > 0 ? { mergedWaMessageIds: mergedIds } : {}),
         updatedAt: now,
       });
       await this.flush();
@@ -260,6 +277,16 @@ export class OrderMonitorStore {
       unrecognizedItems: input.unrecognizedItems,
       depositsSummary: input.depositsSummary,
       address: input.address,
+      ...(input.addressPartial ? { addressPartial: true } : {}),
+      ...(input.addressMissingHouseNumber ? { addressMissingHouseNumber: true } : {}),
+      ...(lookupWaId || (Array.isArray(input.mergedWaMessageIds) && input.mergedWaMessageIds.length > 0)
+        ? {
+            mergedWaMessageIds: Array.from(
+              new Set([...(input.mergedWaMessageIds || []), ...(lookupWaId ? [lookupWaId] : [])].filter(Boolean)),
+            ),
+          }
+        : {}),
+      ...(input.lastAggregatedAtMs ? { lastAggregatedAtMs: input.lastAggregatedAtMs } : {}),
       unloadingType: input.unloadingType,
       requestedTime: input.requestedTime,
       comaxOrderNumber: input.comaxOrderNumber || '',
@@ -400,7 +427,11 @@ export class OrderMonitorStore {
   findInquiryByWaMessageId(waMessageId: string): InquiryRecord | null {
     const id = String(waMessageId || '').trim();
     if (!id) return null;
-    return this.inquiries.find((i) => i.waMessageId === id) || null;
+    return (
+      this.inquiries.find(
+        (i) => i.waMessageId === id || (Array.isArray(i.mergedWaMessageIds) && i.mergedWaMessageIds.includes(id)),
+      ) || null
+    );
   }
 
   async createInquiry(input: {

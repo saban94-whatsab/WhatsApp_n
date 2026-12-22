@@ -204,6 +204,7 @@ export class WhatsappGroupOnlineIntake {
   private readonly bridge: WhatsappBridgeAdapter;
   private readonly concurrency: number;
   private readonly reminderDelayMinutes: number;
+  private readonly groupAggregationWindowSeconds: number;
   private readonly senderIdentities?: SenderIdentityEntry[];
   private readonly notifiedWaIds = new Set<string>();
   private readonly sentUnifiedReminderKeys = new Set<string>();
@@ -259,6 +260,7 @@ export class WhatsappGroupOnlineIntake {
     bridge: WhatsappBridgeAdapter;
     concurrency?: number;
     reminderDelayMinutes?: number;
+    groupAggregationWindowSeconds?: number;
     senderIdentities?: SenderIdentityEntry[];
   }) {
     this.filePath = resolveSafePath(options.dataDir, 'whatsapp-group-intake-state.json');
@@ -273,6 +275,10 @@ export class WhatsappGroupOnlineIntake {
     this.reminderDelayMinutes = Number.isFinite(parsedDelay) && parsedDelay >= 1 && parsedDelay <= 1440
       ? Math.floor(parsedDelay)
       : 30;
+    const parsedAgg = Number(options.groupAggregationWindowSeconds ?? process.env.GROUP_AGGREGATION_WINDOW_SECONDS ?? 90);
+    this.groupAggregationWindowSeconds = Number.isFinite(parsedAgg) && parsedAgg >= 10 && parsedAgg <= 600
+      ? Math.floor(parsedAgg)
+      : 90;
     this.senderIdentities = options.senderIdentities;
   }
 
@@ -1328,20 +1334,74 @@ export class WhatsappGroupOnlineIntake {
       const isStaffRole = resolvedIdentity.role === 'staff';
       const maskedPhone = resolvedIdentity.maskedPhone || maskSenderPhone(msg.senderPhone || extractPhoneFromText(bodyStr) || authorRaw);
 
+      // Stage 1b: Group message aggregation window (default 90s) + explicit "תוסיף" append for same sender in same group
+      const senderMatchKey = normalizePhoneKey(msg.senderPhone || extractPhoneFromText(bodyStr) || authorRaw);
+      const isAppendKeywordMsg = /^(?:תוסיף|תוסיפו|להוסיף|ועוד|בנוסף|עוד|גם)(?:\s|$|[.,:!])/i.test(bodyStr.trim());
+      const incomingPreviewNorm = !isAppendKeywordMsg
+        ? (() => {
+            try {
+              return this.normalizer.normalize({ text: bodyStr, senderPhone: msg.senderPhone || '', senderName });
+            } catch {
+              return null;
+            }
+          })()
+        : null;
+      const incomingHasAddr = Boolean(incomingPreviewNorm?.address?.trim());
+      const incomingSkus = new Set(
+        (incomingPreviewNorm?.lines || [])
+          .map((l) => String(l.sku || '').trim())
+          .filter((s) => s && s !== 'GEN'),
+      );
+      const aggregationWindowMs = this.groupAggregationWindowSeconds * 1000;
+      const msgTsMs = receivedDate.getTime();
+      const aggregatableMonitor =
+        senderMatchKey && !isStaffRole
+          ? this.monitors.listMonitors(80).find((m) => {
+              if (m.sourceGroupId !== sourceGroupId) return false;
+              if (m.resolved || m.status === 'comax_recorded' || m.status === 'closed' || m.handledByOwnerAt) return false;
+              if (m.isInternalRecord || m.intakeType === 'delivery_share' || m.intakeType === 'internal_note') return false;
+              if (m.senderRole === 'owner' || m.senderRole === 'management' || m.senderRole === 'driver') return false;
+              const mSenderKey = normalizePhoneKey(m.customerPhone || '');
+              if (!mSenderKey || mSenderKey !== senderMatchKey) return false;
+              const lastMs = m.lastAggregatedAtMs || Date.parse(m.receivedAt || m.createdAt || '');
+              if (!Number.isFinite(lastMs)) return false;
+              const ageMs = msgTsMs - lastMs;
+              if (ageMs < -5_000) return false;
+              if (isAppendKeywordMsg) {
+                return ageMs <= 24 * 60 * 60 * 1000;
+              }
+              if (ageMs > aggregationWindowMs) return false;
+              // Do NOT auto-merge non-append messages that look like standalone/repeated/re-sent orders
+              if (incomingHasAddr && Boolean(m.address?.trim())) return false;
+              if (incomingSkus.size > 0) {
+                const existingSkus = new Set(
+                  (m.normalizedLines || [])
+                    .map((l) => String(l.sku || '').trim())
+                    .filter((s) => s && s !== 'GEN'),
+                );
+                if (Array.from(incomingSkus).some((s) => existingSkus.has(s))) return false;
+              }
+              return true;
+            }) || null
+          : null;
+      const effectiveBodyForMerge = aggregatableMonitor
+        ? [aggregatableMonitor.rawRequestText, bodyStr].filter(Boolean).join('\n')
+        : bodyStr;
+
       // Stage 2: Normalize text safely & normalize products against existing logistics dictionary & catalog
       let normalizationFailed = false;
       let normalizationError = '';
-      let safeNormText = bodyStr;
+      let safeNormText = effectiveBodyForMerge;
       try {
-        safeNormText = normalizeHebrewServer(bodyStr);
+        safeNormText = normalizeHebrewServer(effectiveBodyForMerge);
       } catch (normErr) {
         normalizationFailed = true;
         normalizationError = normErr instanceof Error ? normErr.message : String(normErr);
-        safeNormText = typeof bodyStr === 'string' ? bodyStr : '';
+        safeNormText = typeof effectiveBodyForMerge === 'string' ? effectiveBodyForMerge : '';
       }
 
       const rawCombinedForNormalizer = [
-        bodyStr,
+        effectiveBodyForMerge,
         locSummary ? `כתובת: ${locSummary}` : '',
       ]
         .filter(Boolean)
@@ -1354,7 +1414,7 @@ export class WhatsappGroupOnlineIntake {
           senderPhone: msg.senderPhone || extractPhoneFromText(safeNormText) || '',
           senderName: customer.customerMatchStatus === 'matched' ? customer.customerName : senderName,
           sourceGroupId,
-          mediaType: msg.hasMedia && !bodyStr ? msg.mediaType || msg.type || 'image' : undefined,
+          mediaType: msg.hasMedia && !effectiveBodyForMerge ? msg.mediaType || msg.type || 'image' : undefined,
           address: locSummary || undefined,
         });
       } catch (normErr) {
@@ -1515,6 +1575,8 @@ export class WhatsappGroupOnlineIntake {
       }
       if (classified.intakeType === 'order' && !normalized.address) {
         missingItems.push('כתובת אתר חסרה');
+      } else if (normalized.addressMissingHouseNumber) {
+        missingItems.push('חסר מספר בית');
       }
       if (!bodyStr && msg.hasMedia) {
         missingItems.push('מדיה בלי טקסט — נדרשת בדיקה ידנית (ללא ניחוש מוצרים)');
@@ -1576,7 +1638,7 @@ export class WhatsappGroupOnlineIntake {
         }
       }
 
-      const fullRawText = bodyStr || (msg.hasMedia ? `[מדיה: ${msg.mediaType || msg.type || 'file'}]` : locSummary);
+      const fullRawText = effectiveBodyForMerge || (msg.hasMedia ? `[מדיה: ${msg.mediaType || msg.type || 'file'}]` : locSummary);
       const safeCustomerPhone = msg.senderPhone || extractPhoneFromText(bodyStr) || authorRaw;
       const newContactReason = isNewContact ? 'איש קשר חדש לא מזוהה במאגר הלקוחות' : undefined;
       const operationalNotesFinal = staffForwardedOrder
@@ -1638,14 +1700,88 @@ export class WhatsappGroupOnlineIntake {
       const reminderDueDate = `${rPart('year')}-${rPart('month')}-${rPart('day')}`;
       const reminderDueTime = `${rPart('hour') === '24' ? '00' : rPart('hour')}:${rPart('minute')}`;
 
-      const existingMonitorByWa = this.monitors.findMonitorByWaMessageId(waMessageId);
-      const existingInquiryByWa = this.monitors.findInquiryByWaMessageId(waMessageId);
+      const existingMonitorByWa = aggregatableMonitor || this.monitors.findMonitorByWaMessageId(waMessageId);
+      const existingInquiryByWa = !aggregatableMonitor ? this.monitors.findInquiryByWaMessageId(waMessageId) : null;
       let intakeId = '';
       let linkedMonitorId: string | undefined;
       let linkedInquiryId: string | undefined;
       let isExistingRecord = false;
 
-      if (existingMonitorByWa) {
+      if (aggregatableMonitor) {
+        const mergedIds = Array.from(
+          new Set([
+            ...(Array.isArray(aggregatableMonitor.mergedWaMessageIds) ? aggregatableMonitor.mergedWaMessageIds : []),
+            ...(aggregatableMonitor.waMessageId ? [aggregatableMonitor.waMessageId] : []),
+            waMessageId,
+          ].filter(Boolean)),
+        );
+        const updatedMon = await this.monitors.upsertMonitor({
+          id: aggregatableMonitor.id,
+          status: aggregatableMonitor.status,
+          kind: 'order',
+          customerPhone: aggregatableMonitor.customerPhone || safeCustomerPhone,
+          customerName: customer.customerMatchStatus === 'matched' ? customer.customerName : (aggregatableMonitor.customerName || customer.customerName),
+          contactPhoneMasked: aggregatableMonitor.contactPhoneMasked || customer.contactPhoneMasked,
+          customerNo: customer.customerNo || aggregatableMonitor.customerNo,
+          companyName: customer.companyName || aggregatableMonitor.companyName,
+          customerMatchStatus: customer.customerMatchStatus === 'matched' ? 'matched' : (aggregatableMonitor.customerMatchStatus || customer.customerMatchStatus),
+          matchSource: customer.customerMatchStatus === 'matched' ? customer.matchSource : (aggregatableMonitor.matchSource || customer.matchSource),
+          chatId: aggregatableMonitor.chatId,
+          sourceGroupId,
+          sourceGroupName,
+          sourceChannel: 'whatsapp_group',
+          waMessageId: aggregatableMonitor.waMessageId,
+          sourceMessageId: aggregatableMonitor.sourceMessageId,
+          mergedWaMessageIds: mergedIds,
+          lastAggregatedAtMs: Math.max(aggregatableMonitor.lastAggregatedAtMs || 0, msgTsMs),
+          senderName: aggregatableMonitor.senderName || senderName,
+          senderRole: aggregatableMonitor.senderRole || resolvedIdentity.role,
+          receivedAt: aggregatableMonitor.receivedAt || receivedAtIso,
+          intakeType: 'order',
+          intakeStatus,
+          missingItems,
+          missingFields,
+          possibleDuplicateOf:
+            aggregatableMonitor.possibleDuplicateOf ??
+            (dupCheck.possibleDuplicateOf !== aggregatableMonitor.id ? dupCheck.possibleDuplicateOf : null),
+          possibleUpdateOf:
+            aggregatableMonitor.possibleUpdateOf ??
+            (dupCheck.possibleUpdateOf !== aggregatableMonitor.id ? dupCheck.possibleUpdateOf : null),
+          splitSuspect: Boolean(
+            aggregatableMonitor.splitSuspect ||
+              (dupCheck.splitSuspect && dupCheck.splitSuspectOf !== aggregatableMonitor.id),
+          ),
+          splitSuspectOf:
+            aggregatableMonitor.splitSuspectOf ??
+            (dupCheck.splitSuspectOf !== aggregatableMonitor.id ? dupCheck.splitSuspectOf : null),
+          operationalNotes: Array.from(new Set([...(aggregatableMonitor.operationalNotes || []), ...operationalNotesFinal])),
+          isInternalRecord: aggregatableMonitor.isInternalRecord,
+          isDepositOnly: Boolean(normalized.isDepositOnly),
+          duplicateSkuLines: Boolean(normalized.duplicateSkuLines),
+          suspiciousUnitLines: Boolean(normalized.suspiciousUnitLines),
+          forwardedByStaff: Boolean(aggregatableMonitor.forwardedByStaff || staffForwardedOrder),
+          isNewContact: Boolean(aggregatableMonitor.isNewContact ?? isNewContact),
+          newContactReason: aggregatableMonitor.newContactReason || newContactReason,
+          alertCard,
+          reminderAfterAt: aggregatableMonitor.reminderAfterAt || reminderAfterAt,
+          isTest: Boolean(aggregatableMonitor.isTest || isTest),
+          rawRequestText: fullRawText.slice(0, 4000),
+          normalizedLines: normalized.lines,
+          unrecognizedItems: normalized.unrecognizedItems,
+          depositsSummary: normalized.depositsSummary,
+          address: normalized.address || aggregatableMonitor.address,
+          addressPartial: Boolean(normalized.addressPartial),
+          addressMissingHouseNumber: Boolean(normalized.addressMissingHouseNumber),
+          unloadingType: normalized.unloadingType || aggregatableMonitor.unloadingType,
+          requestedTime: normalized.requestedTime || aggregatableMonitor.requestedTime,
+          orderAction: isAppendKeywordMsg ? 'append_update' : (aggregatableMonitor.orderAction || normalized.orderAction),
+          needsApproval: intakeStatus !== 'READY_FOR_RAMI' || !gate.allowed,
+          approvalReason: missingFields.join(' | ') || undefined,
+        });
+        intakeId = updatedMon.id;
+        linkedMonitorId = updatedMon.id;
+        isExistingRecord = true;
+      } else if (existingMonitorByWa) {
         intakeId = existingMonitorByWa.id;
         linkedMonitorId = existingMonitorByWa.id;
         isExistingRecord = true;
@@ -1679,6 +1815,8 @@ export class WhatsappGroupOnlineIntake {
             sourceChannel: 'whatsapp_group',
             waMessageId,
             sourceMessageId: waMessageId,
+            mergedWaMessageIds: [waMessageId],
+            lastAggregatedAtMs: msgTsMs,
             senderName,
             senderRole: resolvedIdentity.role,
             receivedAt: receivedAtIso,
@@ -1706,6 +1844,8 @@ export class WhatsappGroupOnlineIntake {
             unrecognizedItems: normalized.unrecognizedItems,
             depositsSummary: normalized.depositsSummary,
             address: normalized.address,
+            addressPartial: Boolean(normalized.addressPartial),
+            addressMissingHouseNumber: Boolean(normalized.addressMissingHouseNumber),
             unloadingType: normalized.unloadingType,
             requestedTime: normalized.requestedTime,
             orderAction: dupCheck.possibleUpdateOf ? 'append_update' : normalized.orderAction,
@@ -1774,7 +1914,10 @@ export class WhatsappGroupOnlineIntake {
       }
 
       // Stage 7: Create single structured Hebrew task for Rami scheduled AFTER reminderDelayMinutes (NEVER immediate!), deduplicated by waMessageId
-      const existingTaskByWa = this.tasks.findByWaMessageId(waMessageId);
+      const existingTaskByWa =
+        (aggregatableMonitor?.linkedTaskId ? this.tasks.get(aggregatableMonitor.linkedTaskId) : null) ||
+        (aggregatableMonitor?.waMessageId ? this.tasks.findByWaMessageId(aggregatableMonitor.waMessageId) : null) ||
+        this.tasks.findByWaMessageId(waMessageId);
       const task = existingTaskByWa || (await this.tasks.create({
         kind: 'work',
         title: alertCard.split('\n')[0] || `קליטה מקבוצת ${sourceGroupName}`,

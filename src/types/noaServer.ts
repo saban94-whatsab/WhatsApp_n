@@ -101,6 +101,8 @@ export interface NoaRoutingConfig {
   watchedOrderGroups?: Array<{id: string; name: string}>;
   autoNormalizeCustomerInquiries?: boolean;
   reminderDelayMinutes?: number;
+  groupAggregationWindowSeconds?: number;
+  neutralAckOnNewContact?: boolean;
   senderIdentities?: Array<{
     role: 'owner' | 'management' | 'driver' | 'staff';
     displayName: string;

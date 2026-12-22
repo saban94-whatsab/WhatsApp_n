@@ -24,6 +24,12 @@ export interface ContactIdentity {
   isFriend: boolean;
   isHarel: boolean;
   isPersonalOnly: boolean;
+  awaitingOwnerDictation?: boolean;
+  ownerDictationStatus?: 'awaiting_owner_dictation' | 'allow_normal' | 'do_not_reply';
+  ownerDictationText?: string;
+  ownerDictationAt?: string;
+  ownerDictationBy?: string;
+  neutralAckSentAt?: string;
 }
 
 export interface ContactBusinessContext {
@@ -261,6 +267,8 @@ export interface NormalizedOrderPayload {
   transportSummary: string;
   comaxCustomerNo: string;
   address: string;
+  addressPartial?: boolean;
+  addressMissingHouseNumber?: boolean;
   unloadingType: string;
   requestedTime: string;
   timestampIl: string;
@@ -375,6 +383,10 @@ export interface OrderMonitorRecord {
   unrecognizedItems: string[];
   depositsSummary: string;
   address: string;
+  addressPartial?: boolean;
+  addressMissingHouseNumber?: boolean;
+  mergedWaMessageIds?: string[];
+  lastAggregatedAtMs?: number;
   unloadingType: string;
   requestedTime: string;
   comaxOrderNumber: string;
@@ -416,6 +428,7 @@ export interface InquiryRecord {
   sourceGroupName?: string;
   sourceChannel?: 'whatsapp_group' | 'direct_whatsapp' | 'api' | 'ui';
   waMessageId?: string;
+  mergedWaMessageIds?: string[];
   senderName?: string;
   senderRole?: SenderRole;
   intakeType?: GroupIntakeType;
@@ -499,6 +512,8 @@ export interface ServerConfig {
   maxBodyBytes: string;
   maxBrainToolRounds: number;
   orderReminderDelayMinutes?: number;
+  groupAggregationWindowSeconds?: number;
+  neutralAckOnNewContact?: boolean;
 }
 
 export interface ToolContext {

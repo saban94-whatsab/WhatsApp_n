@@ -301,6 +301,8 @@ export function loadServerConfig(overrides: Partial<ServerConfig> = {}): ServerC
     maxBodyBytes: '1mb',
     maxBrainToolRounds: parsePositiveInt(process.env.NOA_MAX_TOOL_ROUNDS, 4, 1, 8),
     orderReminderDelayMinutes: parsePositiveInt(process.env.ORDER_REMINDER_DELAY_MINUTES, 30, 1, 1440),
+    groupAggregationWindowSeconds: parsePositiveInt(process.env.GROUP_AGGREGATION_WINDOW_SECONDS, 90, 10, 600),
+    neutralAckOnNewContact: String(process.env.NEUTRAL_ACK_ON_NEW_CONTACT || '').trim().toLowerCase() === 'true',
   };
 
   return {

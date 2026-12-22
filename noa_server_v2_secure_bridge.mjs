@@ -697,6 +697,8 @@ let LIVE_CONFIG = {
     "customerOrdersGroupName": "הזמנות לקוחות בלבד ח.סבן",
     "autoNormalizeCustomerInquiries": true,
     "reminderDelayMinutes": 30,
+    "groupAggregationWindowSeconds": 90,
+    "neutralAckOnNewContact": false,
     "senderIdentities": [
       {
         "role": "owner",
@@ -5884,6 +5886,9 @@ function evaluateComaxApprovalGateServer(rec = {}) {
   if (!String(rec.address || rec.targetSite || '').trim()) {
     missing.push('כתובת אתר חסרה');
   }
+  if (rec.addressMissingHouseNumber) {
+    missing.push('חסר מספר בית');
+  }
   if (rec.possibleDuplicateOf) {
     missing.push('חשד לכפילות תוכן פתוח');
   }
@@ -6211,6 +6216,98 @@ function isLikelyProductLineServer(line = '') {
   return /מלט|חול|סומסום|שומשום|טיט|דבק|פריימר|סיקה|sika|ad700|פלסטומר|תרמוקיר|בלוק|גבס|רשת\s*ברזל|מכולה|אקווה|רוקבונד|קלסימו|ריצופית|אלסטוסיל|משתלבת|הובלת\s*מנוף|פקדון|פיקדון/i.test(s);
 }
 
+const KNOWN_ISRAELI_CITIES_SERVER = [
+  'פתח תקווה', 'ראשון לציון', 'קריית אונו', 'קרית אונו', 'הוד השרון', 'רמת השרון',
+  'תל אביב-יפו', 'תל אביב יפו', 'תל אביב', 'באר שבע', 'בית שמש', 'בני ברק',
+  'כפר תבור', 'כפר קאסם', 'כפר סבא', 'אור יהודה', 'ראש העין', 'נס ציונה',
+  'רמת גן', 'בת ים', 'מודיעין', 'גבעתיים', 'הרצליה', 'רעננה', 'ירושלים',
+  'חולון', 'אשדוד', 'אשקלון', 'רחובות', 'נתניה', 'חיפה', 'חדרה', 'רמלה',
+  'לוד', 'אלעד', 'שוהם', 'יהוד', 'יבנה', 'גדרה', 'עפולה', 'נהריה', 'כרמיאל',
+  'טבריה', 'צפת', 'אילת', 'נריה', 'טירה', 'טייבה', 'קלנסווה', "ג'לג'וליה", 'ג׳לג׳וליה', 'אריאל', 'עכו'
+].sort((a, b) => b.length - a.length);
+
+const CITY_PATTERN_SERVER_STR = KNOWN_ISRAELI_CITIES_SERVER.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+const CITY_AT_END_RE_SERVER = new RegExp(`(?:^|[\\s,\\-])(${CITY_PATTERN_SERVER_STR})\\s*$`, 'i');
+const ADDRESS_PRODUCT_GUARD_RE_SERVER = /^\s*\d+(?:\.\d+)?\s*(?:שק|שקים|בלה|בלות|באלה|באלות|משטח|משטחים|קרטון|קרטונים|דלי|דליים|ג['׳]?ריקן|גליל|גלילים|מ["״']?ק|לוח|לוחות|יח['׳]?|יחידות|ק["״']?ג|קג)\b/i;
+const ADDRESS_METADATA_GUARD_RE_SERVER = /(?:new\s+client\s+at\s+id|client\s+id|contact\s+id|@(?:lid|g\.us|c\.us|s\.whatsapp\.net)|^lid_\d+$)/i;
+
+function cleanStreetTextServer(raw = '') {
+  return String(raw || '')
+    .replace(/^[•*\-–—:,.\s]+/, '')
+    .replace(/[,.\s\-–—]+$/, '')
+    .replace(/^(?:ב|ל)\s+(?=רחוב|רח['׳]|שדרות|שד['׳]|דרך)\b/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseAddressPartsServer(candidate = '', source = 'explicit_street_city') {
+  const empty = { address: '', street: '', houseNumber: '', city: '', partial: false, missingHouseNumber: false, missingFields: [], source: 'none' };
+  const cleaned = cleanStreetTextServer(candidate);
+  if (!cleaned || cleaned.length < 4) return empty;
+  const cityMatch = cleaned.match(CITY_AT_END_RE_SERVER);
+  const city = cityMatch ? cityMatch[1].trim() : '';
+  const beforeCity = city ? cleaned.slice(0, cityMatch.index).replace(/[,.\s\-–—]+$/, '').trim() : cleaned;
+  const houseMatch = beforeCity.match(/^(.*?)\s+(\d{1,4}[א-תa-zA-Z]?)\s*$/);
+  if (houseMatch) {
+    const street = cleanStreetTextServer(houseMatch[1]);
+    const houseNumber = houseMatch[2].trim();
+    if (street.length >= 2 && !/^\d+$/.test(street)) {
+      return { address: cleaned, street, houseNumber, city, partial: false, missingHouseNumber: false, missingFields: [], source };
+    }
+  }
+  const missingFields = [];
+  if (city || /^(?:רחוב|רח['׳]|שדרות|שד['׳]|דרך)\s+/i.test(beforeCity)) {
+    missingFields.push('חסר מספר בית');
+  }
+  return {
+    address: cleaned,
+    street: cleanStreetTextServer(beforeCity),
+    houseNumber: '',
+    city,
+    partial: missingFields.length > 0,
+    missingHouseNumber: missingFields.length > 0,
+    missingFields,
+    source
+  };
+}
+
+function extractHebrewAddressFromTextServer(rawText = '') {
+  const empty = { address: '', street: '', houseNumber: '', city: '', partial: false, missingHouseNumber: false, missingFields: [], source: 'none' };
+  const text = String(rawText || '').trim();
+  if (!text) return empty;
+
+  const labeledMatch = text.match(/(?:כתובת|יעד|לאתר|אתר|אספקה\s+ל)\s*[:\-]?\s*([^\n;|]{3,80})/i);
+  if (labeledMatch) {
+    const candidate = labeledMatch[1].replace(/\s+(?:למחר|היום|מחר|בבוקר|בשעה|בוקר|צהריים|דחוף|מנוף|פריקה).*$/i, '').trim();
+    if (candidate && !ADDRESS_METADATA_GUARD_RE_SERVER.test(candidate)) {
+      return parseAddressPartsServer(candidate, 'labeled');
+    }
+  }
+
+  const lines = text.split(/\r?\n|;/).map((l) => l.replace(/^[•*\-–—]+\s*/, '').trim()).filter(Boolean);
+  for (const rawLine of lines) {
+    if (ADDRESS_METADATA_GUARD_RE_SERVER.test(rawLine)) continue;
+    if (ADDRESS_PRODUCT_GUARD_RE_SERVER.test(rawLine)) continue;
+    const line = rawLine.replace(/^\d{1,6}\s*:\s+(?=\S)/, '').trim();
+    const trimmedClause = line.replace(/[,.\s]+(?:למחר|היום|מחר|עוד\s+היום|בבוקר|לבוקר|בשעה\s*\d{1,2}(?::\d{2})?|בבקשה|תודה|דחוף|פריקת\s*מנוף|מנוף).*$/i, '').trim();
+    if (!CITY_AT_END_RE_SERVER.test(trimmedClause)) continue;
+    if (/(?:מלט|חול|סומסום|טיט|דבק|רובה|בלוק|גבס|רשת|פריימר|סיקה|קרטון|שק|בלה|משטח)/i.test(trimmedClause)) {
+      const subAddrMatch = trimmedClause.match(new RegExp(`((?:רחוב|רח['׳]|שדרות|דרך)\\s+[^,;|]{2,35}\\s+(?:${CITY_PATTERN_SERVER_STR}))\\s*$`, 'i'));
+      if (subAddrMatch) return parseAddressPartsServer(subAddrMatch[1], 'explicit_street_city');
+      continue;
+    }
+    const cityMatch = trimmedClause.match(CITY_AT_END_RE_SERVER);
+    if (!cityMatch) continue;
+    const beforeCity = cleanStreetTextServer(trimmedClause.slice(0, cityMatch.index));
+    if (!beforeCity || beforeCity.length < 2 || /^(?:ל|ב|מ|אל|עד|מול)$/.test(beforeCity)) continue;
+    const hasHouseNumber = /\s\d{1,4}[א-תa-zA-Z]?\s*$/.test(beforeCity);
+    const hasStreetKeyword = /^(?:רחוב|רח['׳]|שדרות|שד['׳]|דרך)\s+\S+/i.test(beforeCity);
+    if (!hasHouseNumber && !hasStreetKeyword) continue;
+    return parseAddressPartsServer(`${beforeCity} ${cityMatch[1].trim()}`, 'explicit_street_city');
+  }
+  return empty;
+}
+
 function extractOrderMetadataServer(rawText = '') {
   const rawLines = stripInvisibleDirectionMarksServer(rawText)
     .replace(/\r\n/g, '\n')
@@ -6233,6 +6330,9 @@ function extractOrderMetadataServer(rawText = '') {
   let orderNumber = '';
   let timestampIL = '';
   let targetSite = '';
+  let addressPartial = false;
+  let addressMissingHouseNumber = false;
+  let addressMissingFields = [];
   let unloadingType = '';
   const whatsappIds = [];
   const filteredMetaLines = [];
@@ -6377,6 +6477,14 @@ function extractOrderMetadataServer(rawText = '') {
     intermediateLines.push(strippedSerialLine);
   }
 
+  const detectedAddressOverall = extractHebrewAddressFromTextServer(rawText);
+  if (detectedAddressOverall.address) {
+    if (!targetSite) targetSite = detectedAddressOverall.address;
+    addressPartial = Boolean(detectedAddressOverall.partial);
+    addressMissingHouseNumber = Boolean(detectedAddressOverall.missingHouseNumber);
+    addressMissingFields = Array.isArray(detectedAddressOverall.missingFields) ? detectedAddressOverall.missingFields : [];
+  }
+
   const productLines = [];
   for (const rawLine of intermediateLines) {
     const isStructuredRow = /(?:כמות\s*[:\-]|מק[״"']?ט\s*[:#\-]?|\(\s*שורה\s*\d+\s*\))/i.test(rawLine);
@@ -6394,6 +6502,29 @@ function extractOrderMetadataServer(rawText = '') {
       if (isSenderOrMetadataLine(sub, senderName ? [senderName] : [])) {
         const pHit = extractPhoneFromOrderLineServer(sub);
         if (pHit) setPreferredPhone(pHit);
+        filteredMetaLines.push(sub);
+        continue;
+      }
+      const lineAddr = extractHebrewAddressFromTextServer(sub);
+      if (lineAddr.address && !isLikelyProductLineServer(sub)) {
+        if (!targetSite) {
+          targetSite = lineAddr.address;
+          addressPartial = Boolean(lineAddr.partial);
+          addressMissingHouseNumber = Boolean(lineAddr.missingHouseNumber);
+          addressMissingFields = Array.isArray(lineAddr.missingFields) ? lineAddr.missingFields : [];
+        }
+        filteredMetaLines.push(sub);
+        continue;
+      }
+      if (
+        detectedAddressOverall.address &&
+        !isLikelyProductLineServer(sub) &&
+        !isOperationalLineServer(sub) &&
+        !/\d/.test(sub) &&
+        sub.split(/\s+/).length <= 3 &&
+        !/^(?:תוסיף|תוסיפו|להוסיף|ועוד|בנוסף|עוד|גם|רובה|חול|מלט|טיט|גבס|דבק|בלוק|קרטון|משטח)$/i.test(sub)
+      ) {
+        if (!senderName) senderName = sub;
         filteredMetaLines.push(sub);
         continue;
       }
@@ -6417,6 +6548,9 @@ function extractOrderMetadataServer(rawText = '') {
     orderNumber,
     timestampIL: effectiveTimestampIL,
     targetSite,
+    addressPartial,
+    addressMissingHouseNumber,
+    addressMissingFields,
     unloadingType,
     whatsappIds: Array.from(new Set(whatsappIds)),
     filteredMetaLines,
@@ -6625,7 +6759,7 @@ function matchFromBuiltInLogisticsDict(queryText, explicitSku = '') {
 function isOperationalLineServer(line = '') {
   const clean = String(line || '').replace(/^[\-*•\s]+/, '').trim();
   if (!clean) return false;
-  return /^(?:יטופל|טופל|טופלה|בטיפול|אושר|מאושר|הוזן|בוצע|סגור|הוקצה|הצבה\s+ליום\s+[א-ת0-9]+|מסלול\s+\d+|נשלח\s+לסידור|עודכן\s+סידור|התקבל|הועבר\s+לטיפול)(?:\b|\s|$|[.,!])/i.test(clean);
+  return /^(?:יטופל|טופל|טופלה|בטיפול|אושר|מאושר|הוזן|בוצע|סגור|הוקצה|הצבה\s+ליום\s+[א-ת0-9]+|מסלול\s+\d+|נשלח\s+לסידור|עודכן\s+סידור|התקבל|הועבר\s+לטיפול|בודק|בודקת|מברר|מבררים)(?:\b|\s|$|[.,!])/i.test(clean);
 }
 
 function isSuspiciousUnitMismatchServer(requestedUnit = '', catalogUnit = '', productName = '') {
@@ -7388,6 +7522,158 @@ function detectDuplicateUpdateOrSplitServer({ sourceGroupId = '', verifiedItems 
   return { possibleDuplicateOf, possibleUpdateOf, splitSuspect, splitSuspectOf };
 }
 
+const GROUP_APPEND_PREFIX_RE_SERVER = /^(?:תוסיף|תוסיפו|להוסיף|ועוד|בנוסף|עוד|גם)(?:\s|$|[.,:!])/i;
+
+function getGroupAggregationWindowSecondsServer(overrideSeconds) {
+  const raw = overrideSeconds ?? process.env.GROUP_AGGREGATION_WINDOW_SECONDS ?? LIVE_CONFIG?.routingConfig?.groupAggregationWindowSeconds ?? 90;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 10) return 90;
+  return Math.min(600, Math.floor(n));
+}
+
+function isAppendContinuationMessageServer(text = '') {
+  const clean = String(text || '').replace(/^[•*\-–—\s]+/, '').trim();
+  return GROUP_APPEND_PREFIX_RE_SERVER.test(clean);
+}
+
+function findOpenAggregatableMonitorServer({ groupId = '', senderKey = '', msgTsMs = Date.now(), text = '', incomingAddress = '', incomingSkus = null } = {}) {
+  const cleanGroup = String(groupId || '').trim();
+  const cleanSender = String(senderKey || '').trim();
+  if (!cleanGroup || !cleanSender) return null;
+  const windowMs = getGroupAggregationWindowSecondsServer() * 1000;
+  const appendWindowMs = 24 * 60 * 60 * 1000;
+  const isAppend = isAppendContinuationMessageServer(text);
+  const hasIncomingAddr = Boolean(String(incomingAddress || extractHebrewAddressFromTextServer(text).address || '').trim());
+  const skuSet = incomingSkus instanceof Set ? incomingSkus : new Set();
+
+  let best = null;
+  let bestRefTs = -1;
+  for (const m of orderMonitorsStore) {
+    if (!m || m.sourceGroupId !== cleanGroup) continue;
+    if (m.phoneKey !== cleanSender && m.canonicalKey !== cleanSender) continue;
+    if (m.status === 'comax_recorded' || m.status === 'closed' || m.handledByOwnerAt) continue;
+    if (m.isInternalRecord || m.intakeType === 'internal_note') continue;
+    const refTs = Number(m.lastAggregatedAtMs || m.updatedAtMs || m.createdAtMs || 0);
+    if (!refTs) continue;
+    const ageMs = msgTsMs - refTs;
+    if (ageMs < -5_000) continue;
+    if (isAppend) {
+      if (ageMs <= appendWindowMs && refTs > bestRefTs) {
+        best = m;
+        bestRefTs = refTs;
+      }
+      continue;
+    }
+    if (ageMs > windowMs) continue;
+    if (hasIncomingAddr && Boolean(String(m.address || m.targetSite || '').trim())) continue;
+    if (skuSet.size > 0 && Array.isArray(m.verifiedItems)) {
+      const existingSkus = new Set(m.verifiedItems.map((v) => String(v?.sku || '').trim()).filter((s) => s && s !== 'GEN'));
+      if (Array.from(skuSet).some((s) => existingSkus.has(s))) continue;
+    }
+    if (refTs > bestRefTs) {
+      best = m;
+      bestRefTs = refTs;
+    }
+  }
+  return best;
+}
+
+function recordOwnerDictationServer({ phoneKey = '', action = 'allow_normal', dictationText = '', displayName = '', role = '', actor = 'ראמי' } = {}) {
+  const canonical = resolveCanonicalKeyFromAliases([phoneKey]) || normalizeContactPhoneKey(phoneKey);
+  if (!canonical) return null;
+  const normalizedAction = action === 'do_not_reply' ? 'do_not_reply' : 'allow_normal';
+  const nowIso = new Date().toISOString();
+  const existing = readContactMemoryDisk(canonical) || createEmptyContactMemory(canonical, [phoneKey]);
+  existing.identity = existing.identity || {};
+  existing.identity.awaitingOwnerDictation = false;
+  existing.identity.ownerDictationStatus = normalizedAction;
+  existing.identity.ownerDictationText = String(dictationText || '').slice(0, 1000);
+  existing.identity.ownerDictationAt = nowIso;
+  existing.identity.ownerDictationBy = String(actor || 'ראמי').slice(0, 80);
+  if (displayName) existing.identity.displayName = String(displayName).slice(0, 120);
+  if (role && ['business', 'customer', 'family', 'friend', 'staff', 'driver'].includes(String(role))) {
+    existing.identity.role = String(role);
+    if (role === 'family' || role === 'friend') existing.identity.isPersonalOnly = true;
+  }
+  const saved = saveContactMemory(existing, { syncCloud: true });
+  return saved;
+}
+
+async function checkNewContactDictationGateServer({ phone = '', contactDoc = null, profile = null, text = '', msg = null, isSimulatedChameleon = false } = {}) {
+  if (!contactDoc) return { gated: false };
+  if (profile?.found) return { gated: false };
+  if (typeof isRamiSender === 'function' && isRamiSender(msg)) return { gated: false };
+  const role = String(contactDoc?.identity?.role || '').toLowerCase();
+  if (role === 'business' || role === 'customer' || INTERNAL_ROLE_SET_SERVER.has(role) || role === 'family' || role === 'friend') {
+    return { gated: false };
+  }
+  const status = String(contactDoc?.identity?.ownerDictationStatus || '');
+  if (status === 'allow_normal') return { gated: false };
+  if (status === 'do_not_reply') {
+    return { gated: true, suppressed: true, reason: 'owner_dictated_do_not_reply', sentAck: false };
+  }
+
+  const nowIso = new Date().toISOString();
+  const phoneKey = contactDoc.phoneKey || normalizeContactPhoneKey(phone);
+  const masked = maskSenderPhoneServer(phoneKey || phone);
+  const displayLabel = contactDoc?.identity?.displayName || `פונה חדש (${masked || 'ללא טלפון'})`;
+  const neutralAckEnabled = String(process.env.NEUTRAL_ACK_ON_NEW_CONTACT || '').toLowerCase() === 'true' ||
+    LIVE_CONFIG?.routingConfig?.neutralAckOnNewContact === true;
+  const shouldSendAck = neutralAckEnabled && !contactDoc?.identity?.neutralAckSentAt;
+
+  contactDoc.identity = contactDoc.identity || {};
+  contactDoc.identity.awaitingOwnerDictation = true;
+  contactDoc.identity.ownerDictationStatus = 'awaiting_owner_dictation';
+  if (shouldSendAck) {
+    contactDoc.identity.neutralAckSentAt = nowIso;
+  }
+  saveContactMemory(contactDoc, { syncCloud: true });
+
+  if (!Array.isArray(agentState.customerInquiries)) {
+    agentState.customerInquiries = [];
+  }
+  const existingOpenCard = agentState.customerInquiries.find(
+    (x) => x.phoneKey === phoneKey && x.status !== 'done' && x.status !== 'resolved' && x.reason === 'awaiting_owner_dictation'
+  );
+  if (!existingOpenCard) {
+    const ilTime = formatIlDateAndHmServer(Date.now()).hm;
+    const suggestedDraft = 'שלום, נועה מח. סבן חומרי בניין. קיבלתי את פנייתך, מעבירה לראמי לחזרה מסודרת.';
+    const cardText = [
+      `🟠 איש קשר חדש | ${displayLabel} (${masked}) | ${ilTime}`,
+      'ערוץ: שיחה פרטית · ממתין להכתבת ראמי · סיבה: פונה עסקי לא מזוהה',
+      `פנייה: ${String(text || '').replace(/\s+/g, ' ').slice(0, 110)}`
+    ].join('\n');
+    const inqObj = {
+      id: `inq_nc_${Date.now().toString(36)}_${nodeCrypto.randomBytes(2).toString('hex')}`,
+      phone: phoneKey,
+      phoneKey,
+      contactPhoneMasked: masked,
+      contactName: displayLabel,
+      reason: 'awaiting_owner_dictation',
+      scope: 'business',
+      isNewContact: true,
+      newContactReason: 'פונה עסקי לא מזוהה — ממתין להכתבת ראמי',
+      alertCard: cardText,
+      summary: `ידוע: ערוץ פרטי, ${masked} | חסר: זהות לקוח והכתבת ראמי | נוסח מוצע: ${suggestedDraft} | טקסט: ${String(text || '').slice(0, 400)}`,
+      status: 'handed_off',
+      timestamp: nowIso
+    };
+    agentState.customerInquiries.unshift(inqObj);
+    agentState.customerInquiries = agentState.customerInquiries.slice(0, 150);
+    saveAgentState();
+    if (!isSimulatedChameleon && !agentState.allMuted) {
+      notifyRami(cardText).catch(() => {});
+    }
+  }
+
+  let sentAck = false;
+  if (shouldSendAck && msg?.from && !isSimulatedChameleon) {
+    await sendAsNoa(msg.from, 'שלום, פנייתך התקבלה ותועבר לראמי לבדיקה.', msg);
+    sentAck = true;
+  }
+  return { gated: true, suppressed: false, reason: 'awaiting_owner_dictation', sentAck };
+}
+
 async function upsertOrderMonitorFromInput({
   rawPhone = '',
   rawChatId = '',
@@ -7500,7 +7786,10 @@ async function upsertOrderMonitorFromInput({
   const cleanWaId = String(waMessageId || '').trim();
   const normReqText = String(rawRequestText || '').trim();
   if (cleanWaId) {
-    const existingByWaId = orderMonitorsStore.find((m) => m.waMessageId && m.waMessageId === cleanWaId);
+    const existingByWaId = orderMonitorsStore.find(
+      (m) => (m.waMessageId && m.waMessageId === cleanWaId) ||
+        (Array.isArray(m.mergedWaMessageIds) && m.mergedWaMessageIds.includes(cleanWaId))
+    );
     if (existingByWaId) return existingByWaId;
     if (inFlightMonitorPromisesServer.has(cleanWaId)) {
       return await inFlightMonitorPromisesServer.get(cleanWaId);
@@ -7515,6 +7804,99 @@ async function upsertOrderMonitorFromInput({
       intakeType: 'internal_note',
       intakeStatus: 'SKIPPED_DUPLICATE'
     };
+  }
+
+  // Stage 1b: Group Message Aggregation (same sender, same group, within 90s or append keyword)
+  if (resolvedGroupId && !phoneKey.startsWith('grp_') && normReqText) {
+    const aggNowMs = Date.now();
+    const previewParsed = !isAppendContinuationMessageServer(normReqText)
+      ? await parseOrderMaterialsServer(normReqText, meta.productLines, meta.senderName).catch(() => null)
+      : null;
+    const incomingSkus = new Set(
+      (previewParsed?.verifiedItems || []).map((v) => String(v?.sku || '').trim()).filter((s) => s && s !== 'GEN')
+    );
+    const aggTarget = findOpenAggregatableMonitorServer({
+      groupId: resolvedGroupId,
+      senderKey: phoneKey,
+      msgTsMs: aggNowMs,
+      text: normReqText,
+      incomingAddress: address || meta.targetSite || '',
+      incomingSkus
+    });
+    if (aggTarget) {
+      const mergedText = [String(aggTarget.rawRequestText || '').trim(), normReqText].filter(Boolean).join('\n').slice(0, 3000);
+      const mergedMeta = extractOrderMetadataServer(mergedText);
+      const mergedParsed = await parseOrderMaterialsServer(mergedText, mergedMeta.productLines, mergedMeta.senderName || aggTarget.senderName || '');
+      const mergedDeposits = extractDepositsSummaryServer(mergedText, mergedParsed.verifiedItems);
+      const mergedAddr = String(mergedMeta.targetSite || aggTarget.address || address || '').slice(0, 300);
+      const mergedPartial = Boolean(mergedMeta.targetSite ? mergedMeta.addressPartial : aggTarget.addressPartial);
+      const mergedMissingHouse = Boolean(mergedMeta.targetSite ? mergedMeta.addressMissingHouseNumber : aggTarget.addressMissingHouseNumber);
+      const mergedUnloading = String(mergedMeta.unloadingType || aggTarget.unloadingType || unloadingType || '').slice(0, 80);
+      const mergedIds = Array.from(new Set([
+        ...(aggTarget.waMessageId ? [aggTarget.waMessageId] : []),
+        ...(Array.isArray(aggTarget.mergedWaMessageIds) ? aggTarget.mergedWaMessageIds : []),
+        ...(cleanWaId ? [cleanWaId] : [])
+      ]));
+      const mergedGate = evaluateComaxApprovalGateServer({
+        customerMatchStatus: aggTarget.customerMatchStatus,
+        customerNo: aggTarget.customerNo,
+        verifiedItems: mergedParsed.verifiedItems,
+        unrecognizedItems: mergedParsed.unrecognizedItems,
+        address: mergedAddr,
+        addressMissingHouseNumber: mergedMissingHouse,
+        possibleDuplicateOf: aggTarget.possibleDuplicateOf,
+        possibleUpdateOf: aggTarget.possibleUpdateOf,
+        splitSuspect: aggTarget.splitSuspect,
+        duplicateSkuLines: mergedParsed.duplicateSkuLines,
+        suspiciousUnitLines: mergedParsed.suspiciousUnitLines,
+        intakeType: aggTarget.intakeType,
+        isInternalRecord: aggTarget.isInternalRecord,
+        isDepositOnly: mergedParsed.isDepositOnly
+      });
+      const aggIso = new Date(aggNowMs).toISOString();
+      aggTarget.rawRequestText = mergedText;
+      aggTarget.mergedWaMessageIds = mergedIds;
+      aggTarget.address = mergedAddr;
+      aggTarget.targetSite = mergedAddr;
+      aggTarget.addressPartial = mergedPartial || undefined;
+      aggTarget.addressMissingHouseNumber = mergedMissingHouse || undefined;
+      aggTarget.unloadingType = mergedUnloading;
+      aggTarget.verifiedItems = mergedParsed.verifiedItems;
+      aggTarget.unrecognizedItems = mergedParsed.unrecognizedItems;
+      aggTarget.operationalNotes = mergedParsed.operationalNotes;
+      aggTarget.depositsSummary = mergedDeposits;
+      aggTarget.openDepositsSummary = mergedDeposits;
+      aggTarget.requiresDepositCheck = Boolean(mergedDeposits || mergedParsed.isDepositOnly);
+      aggTarget.duplicateSkuLines = mergedParsed.duplicateSkuLines;
+      aggTarget.suspiciousUnitLines = mergedParsed.suspiciousUnitLines;
+      aggTarget.isDepositOnly = mergedParsed.isDepositOnly;
+      aggTarget.missingFields = mergedGate.missingFields;
+      aggTarget.approvalReason = mergedGate.allowed ? '' : mergedGate.missingFields.join(' · ');
+      aggTarget.intakeStatus = (!aggTarget.isNewContact && !aggTarget.forwardedByStaff && mergedGate.allowed) ? 'READY_FOR_RAMI' : 'MANUAL_REVIEW';
+      if (mergedMeta.senderName && !aggTarget.senderName) aggTarget.senderName = mergedMeta.senderName;
+      aggTarget.notes = [
+        aggTarget.sourceGroupName ? `קבוצת מקור: ${aggTarget.sourceGroupName}` : '',
+        aggTarget.senderName ? `איש קשר/שולח: ${aggTarget.senderName}` : '',
+        mergedParsed.operationalNotes.length ? `הערות תפעול: ${mergedParsed.operationalNotes.join(' | ')}` : ''
+      ].filter(Boolean).join(' · ');
+      aggTarget.updatedAt = aggIso;
+      aggTarget.updatedAtMs = aggNowMs;
+      aggTarget.lastAggregatedAtMs = aggNowMs;
+      aggTarget.alertCard = formatOrderMonitorWhatsAppAlert(aggTarget);
+      syncOrderMonitorToRamiTask(aggTarget);
+      saveOrderMonitorsStore();
+      broadcastOrderMonitorSSE(aggTarget);
+      if (Array.isArray(agentState.customerInquiries)) {
+        const linkedInq = agentState.customerInquiries.find((x) => x.id === `inq_${aggTarget.id}`);
+        if (linkedInq) {
+          linkedInq.summary = `[${aggTarget.intakeType}] ${mergedText.slice(0, 480)}`;
+          linkedInq.alertCard = aggTarget.alertCard;
+          saveAgentState();
+        }
+      }
+      // Do NOT send a second initial alert on aggregated merge!
+      return aggTarget;
+    }
   }
 
   const runUpsertWork = async () => {
@@ -7700,6 +8082,7 @@ async function upsertOrderMonitorFromInput({
     verifiedItems,
     unrecognizedItems,
     address: resolvedAddress,
+    addressMissingHouseNumber: Boolean(meta.addressMissingHouseNumber),
     possibleDuplicateOf: dupInfo.possibleDuplicateOf,
     possibleUpdateOf: dupInfo.possibleUpdateOf,
     splitSuspect: dupInfo.splitSuspect,
@@ -7755,6 +8138,8 @@ async function upsertOrderMonitorFromInput({
     rawRequestText: String(rawRequestText || '').slice(0, 3000),
     address: resolvedAddress,
     targetSite: resolvedAddress,
+    addressPartial: Boolean(meta.addressPartial) || undefined,
+    addressMissingHouseNumber: Boolean(meta.addressMissingHouseNumber) || undefined,
     unloadingType: resolvedUnloading,
     requestedTime: String(requestedTime || '').slice(0, 80),
     notes: [
@@ -7778,6 +8163,8 @@ async function upsertOrderMonitorFromInput({
     inHistory: false,
     inquiryOpened: Boolean(resolvedGroupId) || exceptionInfo.hasException || triggerSource === 'whatsapp_orders_group' || triggerSource === 'whatsapp_customer_inquiry',
     waMessageId: cleanWaId || undefined,
+    mergedWaMessageIds: cleanWaId ? [cleanWaId] : [],
+    lastAggregatedAtMs: nowMs,
     triggerSource,
     sourceChannel: triggerSource === 'ui_ingest' ? 'manual' : (resolvedGroupId ? 'whatsapp_group' : 'whatsapp'),
     localTimestamp: formatIsraelTimestampFull(nowMs),
@@ -7790,7 +8177,10 @@ async function upsertOrderMonitorFromInput({
 
   // Final pre-insert dedup guard by waMessageId (prevents concurrent race duplicates!)
   if (cleanWaId) {
-    const lateDup = orderMonitorsStore.find((m) => m.waMessageId && m.waMessageId === cleanWaId);
+    const lateDup = orderMonitorsStore.find(
+      (m) => (m.waMessageId && m.waMessageId === cleanWaId) ||
+        (Array.isArray(m.mergedWaMessageIds) && m.mergedWaMessageIds.includes(cleanWaId))
+    );
     if (lateDup) return lateDup;
   }
 
@@ -9534,6 +9924,23 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
   };
 
   if (!personalOnly) {
+    const dictationGate = await checkNewContactDictationGateServer({
+      phone,
+      contactDoc,
+      profile,
+      text,
+      msg,
+      isSimulatedChameleon
+    });
+    if (dictationGate.gated) {
+      commitTurn(
+        dictationGate.sentAck ? 'שלום, פנייתך התקבלה ותועבר לראמי לבדיקה.' : '',
+        'AWAITING_OWNER_DICTATION',
+        dictationGate.reason || 'awaiting_owner_dictation'
+      );
+      return;
+    }
+
     const sessState = getCustomerSessionState(msg.from, contactDoc);
     if (!sessState.lastProduct && contactDoc?.business_context?.lastProduct) {
       sessState.lastProduct = contactDoc.business_context.lastProduct;
@@ -10368,6 +10775,22 @@ app.post('/api/contacts/:key', async (req, res) => {
   const merged = mergeContactMemoryDocs(existing, { ...body, phoneKey }, phoneKey);
   const saved = saveContactMemory(merged, { syncCloud: true });
   return res.json({ ok: true, phoneKey: saved.phoneKey, contact: saved });
+});
+
+app.post('/api/contacts/:key/dictation', (req, res) => {
+  const rawKey = String(req.params.key || '').trim();
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const action = body.action === 'do_not_reply' ? 'do_not_reply' : 'allow_normal';
+  const saved = recordOwnerDictationServer({
+    phoneKey: rawKey,
+    action,
+    dictationText: String(body.dictationText || ''),
+    displayName: String(body.displayName || ''),
+    role: String(body.role || ''),
+    actor: String(body.actor || 'ראמי')
+  });
+  if (!saved) return res.status(400).json({ ok: false, error: 'invalid_phone_key' });
+  return res.json({ ok: true, phoneKey: saved.phoneKey, status: saved.identity?.ownerDictationStatus, contact: saved });
 });
 
 app.post('/api/contacts/reconcile-julie', (_req, res) => {

@@ -54,5 +54,24 @@ export function createContactsRouter(engine: NoaEngine): Router {
     }
   });
 
+  router.post('/api/contacts/:key/dictation', async (req, res, next) => {
+    try {
+      const key = String(req.params.key || '').trim();
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const action = body.action === 'do_not_reply' ? 'do_not_reply' : 'allow_normal';
+      const contact = await engine.contacts.recordOwnerDictation({
+        phoneKey: key || String(body.phoneKey || ''),
+        action,
+        dictationText: body.dictationText ? String(body.dictationText) : '',
+        displayName: body.displayName ? String(body.displayName) : undefined,
+        role: body.role ? String(body.role) : undefined,
+        actor: body.actor ? String(body.actor) : 'ראמי',
+      });
+      res.json({ ok: true, phoneKey: contact.phoneKey, status: contact.identity.ownerDictationStatus, contact });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   return router;
 }

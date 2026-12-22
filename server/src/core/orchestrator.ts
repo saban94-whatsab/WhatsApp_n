@@ -16,6 +16,7 @@ import {
   parseExplicitApprovalIntent,
 } from './control-policy.ts';
 import { routeIntent } from './intent-router.ts';
+import { maskSenderPhone } from './sender-identity.ts';
 
 export interface OrchestrateMessageInput {
   requestId: string;
@@ -189,6 +190,115 @@ export class NoaOrchestrator {
         const reply = `מצב זיקית הופעל להקשר מוצהר: ${declaredContext}. שרת נועה מוכן לאימון ללא חסימת בדיקות וללא שינוי הזמנות.`;
         await this.monitors.appendMessage({ chatId, phoneKey, role: 'assistant', text: reply, senderName: 'נועה AI', direction: 'outbound' });
         return { reply, provider: 'local', model: 'control-chameleon', circle: 'owner', toolCallsExecuted: [], blocked: false };
+      }
+    }
+
+    // New Contact Owner Dictation Gate (private business/unknown senders):
+    // NO automated AI/menu/sales reply until Rami dictates identity & style (or explicitly says do_not_reply).
+    if (!isGroup && circle === 'unknown') {
+      const deniedTools = (input.requestedTools || []).map((t) => ({
+        tool: t.name,
+        ok: false,
+        error: 'not_allowed',
+      }));
+      const dictStatus = contactDoc?.identity.ownerDictationStatus;
+      if (dictStatus === 'do_not_reply') {
+        return {
+          reply: '',
+          provider: 'local',
+          model: 'owner-dictation-gate',
+          circle: 'unknown',
+          toolCallsExecuted: deniedTools,
+          blocked: true,
+          reason: 'owner_dictated_do_not_reply',
+        };
+      }
+      if (dictStatus !== 'allow_normal') {
+        const nowIso = new Date().toISOString();
+        const masked = maskSenderPhone(phoneKey);
+        const displayLabel = input.senderName || contactDoc?.identity.displayName || `פונה חדש (${masked || 'ללא טלפון'})`;
+        const shouldSendNeutralAck = Boolean(this.config.neutralAckOnNewContact) && !contactDoc?.identity.neutralAckSentAt;
+        const neutralAckText = shouldSendNeutralAck
+          ? 'שלום, פנייתך התקבלה ותועבר לראמי לבדיקה.'
+          : '';
+
+        await this.contacts.upsert({
+          phoneKey: contactDoc?.phoneKey || phoneKey,
+          displayName: input.senderName || contactDoc?.identity.displayName || '',
+          awaitingOwnerDictation: true,
+          ownerDictationStatus: 'awaiting_owner_dictation',
+          ...(shouldSendNeutralAck ? { neutralAckSentAt: nowIso } : {}),
+          turn: {
+            role: 'user',
+            text: input.text,
+            intent: 'new_contact_awaiting_dictation',
+            timestamp: nowIso,
+          },
+        });
+
+        const existingOpenCard = this.monitors
+          .listInquiries(true)
+          .find(
+            (i) =>
+              i.phoneKey === (contactDoc?.phoneKey || phoneKey) &&
+              i.reason === 'awaiting_owner_dictation',
+          );
+        if (!existingOpenCard) {
+          const suggestedDraft = `שלום, נועה מח. סבן חומרי בניין. קיבלתי את פנייתך, מעבירה לראמי לחזרה מסודרת.`;
+          const ilTime = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Jerusalem',
+            hour12: false,
+            hour: '2-digit',
+            minute: '2-digit',
+          }).format(new Date(nowIso));
+          const cardText = [
+            `🟠 איש קשר חדש | ${displayLabel} (${masked}) | ${ilTime}`,
+            `ערוץ: שיחה פרטית · ממתין להכתבת ראמי · סיבה: פונה עסקי לא מזוהה`,
+            `פנייה: ${input.text.replace(/\s+/g, ' ').slice(0, 110)}`,
+          ].join('\n');
+          await this.monitors.createInquiry({
+            phoneKey: contactDoc?.phoneKey || phoneKey,
+            chatId,
+            displayName: displayLabel,
+            reason: 'awaiting_owner_dictation',
+            summary: `ידוע: ערוץ פרטי, ${masked} | חסר: זהות לקוח והכתבת ראמי | נוסח מוצע: ${suggestedDraft} | טקסט: ${input.text.slice(0, 400)}`,
+            privateForRami: true,
+            sourceChannel: 'direct_whatsapp',
+            waMessageId: input.sourceMessageId,
+            senderName: input.senderName || displayLabel,
+            senderRole: 'new_contact',
+            intakeType: 'inquiry',
+            intakeStatus: 'MANUAL_REVIEW',
+            customerMatchStatus: 'unmatched',
+            matchSource: 'none',
+            missingFields: ['ממתין להכתבת ראמי', 'זהות לקוח לא מאומתת'],
+            isNewContact: true,
+            newContactReason: 'פונה עסקי חדש — ממתין להכתבת ראמי (awaiting_owner_dictation)',
+            contactPhoneMasked: masked,
+            alertCard: cardText,
+          });
+        }
+
+        if (neutralAckText) {
+          await this.monitors.appendMessage({
+            chatId,
+            phoneKey: contactDoc?.phoneKey || phoneKey,
+            role: 'assistant',
+            text: neutralAckText,
+            senderName: 'נועה AI',
+            direction: 'outbound',
+          });
+        }
+
+        return {
+          reply: neutralAckText,
+          provider: 'local',
+          model: 'owner-dictation-gate',
+          circle: 'unknown',
+          toolCallsExecuted: deniedTools,
+          blocked: !neutralAckText,
+          reason: 'awaiting_owner_dictation',
+        };
       }
     }
 
