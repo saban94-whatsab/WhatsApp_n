@@ -35,7 +35,7 @@ export const FORBIDDEN_BRIDGE_KEYS = new Set([
 const PERSONAL_CONTENT_PATTERN =
   /(?:ג['׳]?ולי|julie|174921535742203|972508898001|0508898001|ניל|אדל|משמורת|מזונות|גירושין|סיכום\s+אישי|הערה\s+אישית|שיחה\s+אישית|שיחה\s+פרטית|פרופיל\s+משפחתי|custody)/i;
 
-const FULL_PHONE_PATTERN = /(?:\+?972[-\s]?5\d[-\s]?\d{3}[-\s]?\d{4}|\b05\d[-\s]?\d{3}[-\s]?\d{4}\b|\b\d{11,16}@(?:lid|s\.whatsapp\.net|c\.us)\b|\blid_\d{8,}\b)/gi;
+const FULL_PHONE_PATTERN = /(?:\+?972[-\s]?5\d[-\s]?\d{3}[-\s]?\d{4}|\b05\d[-\s]?\d{3}[-\s]?\d{4}\b|\b972\d{8,10}(?=-\d+@g\.us)|\b\d{11,16}@(?:lid|s\.whatsapp\.net|c\.us)\b|\blid_\d{8,}\b)/gi;
 
 export function containsPersonalSummary(text: string): boolean {
   if (!text) return false;
@@ -142,6 +142,43 @@ export function sanitizeMonitorForBridge(
   return deepSanitizeForBridge(safeObj) as Record<string, unknown>;
 }
 
+export function isPersonalMonitorRecord(
+  rec: OrderMonitorRecord,
+  contactsByKey?: Map<string, ContactMemoryDocument>,
+): boolean {
+  if (isPersonalContactIdentifier(rec.customerPhone, contactsByKey)) return true;
+  if (isPersonalContactIdentifier(rec.chatId, contactsByKey)) return true;
+  const hayParts = [
+    rec.rawRequestText,
+    rec.customerName,
+    rec.senderName,
+    rec.companyName,
+    rec.address,
+    rec.inquiryNote,
+    rec.approvalReason,
+    rec.depositsSummary,
+    rec.alertCard,
+    rec.newContactReason,
+    ...(Array.isArray(rec.operationalNotes) ? rec.operationalNotes : []),
+    ...(Array.isArray(rec.unrecognizedItems) ? rec.unrecognizedItems : []),
+    ...(Array.isArray(rec.normalizedLines)
+      ? rec.normalizedLines.map((l) => [l.productName, l.rawLine, l.raw_match].filter(Boolean).join(' '))
+      : []),
+  ];
+  return hayParts.some((part) => containsPersonalSummary(String(part || '')));
+}
+
+export function filterAndSanitizeMonitors(
+  monitors: OrderMonitorRecord[],
+  contactsByKey: Map<string, ContactMemoryDocument>,
+  options: { includePersonal?: boolean } = {},
+): Array<Record<string, unknown>> {
+  const includePersonal = options.includePersonal === true;
+  return monitors
+    .filter((m) => includePersonal || !isPersonalMonitorRecord(m, contactsByKey))
+    .map((m) => sanitizeMonitorForBridge(m, options));
+}
+
 export function filterAndSanitizeInquiries(
   inquiries: InquiryRecord[],
   contactsByKey: Map<string, ContactMemoryDocument>,
@@ -153,7 +190,18 @@ export function filterAndSanitizeInquiries(
       if (includePersonal) return true;
       if (inq.privateForRami) return false;
       if (isPersonalContactIdentifier(inq.phoneKey, contactsByKey)) return false;
-      if (containsPersonalSummary(inq.summary) || containsPersonalSummary(inq.reason) || containsPersonalSummary(inq.displayName)) {
+      if (inq.chatId && isPersonalContactIdentifier(inq.chatId, contactsByKey)) return false;
+      const fields = [
+        inq.summary,
+        inq.reason,
+        inq.displayName,
+        inq.senderName,
+        inq.newContactReason,
+        inq.alertCard,
+        inq.resolutionNote,
+        ...(Array.isArray(inq.operationalNotes) ? inq.operationalNotes : []),
+      ];
+      if (fields.some((f) => containsPersonalSummary(String(f || '')))) {
         return false;
       }
       return true;
@@ -257,29 +305,36 @@ export function filterAndSanitizeMessages(
     );
 }
 
-export function verifyPrivacyClean(payload: unknown): boolean {
-  const walk = (node: unknown): boolean => {
-    if (node === null || node === undefined) return true;
+export function findPrivacyViolationPath(payload: unknown): string | null {
+  const walk = (node: unknown, curPath: string): string | null => {
+    if (node === null || node === undefined) return null;
     if (typeof node === 'string') {
-      if (PERSONAL_CONTENT_PATTERN.test(node)) return false;
-      // Check raw unmasked phone numbers (excluding our [טלפון-מוסתר:**1234] marker)
+      if (PERSONAL_CONTENT_PATTERN.test(node)) return `${curPath}:personal_content`;
       const stripped = node.replace(/\[טלפון-מוסתר:\*\*\d{4}\]/g, '');
-      if (FULL_PHONE_PATTERN.test(stripped)) {
-        FULL_PHONE_PATTERN.lastIndex = 0;
-        return false;
-      }
+      const hit = FULL_PHONE_PATTERN.test(stripped);
       FULL_PHONE_PATTERN.lastIndex = 0;
-      return true;
+      if (hit) return `${curPath}:full_phone`;
+      return null;
     }
-    if (typeof node !== 'object') return true;
+    if (typeof node !== 'object') return null;
     if (Array.isArray(node)) {
-      return node.every(walk);
+      for (let i = 0; i < node.length; i += 1) {
+        const res = walk(node[i], `${curPath}[${i}]`);
+        if (res) return res;
+      }
+      return null;
     }
     for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-      if (FORBIDDEN_BRIDGE_KEYS.has(k)) return false;
-      if (!walk(v)) return false;
+      const nextPath = curPath ? `${curPath}.${k}` : k;
+      if (FORBIDDEN_BRIDGE_KEYS.has(k)) return `${nextPath}:forbidden_key`;
+      const res = walk(v, nextPath);
+      if (res) return res;
     }
-    return true;
+    return null;
   };
-  return walk(payload);
+  return walk(payload, '');
+}
+
+export function verifyPrivacyClean(payload: unknown): boolean {
+  return findPrivacyViolationPath(payload) === null;
 }

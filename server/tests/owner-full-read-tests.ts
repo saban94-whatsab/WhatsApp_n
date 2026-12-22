@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import type { AddressInfo } from 'node:net';
 import { bootstrapServer } from '../src/app/bootstrap.ts';
 import { loadServerConfig } from '../src/app/config.ts';
+import { findPrivacyViolationPath, verifyPrivacyClean } from '../src/integrations/bridge-privacy-filter.ts';
 
 const BRIDGE_TOKEN = 'muse-owner-full-read-bridge-token-2026-abcdef';
 const CONTROL_TOKEN = 'rami-owner-full-read-control-token-2026-xyz123';
@@ -82,6 +84,76 @@ export async function runOwnerFullReadTests(): Promise<void> {
       senderName: "ג'ולי",
     });
 
+    // Seed non-Julie family contact + personal/family order monitors (exact live failure scenario!)
+    const NON_JULIE_FAMILY_PHONE = '972541119988';
+    await booted.engine.contacts.upsert({
+      phoneKey: NON_JULIE_FAMILY_PHONE,
+      displayName: 'אחותי',
+      role: 'family',
+      isPersonalOnly: true,
+    });
+    await booted.engine.monitors.upsertMonitor({
+      status: 'pending_rami_approval',
+      kind: 'order',
+      customerPhone: '972521234567',
+      customerName: 'לקוח עסקי',
+      senderName: "ג'ולי",
+      chatId: '972521234567',
+      sourceGroupId: '',
+      rawRequestText: '10 שקים מלט אפור',
+      normalizedLines: [],
+      unrecognizedItems: [],
+      depositsSummary: '',
+      address: '',
+      unloadingType: '',
+      requestedTime: '',
+      sourceMessageId: 'wa_personal_mon_sender',
+    });
+    await booted.engine.monitors.upsertMonitor({
+      status: 'pending_rami_approval',
+      kind: 'order',
+      customerPhone: NON_JULIE_FAMILY_PHONE,
+      customerName: 'אחותי',
+      chatId: NON_JULIE_FAMILY_PHONE,
+      sourceGroupId: '',
+      rawRequestText: 'הודעה פרטית מהבית',
+      normalizedLines: [],
+      unrecognizedItems: [],
+      depositsSummary: '',
+      address: '',
+      unloadingType: '',
+      requestedTime: '',
+      sourceMessageId: 'wa_personal_mon_role',
+    });
+    await booted.engine.monitors.upsertMonitor({
+      status: 'pending_rami_approval',
+      kind: 'order',
+      customerPhone: '972529991111',
+      customerName: 'פונה חדש',
+      chatId: '972529991111',
+      sourceGroupId: '',
+      rawRequestText: 'ערוץ: שיחה פרטית · ממתין להכתבת ראמי',
+      normalizedLines: [],
+      unrecognizedItems: [],
+      depositsSummary: '',
+      address: '',
+      unloadingType: '',
+      requestedTime: '',
+      sourceMessageId: 'wa_personal_mon_phrase',
+    });
+    await booted.engine.monitors.createInquiry({
+      phoneKey: NON_JULIE_FAMILY_PHONE,
+      displayName: 'אחותי',
+      reason: 'עניין ביתי',
+      summary: 'פנייה משפחתית לא לשתף בגשר',
+      privateForRami: false,
+    });
+
+    // Truthfulness check: verifyPrivacyClean MUST return false if personal content slips into a payload.
+    assert.equal(verifyPrivacyClean({ orderMonitors: [{ senderName: "ג'ולי" }] }), false);
+    assert.equal(findPrivacyViolationPath({ orderMonitors: [{ senderName: "ג'ולי" }] }), 'orderMonitors[0].senderName:personal_content');
+    assert.equal(verifyPrivacyClean({ orderMonitors: [{ customerName: 'ח. סבן לקוח עסקי' }] }), true);
+
     const authHeaders = { Authorization: `Bearer ${BRIDGE_TOKEN}` };
     const offRoutes = [
       '/bridge/v1/health',
@@ -97,6 +169,10 @@ export async function runOwnerFullReadTests(): Promise<void> {
       assert.equal(res.status, 200, `Flag OFF: expected 200 on ${route}`);
       const raw = await res.text();
       assert.ok(!raw.includes(FAMILY_SECRET_MSG), `Flag OFF: personal content leaked on ${route}`);
+      assert.ok(!raw.includes('הודעה פרטית מהבית'), `Flag OFF: non-Julie family monitor leaked on ${route}`);
+      assert.ok(!raw.includes('פנייה משפחתית לא לשתף בגשר'), `Flag OFF: non-Julie family inquiry leaked on ${route}`);
+      assert.ok(!raw.includes('שיחה פרטית'), `Flag OFF: private-chat phrase leaked on ${route}`);
+      assert.ok(!raw.includes("ג'ולי"), `Flag OFF: Julie senderName leaked on ${route}`);
       const body = JSON.parse(raw) as { personalDataFiltered: boolean; ownerFullReadApproved: boolean };
       assert.equal(body.personalDataFiltered, true, `Flag OFF: personalDataFiltered must be true on ${route}`);
       assert.equal(body.ownerFullReadApproved, false, `Flag OFF: ownerFullReadApproved must be false on ${route}`);
@@ -220,6 +296,75 @@ export async function runOwnerFullReadTests(): Promise<void> {
       assert.equal(body.personalDataFiltered, true);
       assert.equal(body.ownerFullReadApproved, false);
     }
+
+    // 6. Standalone VM parity test directly on noa_server_v2_secure_bridge.mjs for BOTH modes (false & true)
+    const standalonePath = path.resolve(process.cwd(), 'noa_server_v2_secure_bridge.mjs');
+    const standaloneSrc = await fs.readFile(standalonePath, 'utf8');
+    const startIdx = standaloneSrc.indexOf('const FORBIDDEN_BRIDGE_KEYS_SERVER =');
+    const endIdx = standaloneSrc.indexOf("app.get('/bridge/v1/health'", startIdx);
+    assert.ok(startIdx >= 0 && endIdx > startIdx, 'Standalone bridge filter block must exist');
+    const bridgeBlock = standaloneSrc.slice(startIdx, endIdx);
+
+    const runStandaloneCheck = (flagApproved: boolean) => {
+      const ctx: Record<string, unknown> = {
+        __dirname: tempDataDir,
+        path,
+        fs: { existsSync: () => false, mkdirSync: () => {}, appendFileSync: () => {} },
+        console: { info: () => {}, warn: () => {} },
+        NOA_OWNER_FULL_READ_APPROVED: flagApproved,
+        LIVE_CONFIG: { version: 155 },
+        isNoaReady: true,
+        agentState: {
+          commandMode: 'auto',
+          allMuted: false,
+          customerInquiries: [
+            { id: 'inq_fam', phoneKey: '972541119988', contactName: 'אחותי', summary: 'פנייה משפחתית', status: 'open', privateForRami: false },
+            { id: 'inq_biz', phoneKey: '972521234567', contactName: 'לקוח עסקי', summary: 'בקשת 10 מלט', status: 'open', privateForRami: false },
+          ],
+        },
+        noaTasks: [
+          { id: 't_priv', kind: 'private', status: 'active', title: 'שיחה אישית' },
+          { id: 't_work', kind: 'work', status: 'active', title: 'אספקת מלט' },
+        ],
+        orderMonitorsStore: [
+          { id: 'm_julie', phoneKey: '972521234567', customerName: 'עסקי', senderName: "ג'ולי", rawRequestText: '10 מלט', status: 'pending_rami_approval' },
+          { id: 'm_fam', phoneKey: '972541119988', customerName: 'אחותי', rawRequestText: 'מהבית', status: 'pending_rami_approval' },
+          { id: 'm_biz', phoneKey: '972521234567', customerName: 'קבלן ב', rawRequestText: '5 שקים חול', status: 'pending_rami_approval' },
+        ],
+        onlyDigits: (s: string) => String(s || '').replace(/\D/g, ''),
+        isJulieContactServer: (id: string) => String(id).includes('972508898001') || String(id).includes('174921535742203'),
+        readContactMemoryDisk: (id: string) =>
+          String(id).includes('972541119988') ? { identity: { role: 'family', isPersonalOnly: true } } : null,
+        ensureOrderMonitorsLoaded: () => {},
+        evaluateComaxApprovalGateServer: () => ({ allowed: false }),
+      };
+      vm.createContext(ctx);
+      vm.runInContext(bridgeBlock, ctx);
+      const buildSnap = ctx.buildBridgeSnapshotServer as () => {
+        personalDataFiltered: boolean;
+        ownerFullReadApproved: boolean;
+        orderMonitors: Array<{ id: string }>;
+        inquiries: Array<{ id: string }>;
+        tasks: Array<{ id: string }>;
+      };
+      const verifyFn = ctx.verifyPrivacyCleanServer as (p: unknown) => boolean;
+      assert.equal(verifyFn({ orderMonitors: [{ senderName: "ג'ולי" }] }), false, 'Standalone verifier must catch leak');
+      return buildSnap();
+    };
+
+    const offSnap = runStandaloneCheck(false);
+    assert.equal(offSnap.ownerFullReadApproved, false);
+    assert.equal(offSnap.personalDataFiltered, true);
+    assert.deepEqual(offSnap.orderMonitors.map((m) => m.id), ['m_biz']);
+    assert.deepEqual(offSnap.inquiries.map((i) => i.id), ['inq_biz']);
+    assert.deepEqual(offSnap.tasks.map((t) => t.id), ['t_work']);
+
+    const onSnap = runStandaloneCheck(true);
+    assert.equal(onSnap.ownerFullReadApproved, true);
+    assert.equal(onSnap.personalDataFiltered, false);
+    assert.equal(onSnap.orderMonitors.length, 3);
+    assert.equal(onSnap.inquiries.length, 2);
+    assert.equal(onSnap.tasks.length, 2);
 
     console.log('OWNER_FULL_READ_TESTS_PASSED');
   } finally {

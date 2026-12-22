@@ -11169,7 +11169,40 @@ function isPersonalBridgeRecord(text = '', phoneOrId = '') {
   if (PERSONAL_CONTENT_RE_SERVER.test(String(text || ''))) return true;
   if (PERSONAL_CONTENT_RE_SERVER.test(String(phoneOrId || ''))) return true;
   if (phoneOrId && isJulieContactServer(phoneOrId)) return true;
+  if (phoneOrId && typeof readContactMemoryDisk === 'function') {
+    try {
+      const doc = readContactMemoryDisk(phoneOrId);
+      const role = String(doc?.identity?.role || '').toLowerCase();
+      if (doc?.identity?.isMom || doc?.identity?.isPersonalOnly || role === 'family' || role === 'friend') {
+        return true;
+      }
+    } catch (_) {}
+  }
   return false;
+}
+
+function isPersonalMonitorForBridgeServer(m = {}) {
+  const idList = [m.phoneKey, m.rawPhone, m.rawChatId, m.contactPhoneKey, m.canonicalKey].filter(Boolean);
+  for (const id of idList) {
+    if (isPersonalBridgeRecord('', String(id))) return true;
+  }
+  const textParts = [
+    m.rawRequestText,
+    m.customerName,
+    m.senderName,
+    m.companyName,
+    m.address,
+    m.targetSite,
+    m.notes,
+    m.approvalReason,
+    m.depositsSummary,
+    m.alertCard,
+    m.newContactReason,
+    ...(Array.isArray(m.operationalNotes) ? m.operationalNotes : []),
+    ...(Array.isArray(m.unrecognizedItems) ? m.unrecognizedItems : []),
+    ...(Array.isArray(m.verifiedItems) ? m.verifiedItems.map((v) => [v?.name, v?.rawLine].filter(Boolean).join(' ')) : [])
+  ];
+  return textParts.some((part) => PERSONAL_CONTENT_RE_SERVER.test(String(part || '')));
 }
 
 function sanitizeMonitorForBridgeServer(rec = {}) {
@@ -11234,8 +11267,19 @@ function logBridgeFullReadAuditServer(reqPath, count) {
   } catch (_) {}
 }
 
-function computeBridgeFilteredFlagServer(payload) {
-  return NOA_OWNER_FULL_READ_APPROVED ? false : verifyPrivacyCleanServer(payload);
+function computeBridgeFilteredFlagServer(payload, reqPath = '') {
+  if (NOA_OWNER_FULL_READ_APPROVED) return false;
+  const violation = findPrivacyViolationPathServer(payload);
+  if (violation) {
+    console.warn(JSON.stringify({
+      event: 'bridge_privacy_check_failed',
+      path: String(reqPath || ''),
+      offendingKey: violation,
+      ts: new Date().toISOString()
+    }));
+    return false;
+  }
+  return true;
 }
 
 function filterInquiriesForBridgeServer() {
@@ -11244,8 +11288,18 @@ function filterInquiriesForBridgeServer() {
     .filter((inq) => {
       if (NOA_OWNER_FULL_READ_APPROVED) return true;
       if (inq.privateForRami || inq.scope === 'personal') return false;
-      const hay = [inq.summary, inq.contactName, inq.reason].filter(Boolean).join(' ');
-      return !isPersonalBridgeRecord(hay, inq.phoneKey || inq.phone || '');
+      const idList = [inq.phoneKey, inq.phone, inq.contactPhoneKey].filter(Boolean);
+      if (idList.some((id) => isPersonalBridgeRecord('', String(id)))) return false;
+      const hay = [
+        inq.summary,
+        inq.contactName,
+        inq.senderName,
+        inq.reason,
+        inq.newContactReason,
+        inq.alertCard,
+        inq.resolutionNote
+      ].filter(Boolean).join(' ');
+      return !PERSONAL_CONTENT_RE_SERVER.test(hay);
     })
     .map((inq) => deepSanitizeForBridgeServer({
       id: inq.id,
@@ -11276,31 +11330,44 @@ function filterTasksForBridgeServer() {
     }));
 }
 
-function verifyPrivacyCleanServer(payload) {
-  const walk = (node) => {
-    if (node === null || node === undefined) return true;
+function findPrivacyViolationPathServer(payload) {
+  const walk = (node, curPath) => {
+    if (node === null || node === undefined) return null;
     if (typeof node === 'string') {
-      if (PERSONAL_CONTENT_RE_SERVER.test(node)) return false;
+      if (PERSONAL_CONTENT_RE_SERVER.test(node)) return `${curPath}:personal_content`;
       const stripped = node.replace(/\[טלפון-מוסתר:\*\*\d{4}\]/g, '');
       const hit = FULL_PHONE_RE_SERVER.test(stripped);
       FULL_PHONE_RE_SERVER.lastIndex = 0;
-      return !hit;
+      if (hit) return `${curPath}:full_phone`;
+      return null;
     }
-    if (typeof node !== 'object') return true;
-    if (Array.isArray(node)) return node.every(walk);
+    if (typeof node !== 'object') return null;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        const res = walk(node[i], `${curPath}[${i}]`);
+        if (res) return res;
+      }
+      return null;
+    }
     for (const [k, v] of Object.entries(node)) {
-      if (FORBIDDEN_BRIDGE_KEYS_SERVER.has(k)) return false;
-      if (!walk(v)) return false;
+      const nextPath = curPath ? `${curPath}.${k}` : k;
+      if (FORBIDDEN_BRIDGE_KEYS_SERVER.has(k)) return `${nextPath}:forbidden_key`;
+      const res = walk(v, nextPath);
+      if (res) return res;
     }
-    return true;
+    return null;
   };
-  return walk(payload);
+  return walk(payload, '');
+}
+
+function verifyPrivacyCleanServer(payload) {
+  return findPrivacyViolationPathServer(payload) === null;
 }
 
 function buildBridgeSnapshotServer() {
   ensureOrderMonitorsLoaded();
   const monitors = orderMonitorsStore
-    .filter((m) => NOA_OWNER_FULL_READ_APPROVED || !isPersonalBridgeRecord(m.rawRequestText || m.customerName || '', m.phoneKey || ''))
+    .filter((m) => NOA_OWNER_FULL_READ_APPROVED || !isPersonalMonitorForBridgeServer(m))
     .slice(0, 200)
     .map(sanitizeMonitorForBridgeServer);
   const exceptions = monitors.filter((m) =>
@@ -11354,6 +11421,14 @@ app.get('/bridge/v1/health', (req, res) => {
     counts: snap.counts
   };
   const filtered = NOA_OWNER_FULL_READ_APPROVED ? false : verifyPrivacyCleanServer(payload) && snap.personalDataFiltered;
+  if (!NOA_OWNER_FULL_READ_APPROVED && !filtered) {
+    console.warn(JSON.stringify({
+      event: 'bridge_privacy_check_failed',
+      path: req.path,
+      offendingKey: findPrivacyViolationPathServer(payload) || 'snapshot_failed',
+      ts: new Date().toISOString()
+    }));
+  }
   logBridgeFullReadAuditServer(req.path, snap.counts.orderMonitors + snap.counts.openInquiries + snap.counts.workTasks);
   res.json({ ...payload, personalDataFiltered: filtered });
 });
@@ -11379,7 +11454,11 @@ app.get('/bridge/v1/order-monitors', (req, res) => {
 
 app.get('/bridge/v1/exceptions', (req, res) => {
   const snap = buildBridgeSnapshotServer();
-  const intakeExceptions = deepSanitizeForBridgeServer(groupIntakeState.exceptions.slice(0, 100));
+  const rawIntakeExc = Array.isArray(groupIntakeState.exceptions) ? groupIntakeState.exceptions.slice(0, 100) : [];
+  const filteredIntakeExc = NOA_OWNER_FULL_READ_APPROVED
+    ? rawIntakeExc
+    : rawIntakeExc.filter((ex) => !PERSONAL_CONTENT_RE_SERVER.test(JSON.stringify(ex)));
+  const intakeExceptions = deepSanitizeForBridgeServer(filteredIntakeExc);
   const openInquiries = snap.inquiries.filter((i) => i.status !== 'closed');
   const payload = {
     ok: true,

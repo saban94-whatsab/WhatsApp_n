@@ -11,11 +11,13 @@ import {
   maskPhoneForAudit,
 } from '../core/control-policy.ts';
 import {
+  containsPersonalSummary,
   deepSanitizeForBridge,
   filterAndSanitizeInquiries,
   filterAndSanitizeMessages,
+  filterAndSanitizeMonitors,
   filterAndSanitizeTasks,
-  sanitizeMonitorForBridge,
+  findPrivacyViolationPath,
   verifyPrivacyClean,
 } from '../integrations/bridge-privacy-filter.ts';
 
@@ -50,8 +52,22 @@ export function createBridgeRouter(engine: NoaEngine): Router {
     }
   };
 
-  const computeFilteredFlag = (payload: unknown): boolean =>
-    ownerFullReadApproved ? false : verifyPrivacyClean(payload);
+  const computeFilteredFlag = (payload: unknown, reqPath = ''): boolean => {
+    if (ownerFullReadApproved) return false;
+    const violation = findPrivacyViolationPath(payload);
+    if (violation) {
+      console.warn(
+        JSON.stringify({
+          event: 'bridge_privacy_check_failed',
+          path: reqPath,
+          offendingKey: violation,
+          ts: new Date().toISOString(),
+        }),
+      );
+      return false;
+    }
+    return true;
+  };
 
   const buildSanitizedSupervisorMeta = () => ({
     controlChannel: {
@@ -70,7 +86,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
     const contactsMap = buildContactsMap(engine);
     const live = engine.dynamicConfig.getState();
     const filterOpts = { includePersonal: ownerFullReadApproved };
-    const monitors = engine.monitors.listMonitors(150).map((m) => sanitizeMonitorForBridge(m, filterOpts));
+    const monitors = filterAndSanitizeMonitors(engine.monitors.listMonitors(150), contactsMap, filterOpts);
     const inquiries = filterAndSanitizeInquiries(engine.monitors.listInquiries(false), contactsMap, filterOpts);
     const tasks = filterAndSanitizeTasks(engine.tasks.list(), filterOpts);
     const messages = filterAndSanitizeMessages(engine.monitors.listMessages({ limit: 200 }), contactsMap, filterOpts);
@@ -83,7 +99,11 @@ export function createBridgeRouter(engine: NoaEngine): Router {
         m.needsApproval === true ||
         (Array.isArray(m.unrecognizedItems) && m.unrecognizedItems.length > 0),
     );
-    const corrections = deepSanitizeForBridge(engine.controlCorrections.list().slice(0, 100));
+    const rawCorrections = engine.controlCorrections.list().slice(0, 100);
+    const filteredCorrections = ownerFullReadApproved
+      ? rawCorrections
+      : rawCorrections.filter((c) => !containsPersonalSummary(JSON.stringify(c)));
+    const corrections = deepSanitizeForBridge(filteredCorrections);
 
     const payload = {
       ok: true,
@@ -111,7 +131,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       },
     };
 
-    const personalDataFiltered = computeFilteredFlag(payload);
+    const personalDataFiltered = computeFilteredFlag(payload, 'snapshot');
     return {
       ...payload,
       personalDataFiltered,
@@ -143,6 +163,17 @@ export function createBridgeRouter(engine: NoaEngine): Router {
     const personalDataFiltered = ownerFullReadApproved
       ? false
       : verifyPrivacyClean(payload) && snapshot.personalDataFiltered;
+    if (!ownerFullReadApproved && !personalDataFiltered) {
+      const violation = findPrivacyViolationPath(payload) || 'snapshot_failed';
+      console.warn(
+        JSON.stringify({
+          event: 'bridge_privacy_check_failed',
+          path: req.path,
+          offendingKey: violation,
+          ts: new Date().toISOString(),
+        }),
+      );
+    }
     const totalCount =
       snapshot.counts.orderMonitors +
       snapshot.counts.openInquiries +
@@ -183,7 +214,11 @@ export function createBridgeRouter(engine: NoaEngine): Router {
 
   router.get('/bridge/v1/exceptions', (req, res) => {
     const snapshot = buildFilteredSnapshot();
-    const intakeExceptions = deepSanitizeForBridge(engine.groupIntake.getExceptions(100));
+    const rawIntakeExc = engine.groupIntake.getExceptions(100);
+    const filteredIntakeExc = ownerFullReadApproved
+      ? rawIntakeExc
+      : rawIntakeExc.filter((ex) => !containsPersonalSummary(JSON.stringify(ex)));
+    const intakeExceptions = deepSanitizeForBridge(filteredIntakeExc);
     const excList = Array.isArray(intakeExceptions) ? intakeExceptions : [];
     const openInquiries = snapshot.inquiries.filter((i) => i.status === 'open');
     const payload = {
@@ -197,13 +232,14 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       openBusinessInquiries: openInquiries,
     };
     logFullReadAuditIfApproved(req.path, snapshot.exceptions.length + excList.length + openInquiries.length);
-    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
+    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload, req.path) });
   });
 
   router.get('/bridge/v1/order-monitors', (req, res) => {
-    const monitors = engine.monitors
-      .listMonitors(200)
-      .map((m) => sanitizeMonitorForBridge(m, { includePersonal: ownerFullReadApproved }));
+    const contactsMap = buildContactsMap(engine);
+    const monitors = filterAndSanitizeMonitors(engine.monitors.listMonitors(200), contactsMap, {
+      includePersonal: ownerFullReadApproved,
+    });
     const payload = {
       ok: true,
       readOnly: true,
@@ -212,7 +248,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       orderMonitors: monitors,
     };
     logFullReadAuditIfApproved(req.path, monitors.length);
-    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
+    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload, req.path) });
   });
 
   router.get('/bridge/v1/inquiries', (req, res) => {
