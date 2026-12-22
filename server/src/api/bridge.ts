@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { Router } from 'express';
 import type { NoaEngine } from '../core/noa-engine.ts';
 import type { ContactMemoryDocument } from '../types/index.ts';
@@ -27,6 +29,29 @@ function buildContactsMap(engine: NoaEngine): Map<string, ContactMemoryDocument>
 
 export function createBridgeRouter(engine: NoaEngine): Router {
   const router = Router();
+  const ownerFullReadApproved = engine.config.ownerFullReadApproved === true;
+  const fullReadAuditFile = path.join(engine.config.dataDir, 'bridge_full_read_audit.jsonl');
+
+  const logFullReadAuditIfApproved = (reqPath: string, count: number): void => {
+    if (!ownerFullReadApproved) return;
+    // Redacted audit record: timestamp, route path (no query string), and record count ONLY.
+    const entry = JSON.stringify({
+      event: 'bridge_full_read_audit',
+      ts: new Date().toISOString(),
+      path: reqPath,
+      count: Math.max(0, Math.floor(Number(count) || 0)),
+    });
+    console.info(entry);
+    try {
+      fs.mkdirSync(engine.config.dataDir, { recursive: true });
+      fs.appendFileSync(fullReadAuditFile, `${entry}\n`, 'utf8');
+    } catch {
+      // Never fail a read-only GET request if local audit append encounters a transient disk issue.
+    }
+  };
+
+  const computeFilteredFlag = (payload: unknown): boolean =>
+    ownerFullReadApproved ? false : verifyPrivacyClean(payload);
 
   const buildSanitizedSupervisorMeta = () => ({
     controlChannel: {
@@ -44,10 +69,11 @@ export function createBridgeRouter(engine: NoaEngine): Router {
   const buildFilteredSnapshot = () => {
     const contactsMap = buildContactsMap(engine);
     const live = engine.dynamicConfig.getState();
-    const monitors = engine.monitors.listMonitors(150).map(sanitizeMonitorForBridge);
-    const inquiries = filterAndSanitizeInquiries(engine.monitors.listInquiries(false), contactsMap);
-    const tasks = filterAndSanitizeTasks(engine.tasks.list());
-    const messages = filterAndSanitizeMessages(engine.monitors.listMessages({ limit: 200 }), contactsMap);
+    const filterOpts = { includePersonal: ownerFullReadApproved };
+    const monitors = engine.monitors.listMonitors(150).map((m) => sanitizeMonitorForBridge(m, filterOpts));
+    const inquiries = filterAndSanitizeInquiries(engine.monitors.listInquiries(false), contactsMap, filterOpts);
+    const tasks = filterAndSanitizeTasks(engine.tasks.list(), filterOpts);
+    const messages = filterAndSanitizeMessages(engine.monitors.listMessages({ limit: 200 }), contactsMap, filterOpts);
     const exceptions = monitors.filter(
       (m) =>
         m.status === 'blocked_unknown_customer' ||
@@ -62,6 +88,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
     const payload = {
       ok: true,
       readOnly: true,
+      ownerFullReadApproved,
       configVersion: live.version,
       timestamp: new Date().toISOString(),
       whatsappConnected: Boolean(engine.whatsappBridge.getStatus().connected),
@@ -84,21 +111,21 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       },
     };
 
-    const clean = verifyPrivacyClean(payload);
+    const personalDataFiltered = computeFilteredFlag(payload);
     return {
       ...payload,
-      personalDataFiltered: clean,
+      personalDataFiltered,
     };
   };
 
-  router.get('/bridge/v1/health', (_req, res) => {
+  router.get('/bridge/v1/health', (req, res) => {
     const snapshot = buildFilteredSnapshot();
     const groupStatus = engine.groupIntake.getStatusSnapshot();
     const payload = {
       ok: true,
       service: 'noa-ai-muse-control-bridge',
       readOnly: true,
-      personalDataFiltered: snapshot.personalDataFiltered,
+      ownerFullReadApproved,
       configVersion: snapshot.configVersion,
       whatsappConnected: snapshot.whatsappConnected,
       commandMode: snapshot.commandMode,
@@ -113,108 +140,144 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       ...buildSanitizedSupervisorMeta(),
       counts: snapshot.counts,
     };
-    const isClean = verifyPrivacyClean(payload);
+    const personalDataFiltered = ownerFullReadApproved
+      ? false
+      : verifyPrivacyClean(payload) && snapshot.personalDataFiltered;
+    const totalCount =
+      snapshot.counts.orderMonitors +
+      snapshot.counts.openInquiries +
+      snapshot.counts.workTasks +
+      snapshot.counts.messages;
+    logFullReadAuditIfApproved(req.path, totalCount);
     res.json({
       ...payload,
-      personalDataFiltered: isClean && snapshot.personalDataFiltered,
+      personalDataFiltered,
     });
   });
 
-  router.get('/bridge/v1/group-intake-status', (_req, res) => {
+  router.get('/bridge/v1/group-intake-status', (req, res) => {
     const status = deepSanitizeForBridge(engine.groupIntake.getStatusSnapshot()) as Record<string, unknown>;
     const payload = {
       ok: true,
       readOnly: true,
+      ownerFullReadApproved,
       ...status,
     };
+    logFullReadAuditIfApproved(req.path, 1);
     res.json({
       ...payload,
-      personalDataFiltered: verifyPrivacyClean(payload),
+      personalDataFiltered: computeFilteredFlag(payload),
     });
   });
 
-  router.get('/bridge/v1/snapshot', (_req, res) => {
-    res.json(buildFilteredSnapshot());
+  router.get('/bridge/v1/snapshot', (req, res) => {
+    const snapshot = buildFilteredSnapshot();
+    const totalCount =
+      snapshot.orderMonitors.length +
+      snapshot.inquiries.length +
+      snapshot.tasks.length +
+      snapshot.recentMessages.length;
+    logFullReadAuditIfApproved(req.path, totalCount);
+    res.json(snapshot);
   });
 
-  router.get('/bridge/v1/exceptions', (_req, res) => {
+  router.get('/bridge/v1/exceptions', (req, res) => {
     const snapshot = buildFilteredSnapshot();
     const intakeExceptions = deepSanitizeForBridge(engine.groupIntake.getExceptions(100));
     const excList = Array.isArray(intakeExceptions) ? intakeExceptions : [];
+    const openInquiries = snapshot.inquiries.filter((i) => i.status === 'open');
     const payload = {
       ok: true,
       readOnly: true,
-      personalDataFiltered: snapshot.personalDataFiltered,
+      ownerFullReadApproved,
       count: snapshot.exceptions.length,
       intakeExceptionsCount: excList.length,
       exceptions: snapshot.exceptions,
       intakeExceptions: excList,
-      openBusinessInquiries: snapshot.inquiries.filter((i) => i.status === 'open'),
+      openBusinessInquiries: openInquiries,
     };
-    res.json({ ...payload, personalDataFiltered: verifyPrivacyClean(payload) });
+    logFullReadAuditIfApproved(req.path, snapshot.exceptions.length + excList.length + openInquiries.length);
+    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
   });
 
-  router.get('/bridge/v1/order-monitors', (_req, res) => {
-    const monitors = engine.monitors.listMonitors(200).map(sanitizeMonitorForBridge);
+  router.get('/bridge/v1/order-monitors', (req, res) => {
+    const monitors = engine.monitors
+      .listMonitors(200)
+      .map((m) => sanitizeMonitorForBridge(m, { includePersonal: ownerFullReadApproved }));
     const payload = {
       ok: true,
       readOnly: true,
+      ownerFullReadApproved,
       count: monitors.length,
       orderMonitors: monitors,
     };
-    res.json({ ...payload, personalDataFiltered: verifyPrivacyClean(payload) });
+    logFullReadAuditIfApproved(req.path, monitors.length);
+    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
   });
 
-  router.get('/bridge/v1/inquiries', (_req, res) => {
+  router.get('/bridge/v1/inquiries', (req, res) => {
     const contactsMap = buildContactsMap(engine);
-    const inquiries = filterAndSanitizeInquiries(engine.monitors.listInquiries(false), contactsMap);
+    const inquiries = filterAndSanitizeInquiries(engine.monitors.listInquiries(false), contactsMap, {
+      includePersonal: ownerFullReadApproved,
+    });
     const payload = {
       ok: true,
       readOnly: true,
+      ownerFullReadApproved,
       count: inquiries.length,
       inquiries,
     };
-    res.json({ ...payload, personalDataFiltered: verifyPrivacyClean(payload) });
+    logFullReadAuditIfApproved(req.path, inquiries.length);
+    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
   });
 
-  router.get('/bridge/v1/tasks', (_req, res) => {
-    const tasks = filterAndSanitizeTasks(engine.tasks.list());
+  router.get('/bridge/v1/tasks', (req, res) => {
+    const tasks = filterAndSanitizeTasks(engine.tasks.list(), {
+      includePersonal: ownerFullReadApproved,
+    });
     const payload = {
       ok: true,
       readOnly: true,
+      ownerFullReadApproved,
       count: tasks.length,
       tasks,
     };
-    res.json({ ...payload, personalDataFiltered: verifyPrivacyClean(payload) });
+    logFullReadAuditIfApproved(req.path, tasks.length);
+    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
   });
 
-  router.get('/bridge/v1/catalog', (_req, res) => {
+  router.get('/bridge/v1/catalog', (req, res) => {
     const products = deepSanitizeForBridge(engine.catalog.list());
     const list = Array.isArray(products) ? products : [];
     const payload = {
       ok: true,
       readOnly: true,
+      ownerFullReadApproved,
       count: list.length,
       catalog: list,
     };
-    res.json({ ...payload, personalDataFiltered: verifyPrivacyClean(payload) });
+    logFullReadAuditIfApproved(req.path, list.length);
+    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
   });
 
-  router.get('/bridge/v1/ituran', (_req, res) => {
+  router.get('/bridge/v1/ituran', (req, res) => {
     const payload = {
       ok: true,
       readOnly: true,
+      ownerFullReadApproved,
       configured: Boolean(engine.config.ituranUrl),
       status: engine.config.ituranUrl ? 'configured' : 'not_configured',
     };
-    res.json({ ...payload, personalDataFiltered: verifyPrivacyClean(payload) });
+    logFullReadAuditIfApproved(req.path, 1);
+    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
   });
 
-  router.get('/bridge/v1/daily-report', (_req, res) => {
+  router.get('/bridge/v1/daily-report', (req, res) => {
     const snapshot = buildFilteredSnapshot();
     const payload = {
       ok: true,
       readOnly: true,
+      ownerFullReadApproved,
       date: new Date().toISOString().slice(0, 10),
       configVersion: snapshot.configVersion,
       whatsappConnected: snapshot.whatsappConnected,
@@ -227,7 +290,8 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       },
       orderGroups: deepSanitizeForBridge(KNOWN_ORDER_GROUPS),
     };
-    res.json({ ...payload, personalDataFiltered: verifyPrivacyClean(payload) });
+    logFullReadAuditIfApproved(req.path, snapshot.counts.orderMonitors + snapshot.counts.openInquiries);
+    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
   });
 
   router.get('/bridge/v1/business-events', async (req, res, next) => {
@@ -252,6 +316,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
         res.status(400).json({
           ok: false,
           readOnly: true,
+          ownerFullReadApproved,
           error: result.error || 'invalid_query',
         });
         return;
@@ -260,13 +325,14 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       const payload = {
         ok: true,
         readOnly: true,
+        ownerFullReadApproved,
         events: result.events,
         count: result.count,
         hasMore: result.hasMore,
         nextCursor: result.nextCursor,
         serverTime: new Date().toISOString(),
       };
-      const clean = verifyPrivacyClean(payload);
+      const personalDataFiltered = computeFilteredFlag(payload);
       // Redacted audit log (no tokens, no message content, no full phone numbers).
       const reqId = (req as { requestId?: string }).requestId || '';
       if (process.env.NODE_ENV !== 'test') {
@@ -278,15 +344,17 @@ export function createBridgeRouter(engine: NoaEngine): Router {
             status: 200,
             count: result.count,
             hasMore: result.hasMore,
-            personalDataFiltered: clean,
+            personalDataFiltered,
+            ownerFullReadApproved,
             ts: new Date().toISOString(),
           }),
         );
       }
+      logFullReadAuditIfApproved(req.path, result.count);
 
       res.json({
         ...payload,
-        personalDataFiltered: clean,
+        personalDataFiltered,
       });
     } catch (err) {
       next(err);

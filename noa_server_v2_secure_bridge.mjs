@@ -288,6 +288,7 @@ const NOA_DYNAMIC_CONFIG_URL = process.env.NOA_DYNAMIC_CONFIG_URL || "https://wt
 const NOA_SERVER_SECRET = __normalizeEnvVal(process.env.NOA_SERVER_SECRET);
 const MUSE_BRIDGE_TOKEN = __normalizeEnvVal(process.env.MUSE_BRIDGE_TOKEN);
 const NOA_CONTROL_WRITE_TOKEN = __normalizeEnvVal(process.env.NOA_CONTROL_WRITE_TOKEN);
+const NOA_OWNER_FULL_READ_APPROVED = __normalizeEnvVal(process.env.NOA_OWNER_FULL_READ_APPROVED) === 'true';
 const SERVER_HOST = '127.0.0.1';
 const ALLOWED_ORIGINS = new Set([
   'https://wts-app-noa.vercel.app',
@@ -6545,6 +6546,29 @@ function isCustomerOrdersGroupTarget(chatId, groupName = '') {
   return normChatName.includes('הזמנות') && (normChatName.includes('לקוחות') || normChatName.includes('סבן') || normChatName.includes('ניב') || normChatName.includes('זבולון'));
 }
 
+/**
+ * Canonical Hebrew text normalizer shared by group intake and classification.
+ * Cleans repeated whitespace, unifies quotes/apostrophes, strips bidi marks (RLM/LRM),
+ * zero-width chars, BOM, control chars, and unpaired UTF-16 surrogates,
+ * while preserving numbers, SKUs, dots (maps.google), hyphens, quantities, and names.
+ * Non-string inputs (null, undefined, number, object) safely return ''.
+ */
+function normalizeHebrewServer(input = '') {
+  if (typeof input !== 'string') return '';
+  if (!input) return '';
+  const withoutLoneSurrogates = input.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    ''
+  );
+  return withoutLoneSurrogates
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, ' ')
+    .replace(/[\u05F3\u2018\u2019\u2032`]/g, "'")
+    .replace(/[\u05F4\u201C\u201D\u2033]/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function classifyIntakeTypeServer({
   rawText = '',
   verifiedItems = [],
@@ -6555,7 +6579,16 @@ function classifyIntakeTypeServer({
   isDepositOnly = false,
   isInternalGroup = false
 } = {}) {
-  const norm = normalizeHebrewServer(rawText || '');
+  let norm = '';
+  let normalizationFailed = false;
+  let normalizationError = '';
+  try {
+    norm = normalizeHebrewServer(rawText);
+  } catch (normErr) {
+    normalizationFailed = true;
+    normalizationError = String(normErr?.message || normErr);
+    norm = typeof rawText === 'string' ? rawText : '';
+  }
   const nonContainerVerified = (verifiedItems || []).filter(
     (v) => v.sku !== 'CONT-SWAP' && !KNOWN_DEPOSIT_SKUS_SERVER.has(String(v.sku || '')) && !/החלפת\s*מכולה/i.test(v.name || '')
   );
@@ -6563,6 +6596,15 @@ function classifyIntakeTypeServer({
     String(sourceGroupId || '').trim() === '120363029681391313@g.us' ||
     /(?:צילום\s*תעודה|תעודת\s*משלוח|שיתוף\s*(?:מיקום|נסיעה)|יצאתי\s*לנסיעה|waze|maps\.google|הוכחת\s*מסירה)/i.test(norm);
 
+  if (normalizationFailed) {
+    return {
+      intakeType: 'order',
+      label: 'לבדיקה ידנית',
+      reason: 'כשל בנרמול הודעה — נשמר הטקסט המקורי לבדיקה ידנית',
+      normalizationFailed: true,
+      normalizationError
+    };
+  }
   if (isDeliveryShareSignal && nonContainerVerified.length === 0) {
     return {
       intakeType: 'delivery_share',
@@ -6830,7 +6872,23 @@ async function upsertOrderMonitorFromInput({
   }
 
   const exceptionInfo = detectLogisticsExceptionServer(rawRequestText);
-  const parsedMaterials = await parseOrderMaterialsServer(rawRequestText, meta.productLines, meta.senderName);
+  let parsedMaterials;
+  let normalizationFailed = false;
+  let normalizationError = '';
+  try {
+    parsedMaterials = await parseOrderMaterialsServer(rawRequestText, meta.productLines, meta.senderName);
+  } catch (parseErr) {
+    normalizationFailed = true;
+    normalizationError = String(parseErr?.message || parseErr);
+    parsedMaterials = {
+      verifiedItems: [],
+      unrecognizedItems: [],
+      operationalNotes: [],
+      duplicateSkuLines: false,
+      suspiciousUnitLines: false,
+      isDepositOnly: false
+    };
+  }
   const { verifiedItems, unrecognizedItems, operationalNotes, duplicateSkuLines, suspiciousUnitLines, isDepositOnly } = parsedMaterials;
   const depositsSummary = extractDepositsSummaryServer(rawRequestText, verifiedItems);
   const intakeInfo = classifyIntakeTypeServer({
@@ -6843,9 +6901,29 @@ async function upsertOrderMonitorFromInput({
     isDepositOnly,
     isInternalGroup: internalGroupFlag
   });
-  const finalIntakeType = (intakeType === 'order' || intakeType === 'inquiry' || intakeType === 'delivery_share' || intakeType === 'internal_note')
-    ? intakeType
-    : intakeInfo.intakeType;
+  if (intakeInfo.normalizationFailed) {
+    normalizationFailed = true;
+    normalizationError = normalizationError || intakeInfo.normalizationError || 'normalization_error';
+  }
+  if (normalizationFailed) {
+    if (!operationalNotes.some((n) => n.includes('כשל בנרמול הודעה'))) {
+      operationalNotes.push(`כשל בנרמול הודעה — נשמר טקסט מקורי לבדיקה ידנית: ${normalizationError.slice(0, 180)}`);
+    }
+    if (typeof pushGroupIntakeException === 'function') {
+      pushGroupIntakeException(
+        'manual_review',
+        resolvedGroupId,
+        resolvedGroupName,
+        `כשל בנרמול הודעה — נוצרה רשומת MANUAL_REVIEW עם הטקסט המקורי: ${normalizationError.slice(0, 180)}`,
+        waMessageId
+      );
+    }
+  }
+  const finalIntakeType = normalizationFailed
+    ? 'order'
+    : (intakeType === 'order' || intakeType === 'inquiry' || intakeType === 'delivery_share' || intakeType === 'internal_note')
+      ? intakeType
+      : intakeInfo.intakeType;
   const finalIntakeReason = String(intakeTypeReason || intakeInfo.reason || '').slice(0, 240);
 
   const nowMs = Date.now();
@@ -6881,7 +6959,7 @@ async function upsertOrderMonitorFromInput({
     isInternalRecord,
     isDepositOnly
   });
-  const intakeStatus = draftGate.allowed ? 'READY_FOR_RAMI' : 'MANUAL_REVIEW';
+  const intakeStatus = (!normalizationFailed && draftGate.allowed) ? 'READY_FOR_RAMI' : 'MANUAL_REVIEW';
 
   const monitor = {
     id: `ord_${nowMs.toString(36)}_${nodeCrypto.randomBytes(2).toString('hex')}`,
@@ -9288,10 +9366,10 @@ app.use((req, res, next) => {
   if (reqPath.startsWith('/control/v1') || reqPath.startsWith('/bridge/v1')) {
     res.setHeader('Cache-Control', 'no-store');
   }
-  if (reqPath.startsWith('/control/v1')) {
+  if (reqPath.startsWith('/control/v1') || reqPath.startsWith('/bridge/v1')) {
     res.charset = 'utf-8';
     if (req.method === 'OPTIONS') {
-      return res.status(403).json({ ok: false, error: 'cors_disabled_for_control_route' });
+      return res.status(403).json({ ok: false, error: 'cors_disabled_for_private_route' });
     }
     return next();
   }
@@ -9912,7 +9990,7 @@ function sanitizeMonitorForBridgeServer(rec = {}) {
     suspiciousUnitLines: Boolean(rec.suspiciousUnitLines),
     linkedTaskId: rec.linkedTaskId || undefined,
     isTest: Boolean(rec.isTest),
-    rawRequestText: redactTextForBridgeServer(rec.rawRequestText || ''),
+    rawRequestText: NOA_OWNER_FULL_READ_APPROVED ? String(rec.rawRequestText || '') : redactTextForBridgeServer(rec.rawRequestText || ''),
     verifiedItems: rec.verifiedItems || [],
     unrecognizedItems: rec.unrecognizedItems || [],
     depositsSummary: rec.depositsSummary || '',
@@ -9926,10 +10004,33 @@ function sanitizeMonitorForBridgeServer(rec = {}) {
   });
 }
 
+const BRIDGE_FULL_READ_AUDIT_FILE_SERVER = path.join(__dirname, 'data', 'bridge_full_read_audit.jsonl');
+
+function logBridgeFullReadAuditServer(reqPath, count) {
+  if (!NOA_OWNER_FULL_READ_APPROVED) return;
+  const entry = JSON.stringify({
+    event: 'bridge_full_read_audit',
+    ts: new Date().toISOString(),
+    path: String(reqPath || ''),
+    count: Math.max(0, Math.floor(Number(count) || 0))
+  });
+  console.info(entry);
+  try {
+    const dir = path.dirname(BRIDGE_FULL_READ_AUDIT_FILE_SERVER);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(BRIDGE_FULL_READ_AUDIT_FILE_SERVER, entry + '\n', 'utf8');
+  } catch (_) {}
+}
+
+function computeBridgeFilteredFlagServer(payload) {
+  return NOA_OWNER_FULL_READ_APPROVED ? false : verifyPrivacyCleanServer(payload);
+}
+
 function filterInquiriesForBridgeServer() {
   const list = Array.isArray(agentState.customerInquiries) ? agentState.customerInquiries : [];
   return list
     .filter((inq) => {
+      if (NOA_OWNER_FULL_READ_APPROVED) return true;
       if (inq.privateForRami || inq.scope === 'personal') return false;
       const hay = [inq.summary, inq.contactName, inq.reason].filter(Boolean).join(' ');
       return !isPersonalBridgeRecord(hay, inq.phoneKey || inq.phone || '');
@@ -9938,7 +10039,9 @@ function filterInquiriesForBridgeServer() {
       id: inq.id,
       contactRef: maskPhoneForBridgeServer(inq.phoneKey || inq.phone || ''),
       displayName: inq.contactName || '',
+      reason: inq.reason || '',
       summary: inq.summary || '',
+      ...(NOA_OWNER_FULL_READ_APPROVED ? { privateForRami: Boolean(inq.privateForRami), scope: inq.scope || 'business' } : {}),
       status: inq.status || 'open',
       timestamp: inq.timestamp || ''
     }));
@@ -9946,7 +10049,10 @@ function filterInquiriesForBridgeServer() {
 
 function filterTasksForBridgeServer() {
   return (Array.isArray(noaTasks) ? noaTasks : [])
-    .filter((t) => t.kind === 'work' && !isPersonalBridgeRecord([t.title, t.place, t.description].filter(Boolean).join(' '), ''))
+    .filter((t) => {
+      if (NOA_OWNER_FULL_READ_APPROVED) return true;
+      return t.kind === 'work' && !isPersonalBridgeRecord([t.title, t.place, t.description].filter(Boolean).join(' '), '');
+    })
     .map((t) => deepSanitizeForBridgeServer({
       id: t.id,
       status: t.status,
@@ -9982,7 +10088,7 @@ function verifyPrivacyCleanServer(payload) {
 function buildBridgeSnapshotServer() {
   ensureOrderMonitorsLoaded();
   const monitors = orderMonitorsStore
-    .filter((m) => !isPersonalBridgeRecord(m.rawRequestText || m.customerName || '', m.phoneKey || ''))
+    .filter((m) => NOA_OWNER_FULL_READ_APPROVED || !isPersonalBridgeRecord(m.rawRequestText || m.customerName || '', m.phoneKey || ''))
     .slice(0, 200)
     .map(sanitizeMonitorForBridgeServer);
   const exceptions = monitors.filter((m) =>
@@ -9995,6 +10101,7 @@ function buildBridgeSnapshotServer() {
   const payload = {
     ok: true,
     readOnly: true,
+    ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED,
     configVersion: LIVE_CONFIG.version,
     timestamp: new Date().toISOString(),
     whatsappConnected: Boolean(isNoaReady),
@@ -10011,16 +10118,17 @@ function buildBridgeSnapshotServer() {
       workTasks: tasks.length
     }
   };
-  return { ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) };
+  return { ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) };
 }
 
-app.get('/bridge/v1/health', (_req, res) => {
+app.get('/bridge/v1/health', (req, res) => {
   const snap = buildBridgeSnapshotServer();
   const groupStatus = buildGroupIntakeStatusSnapshot();
   const payload = {
     ok: true,
     service: 'noa-server-v2_secure_bridge',
     readOnly: true,
+    ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED,
     configVersion: snap.configVersion,
     whatsappConnected: snap.whatsappConnected,
     commandMode: snap.commandMode,
@@ -10033,70 +10141,84 @@ app.get('/bridge/v1/health', (_req, res) => {
     }),
     counts: snap.counts
   };
-  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) && snap.personalDataFiltered });
+  const filtered = NOA_OWNER_FULL_READ_APPROVED ? false : verifyPrivacyCleanServer(payload) && snap.personalDataFiltered;
+  logBridgeFullReadAuditServer(req.path, snap.counts.orderMonitors + snap.counts.openInquiries + snap.counts.workTasks);
+  res.json({ ...payload, personalDataFiltered: filtered });
 });
 
-app.get('/bridge/v1/group-intake-status', (_req, res) => {
-  const payload = { ok: true, readOnly: true, ...deepSanitizeForBridgeServer(buildGroupIntakeStatusSnapshot()) };
-  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+app.get('/bridge/v1/group-intake-status', (req, res) => {
+  const payload = { ok: true, readOnly: true, ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED, ...deepSanitizeForBridgeServer(buildGroupIntakeStatusSnapshot()) };
+  logBridgeFullReadAuditServer(req.path, 1);
+  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
 });
 
-app.get('/bridge/v1/snapshot', (_req, res) => {
-  res.json(buildBridgeSnapshotServer());
-});
-
-app.get('/bridge/v1/order-monitors', (_req, res) => {
+app.get('/bridge/v1/snapshot', (req, res) => {
   const snap = buildBridgeSnapshotServer();
-  const payload = { ok: true, readOnly: true, count: snap.orderMonitors.length, orderMonitors: snap.orderMonitors };
-  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+  logBridgeFullReadAuditServer(req.path, snap.orderMonitors.length + snap.inquiries.length + snap.tasks.length);
+  res.json(snap);
 });
 
-app.get('/bridge/v1/exceptions', (_req, res) => {
+app.get('/bridge/v1/order-monitors', (req, res) => {
+  const snap = buildBridgeSnapshotServer();
+  const payload = { ok: true, readOnly: true, ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED, count: snap.orderMonitors.length, orderMonitors: snap.orderMonitors };
+  logBridgeFullReadAuditServer(req.path, snap.orderMonitors.length);
+  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
+});
+
+app.get('/bridge/v1/exceptions', (req, res) => {
   const snap = buildBridgeSnapshotServer();
   const intakeExceptions = deepSanitizeForBridgeServer(groupIntakeState.exceptions.slice(0, 100));
+  const openInquiries = snap.inquiries.filter((i) => i.status !== 'closed');
   const payload = {
     ok: true,
     readOnly: true,
+    ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED,
     count: snap.exceptions.length,
     intakeExceptionsCount: intakeExceptions.length,
     exceptions: snap.exceptions,
     intakeExceptions,
-    openBusinessInquiries: snap.inquiries.filter((i) => i.status !== 'closed')
+    openBusinessInquiries: openInquiries
   };
-  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+  logBridgeFullReadAuditServer(req.path, snap.exceptions.length + intakeExceptions.length + openInquiries.length);
+  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
 });
 
-app.get('/bridge/v1/inquiries', (_req, res) => {
+app.get('/bridge/v1/inquiries', (req, res) => {
   const inquiries = filterInquiriesForBridgeServer();
-  const payload = { ok: true, readOnly: true, count: inquiries.length, inquiries };
-  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+  const payload = { ok: true, readOnly: true, ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED, count: inquiries.length, inquiries };
+  logBridgeFullReadAuditServer(req.path, inquiries.length);
+  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
 });
 
-app.get('/bridge/v1/tasks', (_req, res) => {
+app.get('/bridge/v1/tasks', (req, res) => {
   const tasks = filterTasksForBridgeServer();
-  const payload = { ok: true, readOnly: true, count: tasks.length, tasks };
-  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+  const payload = { ok: true, readOnly: true, ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED, count: tasks.length, tasks };
+  logBridgeFullReadAuditServer(req.path, tasks.length);
+  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
 });
 
-app.get('/bridge/v1/catalog', async (_req, res) => {
+app.get('/bridge/v1/catalog', async (req, res) => {
   const rows = await fetchLogisticsCatalogRows('').catch(() => []);
   const catalog = deepSanitizeForBridgeServer(Array.isArray(rows) ? rows.slice(0, 300) : []);
-  const payload = { ok: true, readOnly: true, count: catalog.length, catalog };
-  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+  const payload = { ok: true, readOnly: true, ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED, count: catalog.length, catalog };
+  logBridgeFullReadAuditServer(req.path, catalog.length);
+  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
 });
 
-app.get('/bridge/v1/daily-report', (_req, res) => {
+app.get('/bridge/v1/daily-report', (req, res) => {
   const snap = buildBridgeSnapshotServer();
   const payload = {
     ok: true,
     readOnly: true,
+    ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED,
     date: nowIL().date,
     configVersion: snap.configVersion,
     whatsappConnected: snap.whatsappConnected,
     summary: snap.counts,
     orderGroups: deepSanitizeForBridgeServer(WATCHED_ORDER_GROUPS_SERVER)
   };
-  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+  logBridgeFullReadAuditServer(req.path, snap.counts.orderMonitors + snap.counts.openInquiries);
+  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
 });
 
 app.get('/bridge/v1/business-events', (req, res) => {
@@ -10139,13 +10261,15 @@ app.get('/bridge/v1/business-events', (req, res) => {
   const payload = {
     ok: true,
     readOnly: true,
+    ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED,
     events: slice,
     count: slice.length,
     hasMore: events.length > limit,
     nextCursor,
     serverTime: new Date().toISOString()
   };
-  res.json({ ...payload, personalDataFiltered: verifyPrivacyCleanServer(payload) });
+  logBridgeFullReadAuditServer(req.path, slice.length);
+  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
 });
 
 // ==============================================================================

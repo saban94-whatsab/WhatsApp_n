@@ -24,9 +24,9 @@ function isAllowedOrigin(origin: string, config: ServerConfig): boolean {
 export function createCorsMiddleware(config: ServerConfig) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const reqPath = String(req.path || '');
-    if (reqPath.startsWith('/control/v1')) {
+    if (reqPath.startsWith('/control/v1') || reqPath.startsWith('/bridge/v1')) {
       if (req.method === 'OPTIONS') {
-        res.status(403).json({ ok: false, error: 'cors_disabled_for_control_route' });
+        res.status(403).json({ ok: false, error: 'cors_disabled_for_private_route' });
         return;
       }
       next();

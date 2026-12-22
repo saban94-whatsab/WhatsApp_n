@@ -428,6 +428,7 @@ export interface ServerConfig {
   serverSecret: string;
   bridgeReadOnlyToken: string;
   controlWriteToken: string;
+  ownerFullReadApproved: boolean;
   allowUnauthLoopbackDev: boolean;
   allowedOrigins: string[];
   ownerPhone: string;

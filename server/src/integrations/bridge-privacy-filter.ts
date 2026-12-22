@@ -85,7 +85,11 @@ export function deepSanitizeForBridge(value: unknown): unknown {
   return out;
 }
 
-export function sanitizeMonitorForBridge(rec: OrderMonitorRecord): Record<string, unknown> {
+export function sanitizeMonitorForBridge(
+  rec: OrderMonitorRecord,
+  options: { includePersonal?: boolean } = {},
+): Record<string, unknown> {
+  const includePersonal = options.includePersonal === true;
   const safeObj = {
     id: rec.id,
     status: rec.status,
@@ -119,7 +123,7 @@ export function sanitizeMonitorForBridge(rec: OrderMonitorRecord): Record<string
     suspiciousUnitLines: Boolean(rec.suspiciousUnitLines),
     linkedTaskId: rec.linkedTaskId,
     isTest: Boolean(rec.isTest),
-    rawRequestText: redactTextForBridge(rec.rawRequestText),
+    rawRequestText: includePersonal ? String(rec.rawRequestText || '') : redactTextForBridge(rec.rawRequestText),
     normalizedLines: rec.normalizedLines,
     unrecognizedItems: rec.unrecognizedItems,
     depositsSummary: rec.depositsSummary,
@@ -127,7 +131,7 @@ export function sanitizeMonitorForBridge(rec: OrderMonitorRecord): Record<string
     unloadingType: rec.unloadingType,
     requestedTime: rec.requestedTime,
     comaxOrderNumber: rec.comaxOrderNumber,
-    inquiryNote: redactTextForBridge(rec.inquiryNote),
+    inquiryNote: includePersonal ? String(rec.inquiryNote || '') : redactTextForBridge(rec.inquiryNote),
     orderAction: rec.orderAction,
     needsApproval: rec.needsApproval,
     approvalReason: rec.approvalReason,
@@ -141,9 +145,12 @@ export function sanitizeMonitorForBridge(rec: OrderMonitorRecord): Record<string
 export function filterAndSanitizeInquiries(
   inquiries: InquiryRecord[],
   contactsByKey: Map<string, ContactMemoryDocument>,
+  options: { includePersonal?: boolean } = {},
 ): Array<Record<string, unknown>> {
+  const includePersonal = options.includePersonal === true;
   return inquiries
     .filter((inq) => {
+      if (includePersonal) return true;
       if (inq.privateForRami) return false;
       if (isPersonalContactIdentifier(inq.phoneKey, contactsByKey)) return false;
       if (containsPersonalSummary(inq.summary) || containsPersonalSummary(inq.reason) || containsPersonalSummary(inq.displayName)) {
@@ -158,6 +165,7 @@ export function filterAndSanitizeInquiries(
         displayName: inq.displayName,
         reason: inq.reason,
         summary: inq.summary,
+        ...(includePersonal ? { privateForRami: Boolean(inq.privateForRami) } : {}),
         status: inq.status,
         sourceGroupId: inq.sourceGroupId,
         sourceGroupName: inq.sourceGroupName,
@@ -182,9 +190,14 @@ export function filterAndSanitizeInquiries(
     );
 }
 
-export function filterAndSanitizeTasks(tasks: NoaTask[]): Array<Record<string, unknown>> {
+export function filterAndSanitizeTasks(
+  tasks: NoaTask[],
+  options: { includePersonal?: boolean } = {},
+): Array<Record<string, unknown>> {
+  const includePersonal = options.includePersonal === true;
   return tasks
     .filter((t) => {
+      if (includePersonal) return true;
       if (t.kind !== 'work') return false;
       if (containsPersonalSummary(t.title) || containsPersonalSummary(t.place) || containsPersonalSummary(t.description || '')) return false;
       return true;
@@ -217,9 +230,12 @@ export function filterAndSanitizeTasks(tasks: NoaTask[]): Array<Record<string, u
 export function filterAndSanitizeMessages(
   messages: ChatMessageRecord[],
   contactsByKey: Map<string, ContactMemoryDocument>,
+  options: { includePersonal?: boolean } = {},
 ): Array<Record<string, unknown>> {
+  const includePersonal = options.includePersonal === true;
   return messages
     .filter((m) => {
+      if (includePersonal) return true;
       // Drop personal/family conversations entirely
       if (isPersonalContactIdentifier(m.phoneKey, contactsByKey)) return false;
       if (isPersonalContactIdentifier(m.chatId, contactsByKey)) return false;

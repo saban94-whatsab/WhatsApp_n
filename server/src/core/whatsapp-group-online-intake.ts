@@ -38,6 +38,7 @@ import {
   maskPhoneForAudit,
   WATCHED_ORDER_GROUPS_SERVER,
 } from './control-policy.ts';
+import { normalizeHebrewServer } from './hebrew-normalize.ts';
 
 const IGNORED_WA_MSG_TYPES = new Set([
   'e2e_notification',
@@ -1106,30 +1107,94 @@ export class WhatsappGroupOnlineIntake {
         quotedText: msg.quotedText || '',
       });
 
-      // Stage 2: Normalize products against existing logistics dictionary & catalog
-      const normalized = this.normalizer.normalize({
-        text: [bodyStr, locSummary ? `כתובת: ${locSummary}` : ''].filter(Boolean).join('\n'),
-        senderPhone: msg.senderPhone || extractPhoneFromText(bodyStr) || '',
-        senderName: customer.customerMatchStatus === 'matched' ? customer.customerName : senderName,
-        sourceGroupId,
-        mediaType: msg.hasMedia && !bodyStr ? msg.mediaType || msg.type || 'image' : undefined,
-        address: locSummary || undefined,
-      });
+      // Stage 2: Normalize text safely & normalize products against existing logistics dictionary & catalog
+      let normalizationFailed = false;
+      let normalizationError = '';
+      let safeNormText = bodyStr;
+      try {
+        safeNormText = normalizeHebrewServer(bodyStr);
+      } catch (normErr) {
+        normalizationFailed = true;
+        normalizationError = normErr instanceof Error ? normErr.message : String(normErr);
+        safeNormText = typeof bodyStr === 'string' ? bodyStr : '';
+      }
+
+      const rawCombinedForNormalizer = [
+        bodyStr,
+        locSummary ? `כתובת: ${locSummary}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      let normalized: ReturnType<OrderNormalizer['normalize']>;
+      try {
+        normalized = this.normalizer.normalize({
+          text: rawCombinedForNormalizer,
+          senderPhone: msg.senderPhone || extractPhoneFromText(safeNormText) || '',
+          senderName: customer.customerMatchStatus === 'matched' ? customer.customerName : senderName,
+          sourceGroupId,
+          mediaType: msg.hasMedia && !bodyStr ? msg.mediaType || msg.type || 'image' : undefined,
+          address: locSummary || undefined,
+        });
+      } catch (normErr) {
+        normalizationFailed = true;
+        normalizationError = normErr instanceof Error ? normErr.message : String(normErr);
+        normalized = {
+          kind: 'order',
+          senderPhone: msg.senderPhone || extractPhoneFromText(safeNormText) || '',
+          customerNo: customer.customerNo || '',
+          customerName: customer.customerMatchStatus === 'matched' ? customer.customerName : senderName,
+          lines: [],
+          unrecognizedItems: [],
+          depositsSummary: '',
+          transportSummary: '',
+          address: locSummary || '',
+          unloadingType: '',
+          requestedTime: '',
+          orderAction: 'new_order',
+          hasManualReview: true,
+          needsApproval: true,
+          approvalReason: `כשל בנרמול הודעה: ${normalizationError.slice(0, 180)}`,
+          operationalNotes: [],
+          isDepositOnly: false,
+          duplicateSkuLines: false,
+          suspiciousUnitLines: false,
+          formattedMessage: bodyStr,
+        } as unknown as ReturnType<OrderNormalizer['normalize']>;
+      }
+
+      if (normalizationFailed) {
+        this.pushException({
+          kind: 'manual_review',
+          sourceGroupId,
+          sourceGroupName,
+          waMessageId,
+          reason: `כשל בנרמול הודעה — נוצרה רשומת MANUAL_REVIEW עם הטקסט המקורי: ${normalizationError.slice(0, 180)}`,
+          isTest,
+        });
+      }
 
       // Stage 3: Classify intake type (including internal_note & deposit-only guard)
-      const classified = this.classifyMessage({
-        groupId: sourceGroupId,
-        bodyStr,
-        hasMedia: Boolean(msg.hasMedia),
-        hasLoc: Boolean(locSummary),
-        normalizedKind: normalized.kind,
-        normalizedLines: normalized.lines,
-        hasManualReview: Boolean(normalized.hasManualReview),
-        operationalNotes: normalized.operationalNotes || [],
-        isDepositOnly: Boolean(normalized.isDepositOnly),
-        isInternalGroup: customer.isInternalGroup,
-        customerMatchStatus: customer.customerMatchStatus,
-      });
+      const classified = normalizationFailed
+        ? {
+            intakeType: 'order' as GroupIntakeType,
+            reason: 'כשל בנרמול הודעה — נשמר הטקסט המקורי לבדיקה ידנית',
+            isInternalRecord: false,
+            isCommercialHandoff: false,
+          }
+        : this.classifyMessage({
+            groupId: sourceGroupId,
+            bodyStr,
+            hasMedia: Boolean(msg.hasMedia),
+            hasLoc: Boolean(locSummary),
+            normalizedKind: normalized.kind,
+            normalizedLines: normalized.lines,
+            hasManualReview: Boolean(normalized.hasManualReview),
+            operationalNotes: normalized.operationalNotes || [],
+            isDepositOnly: Boolean(normalized.isDepositOnly),
+            isInternalGroup: customer.isInternalGroup,
+            customerMatchStatus: customer.customerMatchStatus,
+          });
 
       // Stage 4: Detect content duplicate, superset update, and ascending-qty split
       const dupCheck = this.detectDuplicateUpdateOrSplit({
@@ -1208,6 +1273,12 @@ export class WhatsappGroupOnlineIntake {
         !gate.allowed
       ) {
         intakeStatus = 'MANUAL_REVIEW';
+      }
+      if (normalizationFailed) {
+        intakeStatus = 'MANUAL_REVIEW';
+        if (!missingFields.includes('כשל בנרמול הודעה — נדרשת בדיקה ידנית')) {
+          missingFields.push('כשל בנרמול הודעה — נדרשת בדיקה ידנית');
+        }
       }
 
       const fullRawText = bodyStr || (msg.hasMedia ? `[מדיה: ${msg.mediaType || msg.type || 'file'}]` : locSummary);

@@ -271,6 +271,7 @@ export function loadServerConfig(overrides: Partial<ServerConfig> = {}): ServerC
     serverSecret: normalizeEnvValue(process.env.NOA_SERVER_SECRET),
     bridgeReadOnlyToken: normalizeEnvValue(process.env.MUSE_BRIDGE_TOKEN),
     controlWriteToken: normalizeEnvValue(process.env.NOA_CONTROL_WRITE_TOKEN),
+    ownerFullReadApproved: normalizeEnvValue(process.env.NOA_OWNER_FULL_READ_APPROVED) === 'true',
     allowUnauthLoopbackDev: !isProd && process.env.NOA_REQUIRE_AUTH !== 'true',
     allowedOrigins: Array.from(defaultOrigins),
     ownerPhone: onlyDigits(process.env.OWNER_PHONE),
