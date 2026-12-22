@@ -317,7 +317,14 @@ export async function runWhatsappGroupIntakeTests(): Promise<void> {
     );
     const mgmtMon = mgmtRes.body.monitor as Record<string, unknown> | null;
     const mgmtInq = mgmtRes.body.inquiry as Record<string, unknown> | null;
-    assert.equal((mgmtMon?.customerMatchStatus || mgmtInq?.customerMatchStatus), 'management');
+    assert.equal(mgmtMon ?? null, null, 'Management message must NOT create order monitor');
+    assert.equal(mgmtInq ?? null, null, 'Management message must NOT create customer inquiry');
+    assert.ok(
+      booted.engine.groupIntake
+        .getSilentOperationalLog()
+        .some((e) => e.waMessageId === 'wa.grp.mgmt.004' && e.senderRole === 'management'),
+      'Management message must be written to silent operational log only',
+    );
 
     const julieRes = await jsonReq(
       baseUrl,
@@ -534,7 +541,7 @@ export async function runWhatsappGroupIntakeTests(): Promise<void> {
       body: JSON.stringify({
         waMessageId: 'wa.fix.textmatch.01',
         chatId: internalGroupId,
-        senderName: 'ורד אידלסון',
+        senderName: 'נתנאל',
         body: 'לקוח קומקס 71001\n4 שקים מלט אפור\nכתובת: ז׳בוטינסקי 1',
       }),
     }, TEST_SECRET);
@@ -548,7 +555,7 @@ export async function runWhatsappGroupIntakeTests(): Promise<void> {
       body: JSON.stringify({
         waMessageId: 'wa.fix.quotedmatch.01',
         chatId: internalGroupId,
-        senderName: 'ורד אידלסון',
+        senderName: 'נתנאל',
         quotedText: 'הזמנה עבור 0504445566 בטא תשתיות',
         body: '3 שקים מלט אפור\nכתובת: ויצמן 5 הוד השרון',
       }),

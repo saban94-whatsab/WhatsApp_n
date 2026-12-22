@@ -230,6 +230,7 @@ export class OrderMonitorStore {
       ...(input.sourceChannel ? { sourceChannel: input.sourceChannel } : {}),
       ...(lookupWaId ? { waMessageId: lookupWaId, sourceMessageId: lookupWaId } : {}),
       ...(input.senderName ? { senderName: input.senderName } : {}),
+      ...(input.senderRole ? { senderRole: input.senderRole } : {}),
       ...(input.receivedAt ? { receivedAt: input.receivedAt } : {}),
       ...(input.intakeType ? { intakeType: input.intakeType } : {}),
       ...(input.intakeStatus ? { intakeStatus: input.intakeStatus } : {}),
@@ -244,6 +245,12 @@ export class OrderMonitorStore {
       isDepositOnly: Boolean(input.isDepositOnly),
       duplicateSkuLines: Boolean(input.duplicateSkuLines),
       suspiciousUnitLines: Boolean(input.suspiciousUnitLines),
+      ...(input.forwardedByStaff ? { forwardedByStaff: true } : {}),
+      ...(input.isNewContact ? { isNewContact: true } : {}),
+      ...(input.newContactReason ? { newContactReason: input.newContactReason } : {}),
+      ...(input.handledByOwnerAt ? { handledByOwnerAt: input.handledByOwnerAt } : {}),
+      ...(input.handledByOwnerNote ? { handledByOwnerNote: input.handledByOwnerNote } : {}),
+      ...(input.alertCard ? { alertCard: input.alertCard } : {}),
       ...(input.linkedTaskId ? { linkedTaskId: input.linkedTaskId } : {}),
       ...(input.isTest !== undefined ? { isTest: Boolean(input.isTest) } : {}),
       rawRequestText: input.rawRequestText,
@@ -405,6 +412,7 @@ export class OrderMonitorStore {
     sourceChannel?: InquiryRecord['sourceChannel'];
     waMessageId?: string;
     senderName?: string;
+    senderRole?: InquiryRecord['senderRole'];
     intakeType?: InquiryRecord['intakeType'];
     intakeStatus?: InquiryRecord['intakeStatus'];
     customerMatchStatus?: InquiryRecord['customerMatchStatus'];
@@ -414,6 +422,13 @@ export class OrderMonitorStore {
     operationalNotes?: string[];
     isInternalRecord?: boolean;
     isDepositOnly?: boolean;
+    forwardedByStaff?: boolean;
+    isNewContact?: boolean;
+    newContactReason?: string;
+    contactPhoneMasked?: string;
+    handledByOwnerAt?: string;
+    handledByOwnerNote?: string;
+    alertCard?: string;
     linkedTaskId?: string;
     isTest?: boolean;
     chatId?: string;
@@ -438,6 +453,7 @@ export class OrderMonitorStore {
       ...(input.sourceChannel ? { sourceChannel: input.sourceChannel } : {}),
       ...(input.waMessageId ? { waMessageId: input.waMessageId } : {}),
       ...(input.senderName ? { senderName: input.senderName } : {}),
+      ...(input.senderRole ? { senderRole: input.senderRole } : {}),
       ...(input.intakeType ? { intakeType: input.intakeType } : {}),
       ...(input.intakeStatus ? { intakeStatus: input.intakeStatus } : {}),
       customerMatchStatus: input.customerMatchStatus || 'unmatched',
@@ -447,6 +463,13 @@ export class OrderMonitorStore {
       operationalNotes: input.operationalNotes || [],
       isInternalRecord: Boolean(input.isInternalRecord),
       isDepositOnly: Boolean(input.isDepositOnly),
+      ...(input.forwardedByStaff ? { forwardedByStaff: true } : {}),
+      ...(input.isNewContact ? { isNewContact: true } : {}),
+      ...(input.newContactReason ? { newContactReason: input.newContactReason } : {}),
+      ...(input.contactPhoneMasked ? { contactPhoneMasked: input.contactPhoneMasked } : {}),
+      ...(input.handledByOwnerAt ? { handledByOwnerAt: input.handledByOwnerAt } : {}),
+      ...(input.handledByOwnerNote ? { handledByOwnerNote: input.handledByOwnerNote } : {}),
+      ...(input.alertCard ? { alertCard: input.alertCard } : {}),
       ...(input.linkedTaskId ? { linkedTaskId: input.linkedTaskId } : {}),
       ...(input.isTest !== undefined ? { isTest: Boolean(input.isTest) } : {}),
       ...(input.allowApprovedReplyTest ? { allowApprovedReplyTest: true } : {}),
@@ -522,6 +545,63 @@ export class OrderMonitorStore {
       this.broadcast('inquiries_resolved', { ids: matched.map((m) => m.id), status: nextStatus });
     }
     return matched;
+  }
+
+  /**
+   * Marks open customer inquiries and order monitors inside the specified group
+   * as handled by Rami in-group with a timestamp — WITHOUT deleting any record.
+   */
+  async markGroupInquiriesHandledByOwner(
+    sourceGroupId: string,
+    note = 'טופל על ידי ראמי בקבוצה',
+    timestampIso = new Date().toISOString(),
+  ): Promise<{ updatedInquiries: InquiryRecord[]; updatedMonitors: OrderMonitorRecord[] }> {
+    await this.init();
+    const gid = String(sourceGroupId || '').trim();
+    const updatedInquiries: InquiryRecord[] = [];
+    const updatedMonitors: OrderMonitorRecord[] = [];
+    if (!gid) return { updatedInquiries, updatedMonitors };
+
+    for (const inq of this.inquiries) {
+      if (inq.sourceGroupId !== gid) continue;
+      if (inq.status !== 'open') continue;
+      if (inq.isInternalRecord || inq.intakeType === 'delivery_share' || inq.intakeType === 'internal_note') continue;
+      if (inq.senderRole === 'owner' || inq.senderRole === 'management' || inq.senderRole === 'driver') continue;
+      inq.handledByOwnerAt = timestampIso;
+      inq.handledByOwnerNote = note;
+      inq.resolutionNote = note;
+      inq.resolvedAt = timestampIso;
+      inq.status = 'resolved';
+      updatedInquiries.push(inq);
+    }
+
+    for (const mon of this.monitors) {
+      if (mon.sourceGroupId !== gid) continue;
+      if (mon.resolved || mon.status === 'comax_recorded' || mon.status === 'closed') continue;
+      if (mon.isInternalRecord || mon.intakeType === 'delivery_share' || mon.intakeType === 'internal_note') continue;
+      if (mon.senderRole === 'owner' || mon.senderRole === 'management' || mon.senderRole === 'driver') continue;
+      mon.handledByOwnerAt = timestampIso;
+      mon.handledByOwnerNote = note;
+      mon.inquiryNote = note;
+      mon.updatedAt = timestampIso;
+      updatedMonitors.push(mon);
+    }
+
+    if (updatedInquiries.length > 0 || updatedMonitors.length > 0) {
+      await this.flush();
+      if (updatedInquiries.length > 0) {
+        this.broadcast('inquiries_resolved', {
+          ids: updatedInquiries.map((m) => m.id),
+          status: 'resolved',
+          note,
+        });
+      }
+      for (const mon of updatedMonitors) {
+        this.broadcast('order_monitor', mon);
+      }
+    }
+
+    return { updatedInquiries, updatedMonitors };
   }
 
   buildChatSummariesAndRecent(limit = 80): {

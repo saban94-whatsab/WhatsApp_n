@@ -14,6 +14,7 @@ import type {
   MatchSource,
   NormalizedOrderLine,
   OrderMonitorRecord,
+  SenderIdentityEntry,
 } from '../types/index.ts';
 import { readJsonFile, resolveSafePath, writeJsonAtomic } from '../memory/json-atomic.ts';
 import {
@@ -39,6 +40,12 @@ import {
   WATCHED_ORDER_GROUPS_SERVER,
 } from './control-policy.ts';
 import { normalizeHebrewServer } from './hebrew-normalize.ts';
+import {
+  buildShortAlertCard,
+  maskSenderPhone,
+  resolveSenderIdentity,
+  staffMessageContainsCustomerOrder,
+} from './sender-identity.ts';
 
 const IGNORED_WA_MSG_TYPES = new Set([
   'e2e_notification',
@@ -192,6 +199,18 @@ export class WhatsappGroupOnlineIntake {
   private readonly normalizer: OrderNormalizer;
   private readonly bridge: WhatsappBridgeAdapter;
   private readonly concurrency: number;
+  private readonly senderIdentities?: SenderIdentityEntry[];
+  private readonly silentOperationalLog: Array<{
+    ts: string;
+    waMessageId: string;
+    sourceGroupId: string;
+    sourceGroupName: string;
+    senderRole: string;
+    senderName: string;
+    text: string;
+    markedInquiriesCount: number;
+    markedMonitorsCount: number;
+  }> = [];
 
   private dedup = new Map<string, GroupIntakeDedupEntry>();
   private groupMeta = new Map<
@@ -232,6 +251,7 @@ export class WhatsappGroupOnlineIntake {
     normalizer: OrderNormalizer;
     bridge: WhatsappBridgeAdapter;
     concurrency?: number;
+    senderIdentities?: SenderIdentityEntry[];
   }) {
     this.filePath = resolveSafePath(options.dataDir, 'whatsapp-group-intake-state.json');
     this.contacts = options.contacts;
@@ -241,6 +261,11 @@ export class WhatsappGroupOnlineIntake {
     this.normalizer = options.normalizer;
     this.bridge = options.bridge;
     this.concurrency = Math.max(1, Math.min(8, options.concurrency ?? DEFAULT_CONCURRENCY));
+    this.senderIdentities = options.senderIdentities;
+  }
+
+  getSilentOperationalLog() {
+    return [...this.silentOperationalLog];
   }
 
   async init(): Promise<void> {
@@ -1097,6 +1122,126 @@ export class WhatsappGroupOnlineIntake {
     const gMeta = this.getOrCreateGroupMeta(sourceGroupId);
 
     try {
+      // Stage 0: Resolve sender identity BEFORE classification or creating any inquiry/monitor
+      const preIdentity = resolveSenderIdentity({
+        authorRaw,
+        senderPhone: msg.senderPhone || '',
+        senderName,
+        groupId: sourceGroupId,
+        configIdentities: this.senderIdentities,
+      });
+
+      // Rule 1: Owner / Management — silent operational log ONLY, NEVER create inquiry/monitor/card/approval alert!
+      // If the group has an open customer inquiry/monitor, mark it "טופל על ידי ראמי בקבוצה" with timestamp (WITHOUT deleting).
+      if (preIdentity.role === 'owner' || preIdentity.role === 'management') {
+        const ownerNote = 'טופל על ידי ראמי בקבוצה';
+        const handled = await this.monitors.markGroupInquiriesHandledByOwner(
+          sourceGroupId,
+          ownerNote,
+          receivedAtIso,
+        );
+        const silentEntry = {
+          ts: receivedAtIso,
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          senderRole: preIdentity.role,
+          senderName: preIdentity.displayName,
+          text: redactTextForBridge(bodyStr).slice(0, 500),
+          markedInquiriesCount: handled.updatedInquiries.length,
+          markedMonitorsCount: handled.updatedMonitors.length,
+        };
+        this.silentOperationalLog.push(silentEntry);
+        if (this.silentOperationalLog.length > 300) {
+          this.silentOperationalLog.shift();
+        }
+        process.stdout.write(
+          `${JSON.stringify({ event: 'group_sender_silent_log', ...silentEntry })}\n`,
+        );
+        this.recordDedup({
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          intakeId: '',
+          intakeType: 'internal_note',
+          status: 'SKIPPED_DUPLICATE',
+          firstSeenAt: this.dedup.get(waMessageId)?.firstSeenAt || nowIso,
+          lastSeenAt: nowIso,
+          processingState: 'skipped',
+          skipReason: `internal_role_${preIdentity.role}`,
+          isTest,
+        });
+        gMeta.lastCheckedAt = nowIso;
+        gMeta.lastError = null;
+        await this.flush();
+        emitIntakeLog({
+          event: 'whatsapp_group_intake',
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          action: 'skipped',
+          intakeType: 'internal_note',
+          status: 'SKIPPED_DUPLICATE',
+          reason: `silent_log_${preIdentity.role}`,
+          durationMs: Date.now() - startMs,
+        });
+        return;
+      }
+
+      // Rule 2: Driver — operational event only (delivery_share), NO order, NO assigned items, NO customer card!
+      if (preIdentity.role === 'driver') {
+        const driverText = bodyStr || (msg.hasMedia ? `[מדיה נהג: ${msg.mediaType || msg.type || 'image'}]` : locSummary);
+        const driverInquiry = await this.monitors.createInquiry({
+          phoneKey: `drv_${preIdentity.displayName.replace(/\s+/g, '_')}`,
+          displayName: preIdentity.displayName,
+          reason: 'delivery_share',
+          summary: redactTextForBridge(driverText).slice(0, 1400),
+          privateForRami: false,
+          sourceGroupId,
+          sourceGroupName,
+          sourceChannel: 'whatsapp_group',
+          waMessageId,
+          senderName: preIdentity.displayName,
+          senderRole: 'driver',
+          intakeType: 'delivery_share',
+          intakeStatus: 'MANUAL_REVIEW',
+          customerMatchStatus: 'unmatched',
+          matchSource: 'none',
+          missingFields: [],
+          operationalNotes: ['אירוע נהג תפעולי בלבד (לא הזמנת לקוח)'],
+          isInternalRecord: true,
+          isDepositOnly: false,
+          isTest,
+        });
+        this.recordDedup({
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          intakeId: driverInquiry.id,
+          intakeType: 'delivery_share',
+          status: 'MANUAL_REVIEW',
+          firstSeenAt: this.dedup.get(waMessageId)?.firstSeenAt || nowIso,
+          lastSeenAt: nowIso,
+          processingState: 'processed',
+          isTest,
+        });
+        gMeta.lastSuccessfulIntakeAt = nowIso;
+        gMeta.lastError = null;
+        await this.flush();
+        emitIntakeLog({
+          event: 'whatsapp_group_intake',
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          action: 'processed',
+          intakeType: 'delivery_share',
+          status: 'MANUAL_REVIEW',
+          reason: 'driver_operational_event',
+          durationMs: Date.now() - startMs,
+        });
+        return;
+      }
+
       // Stage 1: Strict customer attribution ONLY from current message (sender / text / quotedText)
       const customer = this.resolveCustomer({
         sourceGroupId,
@@ -1106,6 +1251,21 @@ export class WhatsappGroupOnlineIntake {
         text: bodyStr,
         quotedText: msg.quotedText || '',
       });
+
+      const resolvedIdentity =
+        preIdentity.role === 'staff'
+          ? preIdentity
+          : resolveSenderIdentity({
+              authorRaw,
+              senderPhone: msg.senderPhone || '',
+              senderName: customer.customerMatchStatus === 'matched' ? (customer.customerName || senderName) : senderName,
+              groupId: sourceGroupId,
+              isMatchedCustomer: customer.customerMatchStatus === 'matched',
+              configIdentities: this.senderIdentities,
+            });
+      const isNewContact = resolvedIdentity.role === 'new_contact';
+      const isStaffRole = resolvedIdentity.role === 'staff';
+      const maskedPhone = resolvedIdentity.maskedPhone || maskSenderPhone(msg.senderPhone || extractPhoneFromText(bodyStr) || authorRaw);
 
       // Stage 2: Normalize text safely & normalize products against existing logistics dictionary & catalog
       let normalizationFailed = false;
@@ -1174,6 +1334,66 @@ export class WhatsappGroupOnlineIntake {
         });
       }
 
+      // Rule 3: Staff — internal operational message UNLESS explicitly contains an order on behalf of a customer
+      const hasProductLines = normalized.lines.some((l) => l.status === 'OK' || Boolean(l.qty && l.raw_match));
+      const staffForwardedOrder = isStaffRole && staffMessageContainsCustomerOrder({
+        text: bodyStr,
+        hasProductItems: hasProductLines,
+        hasExplicitCustomerHint: this.hasExplicitCustomerHint(bodyStr) || customer.customerMatchStatus === 'matched',
+      });
+
+      if (isStaffRole && !staffForwardedOrder) {
+        const staffNote = await this.monitors.createInquiry({
+          phoneKey: `staff_${resolvedIdentity.displayName.replace(/\s+/g, '_')}`,
+          displayName: resolvedIdentity.displayName,
+          reason: 'internal_note',
+          summary: redactTextForBridge(bodyStr || '[הודעת צוות]').slice(0, 1400),
+          privateForRami: false,
+          sourceGroupId,
+          sourceGroupName,
+          sourceChannel: 'whatsapp_group',
+          waMessageId,
+          senderName: resolvedIdentity.displayName,
+          senderRole: 'staff',
+          intakeType: 'internal_note',
+          intakeStatus: 'MANUAL_REVIEW',
+          customerMatchStatus: 'unmatched',
+          matchSource: 'none',
+          missingFields: [],
+          operationalNotes: ['הודעה תפעולית פנימית של צוות'],
+          isInternalRecord: true,
+          isDepositOnly: false,
+          isTest,
+        });
+        this.recordDedup({
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          intakeId: staffNote.id,
+          intakeType: 'internal_note',
+          status: 'MANUAL_REVIEW',
+          firstSeenAt: this.dedup.get(waMessageId)?.firstSeenAt || nowIso,
+          lastSeenAt: nowIso,
+          processingState: 'processed',
+          isTest,
+        });
+        gMeta.lastSuccessfulIntakeAt = nowIso;
+        gMeta.lastError = null;
+        await this.flush();
+        emitIntakeLog({
+          event: 'whatsapp_group_intake',
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          action: 'processed',
+          intakeType: 'internal_note',
+          status: 'MANUAL_REVIEW',
+          reason: 'staff_internal_message',
+          durationMs: Date.now() - startMs,
+        });
+        return;
+      }
+
       // Stage 3: Classify intake type (including internal_note & deposit-only guard)
       const classified = normalizationFailed
         ? {
@@ -1182,19 +1402,26 @@ export class WhatsappGroupOnlineIntake {
             isInternalRecord: false,
             isCommercialHandoff: false,
           }
-        : this.classifyMessage({
-            groupId: sourceGroupId,
-            bodyStr,
-            hasMedia: Boolean(msg.hasMedia),
-            hasLoc: Boolean(locSummary),
-            normalizedKind: normalized.kind,
-            normalizedLines: normalized.lines,
-            hasManualReview: Boolean(normalized.hasManualReview),
-            operationalNotes: normalized.operationalNotes || [],
-            isDepositOnly: Boolean(normalized.isDepositOnly),
-            isInternalGroup: customer.isInternalGroup,
-            customerMatchStatus: customer.customerMatchStatus,
-          });
+        : staffForwardedOrder
+          ? {
+              intakeType: 'order' as GroupIntakeType,
+              reason: 'הועבר על ידי צוות',
+              isInternalRecord: false,
+              isCommercialHandoff: false,
+            }
+          : this.classifyMessage({
+              groupId: sourceGroupId,
+              bodyStr,
+              hasMedia: Boolean(msg.hasMedia),
+              hasLoc: Boolean(locSummary),
+              normalizedKind: normalized.kind,
+              normalizedLines: normalized.lines,
+              hasManualReview: Boolean(normalized.hasManualReview),
+              operationalNotes: normalized.operationalNotes || [],
+              isDepositOnly: Boolean(normalized.isDepositOnly),
+              isInternalGroup: customer.isInternalGroup,
+              customerMatchStatus: customer.customerMatchStatus,
+            });
 
       // Stage 4: Detect content duplicate, superset update, and ascending-qty split
       const dupCheck = this.detectDuplicateUpdateOrSplit({
@@ -1208,7 +1435,12 @@ export class WhatsappGroupOnlineIntake {
 
       // Stage 5: Compute missing items & run strict approved_for_comax gate
       const missingItems: string[] = [];
-      if (customer.customerMatchStatus === 'unmatched' || customer.customerMatchStatus === 'not_found') {
+      if (staffForwardedOrder) {
+        missingItems.push('הועבר על ידי צוות');
+      }
+      if (isNewContact && customer.customerMatchStatus !== 'matched') {
+        missingItems.push('שיוך לקוח');
+      } else if (customer.customerMatchStatus === 'unmatched' || customer.customerMatchStatus === 'not_found') {
         missingItems.push('לקוח לא זוהה באופן ודאי מההודעה');
       }
       if (customer.customerMatchStatus === 'ambiguous') {
@@ -1262,7 +1494,9 @@ export class WhatsappGroupOnlineIntake {
       const missingFields = Array.from(new Set([...missingItems, ...gate.missingFields]));
 
       let intakeStatus: GroupIntakeProcessingStatus = 'READY_FOR_RAMI';
-      if (classified.isCommercialHandoff || customer.isManagement) {
+      if (staffForwardedOrder || isNewContact) {
+        intakeStatus = 'MANUAL_REVIEW';
+      } else if (classified.isCommercialHandoff || customer.isManagement) {
         intakeStatus = 'HANDOFF';
       } else if (
         classified.intakeType === 'exception' ||
@@ -1283,6 +1517,30 @@ export class WhatsappGroupOnlineIntake {
 
       const fullRawText = bodyStr || (msg.hasMedia ? `[מדיה: ${msg.mediaType || msg.type || 'file'}]` : locSummary);
       const safeCustomerPhone = msg.senderPhone || extractPhoneFromText(bodyStr) || authorRaw;
+      const newContactReason = isNewContact ? 'איש קשר חדש לא מזוהה במאגר הלקוחות' : undefined;
+      const operationalNotesFinal = staffForwardedOrder
+        ? Array.from(new Set([...(normalized.operationalNotes || []), 'הועבר על ידי צוות']))
+        : (normalized.operationalNotes || []);
+
+      const alertCard = buildShortAlertCard({
+        status: intakeStatus,
+        intakeType: isNewContact && classified.intakeType !== 'order' ? 'new_contact' : classified.intakeType,
+        senderRole: resolvedIdentity.role,
+        senderName: resolvedIdentity.role === 'staff' ? resolvedIdentity.displayName : (customer.customerName || senderName),
+        companyName: customer.companyName,
+        groupName: sourceGroupName,
+        timestamp: receivedDate,
+        lines: normalized.lines,
+        unrecognizedItems: normalized.unrecognizedItems,
+        rawText: fullRawText,
+        address: normalized.address,
+        missingItems: missingFields,
+        decisionHint: dupCheck.possibleDuplicateOf ? 'חשד כפילות' : undefined,
+        maskedPhone: isNewContact ? maskedPhone : undefined,
+        forwardedByStaff: staffForwardedOrder,
+        isNewContact,
+        newContactReason,
+      });
 
       // Stage 6: Persist OrderMonitor or Inquiry (NEVER swallow errors, NEVER auto-promote to approved_for_comax!)
       let intakeId = '';
@@ -1316,6 +1574,7 @@ export class WhatsappGroupOnlineIntake {
             waMessageId,
             sourceMessageId: waMessageId,
             senderName,
+            senderRole: resolvedIdentity.role,
             receivedAt: receivedAtIso,
             intakeType: 'order',
             intakeStatus,
@@ -1325,11 +1584,15 @@ export class WhatsappGroupOnlineIntake {
             possibleUpdateOf: dupCheck.possibleUpdateOf,
             splitSuspect: dupCheck.splitSuspect,
             splitSuspectOf: dupCheck.splitSuspectOf,
-            operationalNotes: normalized.operationalNotes || [],
+            operationalNotes: operationalNotesFinal,
             isInternalRecord: classified.isInternalRecord,
             isDepositOnly: Boolean(normalized.isDepositOnly),
             duplicateSkuLines: Boolean(normalized.duplicateSkuLines),
             suspiciousUnitLines: Boolean(normalized.suspiciousUnitLines),
+            forwardedByStaff: staffForwardedOrder,
+            isNewContact,
+            newContactReason,
+            alertCard,
             isTest,
             rawRequestText: fullRawText.slice(0, 4000),
             normalizedLines: normalized.lines,
@@ -1339,7 +1602,7 @@ export class WhatsappGroupOnlineIntake {
             unloadingType: normalized.unloadingType,
             requestedTime: normalized.requestedTime,
             orderAction: dupCheck.possibleUpdateOf ? 'append_update' : normalized.orderAction,
-            delegatedBy: normalized.delegatedBy,
+            delegatedBy: staffForwardedOrder ? resolvedIdentity.displayName : normalized.delegatedBy,
             accountNote: normalized.accountNote,
             needsApproval: intakeStatus !== 'READY_FOR_RAMI' || !gate.allowed,
             approvalReason: missingFields.join(' | ') || undefined,
@@ -1363,15 +1626,17 @@ export class WhatsappGroupOnlineIntake {
           phoneKey: safeCustomerPhone || `grp_${sourceGroupId.replace(/\D/g, '').slice(-10)}`,
           displayName: customer.customerName || senderName,
           reason:
-            classified.intakeType === 'delivery_share'
-              ? 'delivery_share'
-              : classified.intakeType === 'internal_note'
-                ? 'internal_note'
-                : normalized.isDepositOnly
-                  ? 'deposit_only_manual_review'
-                  : classified.isCommercialHandoff
-                    ? 'commercial_handoff'
-                    : 'group_inquiry',
+            isNewContact
+              ? 'איש קשר חדש'
+              : classified.intakeType === 'delivery_share'
+                ? 'delivery_share'
+                : classified.intakeType === 'internal_note'
+                  ? 'internal_note'
+                  : normalized.isDepositOnly
+                    ? 'deposit_only_manual_review'
+                    : classified.isCommercialHandoff
+                      ? 'commercial_handoff'
+                      : 'group_inquiry',
           summary: redactTextForBridge(fullRawText).slice(0, 1400),
           privateForRami: false,
           sourceGroupId,
@@ -1379,52 +1644,32 @@ export class WhatsappGroupOnlineIntake {
           sourceChannel: 'whatsapp_group',
           waMessageId,
           senderName,
+          senderRole: resolvedIdentity.role,
           intakeType: classified.intakeType,
           intakeStatus,
           customerMatchStatus: customer.customerMatchStatus,
           matchSource: customer.matchSource,
           missingFields,
           possibleDuplicateOf: dupCheck.possibleDuplicateOf,
-          operationalNotes: normalized.operationalNotes || [],
+          operationalNotes: operationalNotesFinal,
           isInternalRecord: classified.isInternalRecord,
           isDepositOnly: Boolean(normalized.isDepositOnly),
+          forwardedByStaff: staffForwardedOrder,
+          isNewContact,
+          newContactReason,
+          contactPhoneMasked: isNewContact ? maskedPhone : undefined,
+          alertCard,
           isTest,
         });
         intakeId = inquiry.id;
         linkedInquiryId = inquiry.id;
       }
 
-      // Stage 7: Create single structured Hebrew task for Rami (deduplicated by waMessageId)
-      const taskTitlePrefix =
-        classified.intakeType === 'order'
-          ? 'הזמנה'
-          : classified.intakeType === 'inquiry'
-            ? 'פנייה'
-            : classified.intakeType === 'delivery_share'
-              ? 'תעודה/שיתוף'
-              : classified.intakeType === 'internal_note'
-                ? 'הערה פנימית'
-                : 'חריג';
-      const taskDescription = this.buildHebrewTaskDescription({
-        groupName: sourceGroupName,
-        waMessageId,
-        customer,
-        senderName,
-        receivedAtIl,
-        address: normalized.address,
-        intakeType: classified.intakeType,
-        intakeStatus,
-        lines: normalized.lines,
-        transportSummary: normalized.transportSummary,
-        unloadingType: normalized.unloadingType,
-        missingItems,
-        rawText: fullRawText,
-      });
-
+      // Stage 7: Create single structured Hebrew task for Rami using compact max-3-line alertCard (deduplicated by waMessageId)
       const task = await this.tasks.create({
         kind: 'work',
-        title: `קליטה מקבוצת ${sourceGroupName} [${taskTitlePrefix}] · ${customer.customerName || senderName}${intakeStatus === 'MANUAL_REVIEW' ? ' (בדיקה ידנית)' : ''}${isTest ? ' [TEST]' : ''}`,
-        description: taskDescription,
+        title: alertCard.split('\n')[0] || `קליטה מקבוצת ${sourceGroupName}`,
+        description: alertCard,
         dueDate: receivedAtIso.slice(0, 10),
         dueTime: receivedAtIl.slice(-5),
         place: normalized.address || sourceGroupName,

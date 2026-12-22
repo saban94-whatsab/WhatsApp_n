@@ -289,6 +289,26 @@ export type OrderMonitorStatus =
   | 'inquiry_only'
   | 'closed';
 
+export type SenderRole = 'owner' | 'management' | 'driver' | 'staff' | 'customer' | 'new_contact';
+
+export interface SenderIdentityEntry {
+  role: Exclude<SenderRole, 'customer' | 'new_contact'>;
+  displayName: string;
+  phones?: string[];
+  lids?: string[];
+  names?: string[];
+  groupIds?: string[];
+  maskedPhone?: string;
+}
+
+export interface SenderIdentityResolution {
+  role: SenderRole;
+  displayName: string;
+  matchedBy: 'phone' | 'lid' | 'name' | 'customer_registry' | 'default_new_contact';
+  maskedPhone: string;
+  isInternal: boolean;
+}
+
 export type GroupIntakeType = 'order' | 'inquiry' | 'delivery_share' | 'exception' | 'internal_note';
 export type GroupIntakeProcessingStatus =
   | 'RECEIVED'
@@ -323,6 +343,7 @@ export interface OrderMonitorRecord {
   sourceChannel?: 'whatsapp_group' | 'direct_whatsapp' | 'api' | 'ui';
   waMessageId?: string;
   senderName?: string;
+  senderRole?: SenderRole;
   receivedAt?: string;
   intakeType?: GroupIntakeType;
   intakeStatus?: GroupIntakeProcessingStatus;
@@ -337,6 +358,12 @@ export interface OrderMonitorRecord {
   isDepositOnly?: boolean;
   duplicateSkuLines?: boolean;
   suspiciousUnitLines?: boolean;
+  forwardedByStaff?: boolean;
+  isNewContact?: boolean;
+  newContactReason?: string;
+  handledByOwnerAt?: string;
+  handledByOwnerNote?: string;
+  alertCard?: string;
   linkedTaskId?: string;
   isTest?: boolean;
   rawRequestText: string;
@@ -386,6 +413,7 @@ export interface InquiryRecord {
   sourceChannel?: 'whatsapp_group' | 'direct_whatsapp' | 'api' | 'ui';
   waMessageId?: string;
   senderName?: string;
+  senderRole?: SenderRole;
   intakeType?: GroupIntakeType;
   intakeStatus?: GroupIntakeProcessingStatus;
   customerMatchStatus?: CustomerMatchStatus;
@@ -395,6 +423,13 @@ export interface InquiryRecord {
   operationalNotes?: string[];
   isInternalRecord?: boolean;
   isDepositOnly?: boolean;
+  forwardedByStaff?: boolean;
+  isNewContact?: boolean;
+  newContactReason?: string;
+  contactPhoneMasked?: string;
+  handledByOwnerAt?: string;
+  handledByOwnerNote?: string;
+  alertCard?: string;
   linkedTaskId?: string;
   isTest?: boolean;
   allowApprovedReplyTest?: boolean;

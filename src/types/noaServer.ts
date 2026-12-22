@@ -100,6 +100,15 @@ export interface NoaRoutingConfig {
   customerOrdersGroupName?: string;
   watchedOrderGroups?: Array<{id: string; name: string}>;
   autoNormalizeCustomerInquiries?: boolean;
+  senderIdentities?: Array<{
+    role: 'owner' | 'management' | 'driver' | 'staff';
+    displayName: string;
+    phones?: string[];
+    lids?: string[];
+    names?: string[];
+    groupIds?: string[];
+    maskedPhone?: string;
+  }>;
 }
 
 export interface NoaMediaItem {

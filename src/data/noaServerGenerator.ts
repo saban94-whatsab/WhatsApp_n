@@ -4832,7 +4832,414 @@ const INTERNAL_STAFF_GROUP_IDS_SERVER = new Set([
   '972505227724-1444274028@g.us',
   '120363029681391313@g.us'
 ]);
-const INTERNAL_STAFF_ROLES_SERVER = new Set(['employee', 'manager', 'admin', 'staff', 'owner']);
+const INTERNAL_STAFF_ROLES_SERVER = new Set(['employee', 'manager', 'admin', 'staff', 'owner', 'management', 'driver']);
+const DEFAULT_SENDER_IDENTITIES_SERVER = [
+  {
+    role: 'owner',
+    displayName: 'ראמי מסארווה',
+    phones: ['972508861080', '0508861080', '972508860896', '0508860896'],
+    lids: ['lid_4677221065936548', '4677221065936548', '46772210659365', '140901368230048'],
+    names: ['ראמי מסארווה', 'ראמי', 'רמי מסארווה', 'רמי', 'rami masarwa', 'rami']
+  },
+  {
+    role: 'management',
+    displayName: 'הראל אידלסון',
+    phones: ['972505227724', '0505227724'],
+    lids: [],
+    names: ['הראל אידלסון', 'הראל']
+  },
+  {
+    role: 'management',
+    displayName: 'ורד אידלסון',
+    phones: [],
+    lids: [],
+    names: ['ורד אידלסון', 'ורד']
+  },
+  {
+    role: 'driver',
+    displayName: 'חכמת',
+    phones: [],
+    lids: [],
+    names: ['חכמת']
+  },
+  {
+    role: 'driver',
+    displayName: 'עלי אבו עיאדה',
+    phones: [],
+    lids: [],
+    names: ['עלי אבו עיאדה', 'עלי אבו-עיאדה'],
+    maskedPhone: '•••8684'
+  },
+  {
+    role: 'staff',
+    displayName: 'נתנאל',
+    phones: [],
+    lids: [],
+    names: ['נתנאל']
+  },
+  {
+    role: 'staff',
+    displayName: 'תמיר',
+    phones: [],
+    lids: [],
+    names: ['תמיר']
+  },
+  {
+    role: 'staff',
+    displayName: 'איציק',
+    phones: [],
+    lids: [],
+    names: ['איציק']
+  }
+];
+const INTERNAL_ROLE_SET_SERVER = new Set(['owner', 'management', 'driver', 'staff']);
+const silentGroupSenderLogServer = [];
+
+function getConfiguredSenderIdentitiesServer() {
+  const fromCfg = Array.isArray(LIVE_CONFIG?.routingConfig?.senderIdentities)
+    ? LIVE_CONFIG.routingConfig.senderIdentities
+    : [];
+  const merged = (fromCfg.length > 0 ? fromCfg : DEFAULT_SENDER_IDENTITIES_SERVER).map((e) => ({
+    ...e,
+    phones: Array.isArray(e.phones) ? [...e.phones] : [],
+    lids: Array.isArray(e.lids) ? [...e.lids] : [],
+    names: Array.isArray(e.names) ? [...e.names] : [],
+    groupIds: Array.isArray(e.groupIds) ? [...e.groupIds] : []
+  }));
+  const envRaw = String(process.env.SENDER_IDENTITIES_JSON || '').trim();
+  if (envRaw) {
+    try {
+      const parsed = JSON.parse(envRaw);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item === 'object' && INTERNAL_ROLE_SET_SERVER.has(String(item.role || '').toLowerCase()) && item.displayName) {
+            merged.push({
+              role: String(item.role).toLowerCase(),
+              displayName: String(item.displayName).trim(),
+              phones: Array.isArray(item.phones) ? item.phones.map(String) : [],
+              lids: Array.isArray(item.lids) ? item.lids.map(String) : [],
+              names: Array.isArray(item.names) ? item.names.map(String) : [],
+              groupIds: Array.isArray(item.groupIds) ? item.groupIds.map(String) : [],
+              maskedPhone: typeof item.maskedPhone === 'string' ? item.maskedPhone : undefined
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore invalid optional override
+    }
+  }
+  return merged;
+}
+
+function normalizeIdentityPhoneTokenServer(value) {
+  const s = String(value || '').trim().toLowerCase();
+  if (!s || s.includes('@g.us') || s.includes('@lid') || s.startsWith('lid_')) return '';
+  const d = String(s.split('@')[0] || '').replace(/\\D/g, '');
+  if (!d) return '';
+  if (d.startsWith('0') && d.length === 10) return '972' + d.slice(1);
+  if (d.startsWith('9720') && d.length === 13) return '972' + d.slice(4);
+  return d;
+}
+
+function normalizeIdentityLidTokenServer(value) {
+  const s = String(value || '').trim().toLowerCase();
+  if (!s || s.includes('@g.us')) return '';
+  return s.replace(/^lid_/, '').replace(/@lid$/i, '').replace(/@c\\.us$/i, '').replace(/\\D/g, '');
+}
+
+function normalizeIdentityNameServer(value) {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/["'׳״\\-_.,!?()\\[\\]{}]/g, ' ')
+    .replace(/\\s+/g, ' ');
+}
+
+function maskSenderPhoneServer(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.includes('@g.us') || s.includes('@lid') || s.toLowerCase().startsWith('lid_')) return '';
+  const d = String(s.split('@')[0] || '').replace(/\\D/g, '');
+  if (d.length < 4) return '';
+  return '•••' + d.slice(-4);
+}
+
+function resolveSenderIdentityServer({
+  authorRaw = '',
+  senderPhone = '',
+  senderName = '',
+  groupId = '',
+  isMatchedCustomer = false,
+  configIdentities = null
+} = {}) {
+  const entries = Array.isArray(configIdentities) ? configIdentities : getConfiguredSenderIdentitiesServer();
+  const gid = String(groupId || '').trim();
+  const candidatesRaw = [authorRaw, senderPhone].map((x) => String(x || '').trim()).filter(Boolean);
+  const lidTokens = new Set();
+  const phoneTokens = new Set();
+  for (const raw of candidatesRaw) {
+    const lid = normalizeIdentityLidTokenServer(raw);
+    if (lid) lidTokens.add(lid);
+    const phone = normalizeIdentityPhoneTokenServer(raw);
+    if (phone) phoneTokens.add(phone);
+  }
+  const normName = normalizeIdentityNameServer(senderName);
+  const maskedPhone = maskSenderPhoneServer(senderPhone || authorRaw);
+  const groupAllowed = (entry) => !Array.isArray(entry.groupIds) || entry.groupIds.length === 0 || Boolean(gid && entry.groupIds.includes(gid));
+
+  for (const entry of entries) {
+    if (!groupAllowed(entry)) continue;
+    for (const cfgLid of (entry.lids || [])) {
+      const tok = normalizeIdentityLidTokenServer(cfgLid);
+      if (tok && lidTokens.has(tok)) {
+        return {
+          role: entry.role,
+          displayName: entry.displayName,
+          matchedBy: 'lid',
+          maskedPhone: entry.maskedPhone || maskedPhone,
+          isInternal: true
+        };
+      }
+    }
+  }
+
+  for (const entry of entries) {
+    if (!groupAllowed(entry)) continue;
+    for (const cfgPhone of (entry.phones || [])) {
+      const tok = normalizeIdentityPhoneTokenServer(cfgPhone);
+      if (tok && phoneTokens.has(tok)) {
+        return {
+          role: entry.role,
+          displayName: entry.displayName,
+          matchedBy: 'phone',
+          maskedPhone: entry.maskedPhone || maskedPhone,
+          isInternal: true
+        };
+      }
+    }
+    if (entry.maskedPhone && normName) {
+      const suffix = String(entry.maskedPhone).replace(/\\D/g, '');
+      const firstName = normalizeIdentityNameServer(String(entry.displayName || '').split(' ')[0] || '');
+      if (suffix.length === 4 && firstName && normName.includes(firstName) && Array.from(phoneTokens).some((p) => p.endsWith(suffix))) {
+        return {
+          role: entry.role,
+          displayName: entry.displayName,
+          matchedBy: 'phone',
+          maskedPhone: entry.maskedPhone,
+          isInternal: true
+        };
+      }
+    }
+  }
+
+  if (normName && normName !== 'שולח קבוצה') {
+    for (const entry of entries) {
+      if (!groupAllowed(entry)) continue;
+      for (const cfgName of (entry.names || [])) {
+        const nCfg = normalizeIdentityNameServer(cfgName);
+        if (nCfg && normName === nCfg) {
+          return {
+            role: entry.role,
+            displayName: entry.displayName,
+            matchedBy: 'name',
+            maskedPhone: entry.maskedPhone || maskedPhone,
+            isInternal: true
+          };
+        }
+      }
+    }
+  }
+
+  if (isMatchedCustomer) {
+    return {
+      role: 'customer',
+      displayName: String(senderName || 'לקוח מזוהה').trim(),
+      matchedBy: 'customer_registry',
+      maskedPhone: '',
+      isInternal: false
+    };
+  }
+
+  return {
+    role: 'new_contact',
+    displayName: String(senderName || 'איש קשר חדש').trim(),
+    matchedBy: 'default_new_contact',
+    maskedPhone,
+    isInternal: false
+  };
+}
+
+function staffMessageContainsCustomerOrderServer({ text = '', hasProductItems = false, hasExplicitCustomerHint = false } = {}) {
+  const s = String(text || '').trim();
+  if (!s || !hasProductItems) return false;
+  if (hasExplicitCustomerHint) return true;
+  return /(?:עבור\\s+לקוח|בשם\\s+לקוח|הזמנה\\s+(?:ל|עבור)|שלח\\s+ל|ספק\\s+ל|לקוח\\s*[:\\-]|חברה\\s*[:\\-])/i.test(s);
+}
+
+function formatIsraelShortTimeServer(ts) {
+  const d = ts instanceof Date ? ts : (ts ? new Date(ts) : new Date());
+  if (Number.isNaN(d.getTime())) return '00:00';
+  try {
+    return new Intl.DateTimeFormat('he-IL', {
+      timeZone: 'Asia/Jerusalem',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).format(d);
+  } catch {
+    return d.toISOString().slice(11, 16);
+  }
+}
+
+function shortenGroupNameServer(groupName) {
+  const raw = String(groupName || '').replace(/@g\\.us/gi, '').trim();
+  if (!raw) return 'פנייה ישירה';
+  if (/הזמנות\\s+לקוחות/.test(raw)) return 'קבוצת לקוחות';
+  if (/תעודות\\s+משלוח|צילום\\s+תעודות/.test(raw)) return 'קבוצת תעודות';
+  if (/סידור\\s+משלוחים|סידור\\s+סבן/.test(raw)) return 'קבוצת סידור';
+  if (raw.length > 24) return raw.slice(0, 23).trim() + '…';
+  return raw;
+}
+
+function sanitizeCardSegmentServer(value) {
+  return String(value || '')
+    .replace(/\\r?\\n+/g, ' ')
+    .replace(/\\b\\S+@g\\.us\\b/gi, '')
+    .replace(/\\b\\S+@lid\\b/gi, '')
+    .replace(/\\blid_\\d+\\b/gi, '')
+    .replace(/\\b(?:972|0)5\\d[\\d\\-]{6,9}\\b/g, '')
+    .replace(/\\s+/g, ' ')
+    .trim();
+}
+
+function buildShortAlertCardServer(input = {}) {
+  const st = String(input.status || '').toUpperCase();
+  const isException =
+    input.intakeType === 'exception' ||
+    Boolean(input.exceptionFlag) ||
+    st === 'EXCEPTION' ||
+    st === 'ERROR' ||
+    st === 'FAILED';
+  const isOk =
+    !isException &&
+    !input.isNewContact &&
+    (st === 'OK' || st === 'VERIFIED' || st === 'READY_FOR_RAMI' || st === 'COMAX_RECORDED');
+  const icon = isException ? '🔴' : (isOk ? '🟢' : '🟠');
+
+  let typeLabel = 'פנייה חדשה';
+  if (isException) {
+    typeLabel = 'חריג קליטה';
+  } else if (input.isNewContact || input.intakeType === 'new_contact' || input.senderRole === 'new_contact') {
+    typeLabel = 'איש קשר חדש';
+  } else if (input.forwardedByStaff) {
+    typeLabel = 'הועבר על ידי צוות';
+  } else if (input.intakeType === 'order') {
+    typeLabel = 'הזמנה חדשה';
+  } else if (input.intakeType === 'delivery_share') {
+    typeLabel = 'אירוע נהג';
+  }
+
+  const rawSender = input.senderName || input.companyName || (input.isNewContact ? 'שולח לא מוכר' : 'ללא שם');
+  const senderClean = sanitizeCardSegmentServer(rawSender) || 'ללא שם';
+  const maskedPart =
+    (input.isNewContact || input.senderRole === 'new_contact') && input.maskedPhone
+      ? \` (\${sanitizeCardSegmentServer(input.maskedPhone)})\`
+      : '';
+  const groupShort = shortenGroupNameServer(input.groupName);
+  const timeShort = formatIsraelShortTimeServer(input.timestamp);
+  const line1 = \`\${icon} \${typeLabel} · \${senderClean}\${maskedPart} · \${groupShort} · \${timeShort}\`;
+
+  const itemParts = [];
+  for (const line of (input.lines || [])) {
+    const qty = line.qty ?? line.quantity ?? line.requestedQty;
+    const unit = sanitizeCardSegmentServer(String(line.unit || line.requestedUnit || ''));
+    const sku = sanitizeCardSegmentServer(String(line.sku || ''));
+    const isVerified = Boolean(sku && sku !== 'GEN' && line.status !== 'MANUAL_REVIEW' && line.matched !== false);
+    const desc = sanitizeCardSegmentServer(String(line.normalized_desc || line.productName || line.name || line.raw_match || line.rawText || ''));
+    if (!desc) continue;
+    const qtyPrefix = (qty !== null && qty !== undefined && String(qty) !== '') ? \`\${qty} \` : '';
+    const unitPart = (unit && !desc.includes(unit)) ? \`\${unit} \` : '';
+    if (isVerified) {
+      itemParts.push(\`\${qtyPrefix}\${unitPart}\${desc} [\${sku}]\`.replace(/\\s+/g, ' ').trim());
+    } else {
+      itemParts.push(\`\${qtyPrefix}\${desc} (לא מזוהה)\`.replace(/\\s+/g, ' ').trim());
+    }
+  }
+  for (const u of (input.unrecognizedItems || [])) {
+    const text = typeof u === 'string' ? u : \`\${u.requestedQty ?? ''} \${u.rawText || ''}\`.trim();
+    const cleaned = sanitizeCardSegmentServer(text);
+    if (cleaned) itemParts.push(\`\${cleaned} (לא מזוהה)\`);
+  }
+
+  const addressClean = sanitizeCardSegmentServer(input.address || '');
+  let summaryBody = itemParts.join(', ');
+  if (!summaryBody) summaryBody = sanitizeCardSegmentServer(input.rawText || '');
+  if (summaryBody.length > 90) summaryBody = summaryBody.slice(0, 89).trim() + '…';
+  if (!summaryBody) summaryBody = 'תוכן להשלמה ידנית';
+  const line2 = [summaryBody, addressClean].filter(Boolean).join(' · ');
+
+  const missingClean = Array.from(new Set(
+    (input.missingItems || [])
+      .map((m) => sanitizeCardSegmentServer(m))
+      .filter(Boolean)
+      .map((m) => m.replace(/^חסר(?:ה)?\\s*[:\\-]?\\s*/, '').trim())
+      .filter(Boolean)
+  ));
+  const decisionClean = sanitizeCardSegmentServer(input.decisionHint || '');
+  const reasonClean =
+    (input.isNewContact || input.senderRole === 'new_contact') && input.newContactReason
+      ? sanitizeCardSegmentServer(input.newContactReason)
+      : '';
+
+  const thirdSegments = [];
+  if (missingClean.length > 0) thirdSegments.push(\`חסר: \${missingClean.slice(0, 4).join(', ')}\`);
+  if (reasonClean && !missingClean.some((m) => m.includes(reasonClean))) thirdSegments.push(\`סיבה: \${reasonClean}\`);
+  if (decisionClean) thirdSegments.push(decisionClean);
+
+  if (thirdSegments.length === 0) return [line1, line2].join('\\n');
+  const line3 = thirdSegments.join(' · ').slice(0, 140);
+  return [line1, line2, line3].join('\\n');
+}
+
+function markGroupInquiriesHandledByOwnerServer(sourceGroupId, note = 'טופל על ידי ראמי בקבוצה', timestampIso = new Date().toISOString()) {
+  const gid = String(sourceGroupId || '').trim();
+  let markedInquiriesCount = 0;
+  let markedMonitorsCount = 0;
+  if (!gid) return { markedInquiriesCount, markedMonitorsCount };
+
+  if (Array.isArray(agentState.customerInquiries)) {
+    for (const inq of agentState.customerInquiries) {
+      if (!inq || inq.status === 'resolved' || inq.status === 'done') continue;
+      if (inq.sourceGroupId && inq.sourceGroupId !== gid) continue;
+      if (!inq.sourceGroupId && !String(inq.contactName || '').includes(findWatchedOrderGroupServer(gid)?.name || '__nope__')) continue;
+      if (inq.senderRole === 'owner' || inq.senderRole === 'management' || inq.senderRole === 'driver') continue;
+      inq.handledByOwnerAt = timestampIso;
+      inq.handledByOwnerNote = note;
+      inq.resolutionNote = note;
+      inq.resolvedAt = timestampIso;
+      inq.status = 'resolved';
+      markedInquiriesCount += 1;
+    }
+    if (markedInquiriesCount > 0) saveAgentState();
+  }
+
+  if (Array.isArray(orderMonitorsStore)) {
+    for (const mon of orderMonitorsStore) {
+      if (!mon || mon.sourceGroupId !== gid) continue;
+      if (mon.status === 'comax_recorded' || mon.status === 'closed' || mon.isInternalRecord) continue;
+      if (mon.senderRole === 'owner' || mon.senderRole === 'management' || mon.senderRole === 'driver') continue;
+      mon.handledByOwnerAt = timestampIso;
+      mon.handledByOwnerNote = note;
+      mon.inquiryNote = note;
+      mon.updatedAt = timestampIso;
+      mon.updatedAtMs = Date.now();
+      markedMonitorsCount += 1;
+    }
+    if (markedMonitorsCount > 0) saveOrderMonitorsStore();
+  }
+
+  return { markedInquiriesCount, markedMonitorsCount };
+}
 
 function evaluateComaxApprovalGateServer(rec = {}) {
   const missing = [];
@@ -5107,8 +5514,9 @@ function formatNormalizedOrderForDisplay(order = {}) {
           : ''
       }\`
     : '';
+  const isInternalDisplayRole = INTERNAL_ROLE_SET_SERVER.has(String(order.senderRole || '').toLowerCase());
   const headerLines = [
-    accountDisplay ? \`לקוח / חשבון: \${accountDisplay}\` : null,
+    (!isInternalDisplayRole && accountDisplay) ? \`לקוח / חשבון: \${accountDisplay}\` : null,
     order.customerId ? \`מס׳ לקוח קומקס: \${order.customerId}\` : null,
     order.orderNumber ? \`מס׳ הזמנה קומקס: \${order.orderNumber}\` : null,
     !accountDisplay && normPhone ? \`נייד מנורמל: \${normPhone}\` : null,
@@ -5745,43 +6153,39 @@ function findOrderMonitorByIdOrPhone(idOrPhone) {
 
 function formatOrderMonitorWhatsAppAlert(monitor, opts = {}) {
   const resolvedIntakeType = monitor.intakeType || ((monitor.verifiedItems || []).length > 0 ? 'order' : 'inquiry');
-  const intakeLabel = resolvedIntakeType === 'order' ? '📦 הזמנה' : '💬 פניה';
-  const headline = opts.headline || (monitor.status === 'comax_recorded'
-    ? \`הזמנה תועדה בקומקס (#\${monitor.comaxOrderNumber})\`
-    : monitor.sourceGroupName
-      ? \`קליטה מקבוצה — \${intakeLabel} (\${monitor.sourceGroupName})\`
-      : monitor.status === 'pending_rami_approval'
-        ? 'ניטור הזמנה — ממתין לאישור רמי'
-        : 'ניטור הזמנה ח. סבן — קלט מאומת מול מילון לוגיסטי');
-  const displayPhone = formatOrderDisplayPhoneServer(monitor.phoneKey);
-  const senderLabel = monitor.senderName || monitor.customerName || 'לקוח מזוהה';
-  const lines = [
-    monitor.sourceGroupName
-      ? \`👥 *קבוצת מקור:* \${monitor.sourceGroupName}\${monitor.sourceGroupId ? \` (\${monitor.sourceGroupId})\` : ''}\`
-      : null,
-    \`🧭 *ניתוח סוג פנייה:* \${intakeLabel}\${monitor.intakeTypeReason ? \` — \${monitor.intakeTypeReason}\` : ''}\`,
-    \`👤 *לקוח / חשבון:* \${monitor.accountName || monitor.companyName || monitor.customerName || 'לקוח מזוהה'}\${monitor.comaxCustomerId || monitor.customerNo ? \` (לקוח קומקס: \${monitor.comaxCustomerId || monitor.customerNo})\` : ''}\`,
-    \`📱 *מזהה שולח / נייד מנורמל:* \${senderLabel} | \${monitor.phoneKey}\${displayPhone && displayPhone !== monitor.phoneKey ? \` (\${displayPhone})\` : ''}\`,
-    \`🕒 *חותמת זמן (Asia/Jerusalem):* \${monitor.localTimestamp || formatIsraelTimestampFull(monitor.createdAtMs)} (Asia/Jerusalem)\`,
-    \`📌 *סטטוס עיבוד:* \${getOrderMonitorStatusLabelServer(monitor.status)}\`,
-    monitor.exceptionReason ? \`⚠️ *חריג לוגיסטי:* \${monitor.exceptionReason}\` : null,
-    monitor.verifiedItems?.length
-      ? \`✅ *פריטים מאומתים (\${monitor.verifiedItems.length} שורות):*\\n\${monitor.verifiedItems.map((v, idx) => \`   \${v.lineNumber || idx + 1}. [מק״ט \${v.sku}] \${v.productName || v.name} | כמות: \${v.qty} | יחידה/פיקדון: \${v.unitOrDeposit || v.unit}\`).join('\\n')}\`
-      : null,
-    monitor.unrecognizedItems?.length
-      ? \`🟠 *פריטים לא מזוהים / לבדיקה (\${monitor.unrecognizedItems.length}):*\\n\${monitor.unrecognizedItems.map((u, idx) => \`   \${idx + 1}. "\${u.rawText}" (כמות: \${u.requestedQty} \${u.requestedUnit}) — לא מזוהה / לבדיקה\`).join('\\n')}\`
-      : '🟢 *פריטים לא מזוהים / לבדיקה:* אין',
-    monitor.depositsSummary ? \`🪵 *פיקדונות/יתרות קומקס לבדיקה:* \${monitor.depositsSummary}\` : null,
-    monitor.comaxOrderNumber ? \`🧾 *מס׳ הזמנה בקומקס:* \${monitor.comaxOrderNumber}\` : null
-  ].filter(Boolean);
+  const isInternalRole = INTERNAL_ROLE_SET_SERVER.has(String(monitor.senderRole || '').toLowerCase());
+  const isNewContact = Boolean(monitor.isNewContact || monitor.senderRole === 'new_contact');
+  const senderLabel = isInternalRole
+    ? (monitor.senderName || 'צוות פנימי')
+    : (monitor.customerName || monitor.companyName || monitor.senderName || (isNewContact ? 'איש קשר חדש' : 'לקוח מזוהה'));
+  const combinedLines = [
+    ...(Array.isArray(monitor.verifiedItems) ? monitor.verifiedItems : [])
+  ];
+  const unrecItems = Array.isArray(monitor.unrecognizedItems) ? monitor.unrecognizedItems : [];
+  const missingItems = Array.isArray(monitor.missingFields) ? [...monitor.missingFields] : [];
+  const decisionHint = monitor.possibleDuplicateOf
+    ? 'חשד כפילות'
+    : (monitor.exceptionReason || opts.decisionHint || '');
 
-  return formatNoaWhatsAppReply({
-    emoji: monitor.status === 'comax_recorded' ? '✅' : monitor.exceptionFlag ? '🚨' : (resolvedIntakeType === 'order' ? '📦' : '💬'),
-    headline,
-    bullets: lines,
-    footer: monitor.status === 'comax_recorded'
-      ? 'הועבר להיסטוריית הזמנות, לדוח היומי ולזיכרון שיחות עבר.'
-      : \`פעולות מהירות בווטסאפ: "אשר \${monitor.phoneKey}" | "קומקס \${monitor.phoneKey} 621041" | "שייך \${monitor.phoneKey} 1 15090" | "פנייה \${monitor.phoneKey}"\`
+  return buildShortAlertCardServer({
+    status: monitor.exceptionFlag ? 'exception' : (monitor.intakeStatus || monitor.status),
+    exceptionFlag: monitor.exceptionFlag,
+    intakeType: isNewContact && resolvedIntakeType !== 'order' ? 'new_contact' : resolvedIntakeType,
+    senderRole: monitor.senderRole,
+    senderName: senderLabel,
+    companyName: isInternalRole ? '' : monitor.companyName,
+    groupName: monitor.sourceGroupName || '',
+    timestamp: monitor.createdAtMs || monitor.createdAt || Date.now(),
+    lines: combinedLines,
+    unrecognizedItems: unrecItems,
+    rawText: monitor.rawRequestText || '',
+    address: monitor.address || monitor.targetSite || '',
+    missingItems,
+    decisionHint,
+    maskedPhone: isNewContact ? maskSenderPhoneServer(monitor.phoneKey || monitor.rawPhone) : '',
+    forwardedByStaff: Boolean(monitor.forwardedByStaff),
+    isNewContact,
+    newContactReason: monitor.newContactReason || (isNewContact ? 'איש קשר חדש לא מזוהה' : '')
   });
 }
 
@@ -6268,6 +6672,62 @@ async function upsertOrderMonitorFromInput({
   const cleanPhoneInput = String(rawPhone || '').includes('@g.us') ? '' : String(rawPhone || '').trim();
   const cleanChatInput = String(rawChatId || '').includes('@g.us') ? '' : String(rawChatId || '').trim();
 
+  // Resolve sender identity BEFORE classification or creating any record!
+  const preSenderIdentity = resolveSenderIdentityServer({
+    authorRaw: cleanChatInput || cleanPhoneInput,
+    senderPhone: cleanPhoneInput || meta.normalizedPhone || '',
+    senderName: customerName || meta.senderName || '',
+    groupId: resolvedGroupId
+  });
+  const effectiveSenderRole = senderRole || preSenderIdentity.role;
+
+  // Owner / Management: silent operational log ONLY, NEVER create inquiry/monitor/card/alert!
+  if (effectiveSenderRole === 'owner' || effectiveSenderRole === 'management') {
+    const nowIsoSilent = new Date().toISOString();
+    const handled = resolvedGroupId
+      ? markGroupInquiriesHandledByOwnerServer(resolvedGroupId, 'טופל על ידי ראמי בקבוצה', nowIsoSilent)
+      : { markedInquiriesCount: 0, markedMonitorsCount: 0 };
+    const silentEntry = {
+      event: 'group_sender_silent_log',
+      ts: nowIsoSilent,
+      sourceGroupId: resolvedGroupId,
+      sourceGroupName: resolvedGroupName,
+      senderRole: effectiveSenderRole,
+      senderName: preSenderIdentity.displayName,
+      text: String(rawRequestText || '').slice(0, 500),
+      markedInquiriesCount: handled.markedInquiriesCount,
+      markedMonitorsCount: handled.markedMonitorsCount
+    };
+    silentGroupSenderLogServer.push(silentEntry);
+    if (silentGroupSenderLogServer.length > 300) silentGroupSenderLogServer.shift();
+    console.log(JSON.stringify(silentEntry));
+    return {
+      __silentHandled: true,
+      id: '',
+      intakeType: 'internal_note',
+      intakeStatus: 'SKIPPED_DUPLICATE',
+      senderRole: effectiveSenderRole,
+      senderName: preSenderIdentity.displayName,
+      markedInquiriesCount: handled.markedInquiriesCount,
+      markedMonitorsCount: handled.markedMonitorsCount
+    };
+  }
+
+  // Driver: operational event ONLY (delivery_share), NO order, NO assigned items, NO customer card!
+  if (effectiveSenderRole === 'driver') {
+    return {
+      __driverEvent: true,
+      id: '',
+      intakeType: 'delivery_share',
+      intakeStatus: 'MANUAL_REVIEW',
+      senderRole: 'driver',
+      senderName: preSenderIdentity.displayName,
+      verifiedItems: [],
+      unrecognizedItems: [],
+      isInternalRecord: true
+    };
+  }
+
   if (isHarelBlocked(cleanPhoneInput) || isHarelBlocked(cleanChatInput)) {
     return null;
   }
@@ -6400,12 +6860,54 @@ async function upsertOrderMonitorFromInput({
       );
     }
   }
+  const resolvedSenderIdentity = effectiveSenderRole === 'staff'
+    ? preSenderIdentity
+    : resolveSenderIdentityServer({
+        authorRaw: cleanChatInput || cleanPhoneInput,
+        senderPhone: cleanPhoneInput || meta.normalizedPhone || '',
+        senderName: resolvedName || customerName || meta.senderName || '',
+        groupId: resolvedGroupId,
+        isMatchedCustomer: customerMatchStatus === 'matched'
+      });
+  const isStaffRole = resolvedSenderIdentity.role === 'staff';
+  const hasExplicitCustomerInMsg = Boolean(meta.customerId || meta.accountName || meta.companyName || customerMatchStatus === 'matched');
+  const hasProductLinesForStaff = verifiedItems.some((v) => v?.sku && v.sku !== 'GEN' && !KNOWN_DEPOSIT_SKUS_SERVER.has(String(v.sku)));
+  const staffForwardedOrder = isStaffRole && staffMessageContainsCustomerOrderServer({
+    text: rawRequestText,
+    hasProductItems: hasProductLinesForStaff,
+    hasExplicitCustomerHint: hasExplicitCustomerInMsg
+  });
+
+  if (isStaffRole && !staffForwardedOrder) {
+    return {
+      __staffInternalNote: true,
+      id: '',
+      intakeType: 'internal_note',
+      intakeStatus: 'MANUAL_REVIEW',
+      senderRole: 'staff',
+      senderName: resolvedSenderIdentity.displayName,
+      verifiedItems: [],
+      unrecognizedItems: [],
+      isInternalRecord: true
+    };
+  }
+
+  const isNewContact = !isStaffRole && resolvedSenderIdentity.role === 'new_contact';
+  const newContactReason = isNewContact ? 'איש קשר חדש לא מזוהה במאגר הלקוחות' : '';
+  if (staffForwardedOrder && !operationalNotes.includes('הועבר על ידי צוות')) {
+    operationalNotes.push('הועבר על ידי צוות');
+  }
+
   const finalIntakeType = normalizationFailed
     ? 'order'
-    : (intakeType === 'order' || intakeType === 'inquiry' || intakeType === 'delivery_share' || intakeType === 'internal_note')
-      ? intakeType
-      : intakeInfo.intakeType;
-  const finalIntakeReason = String(intakeTypeReason || intakeInfo.reason || '').slice(0, 240);
+    : staffForwardedOrder
+      ? 'order'
+      : (intakeType === 'order' || intakeType === 'inquiry' || intakeType === 'delivery_share' || intakeType === 'internal_note')
+        ? intakeType
+        : intakeInfo.intakeType;
+  const finalIntakeReason = staffForwardedOrder
+    ? 'הועבר על ידי צוות'
+    : String(intakeTypeReason || intakeInfo.reason || '').slice(0, 240);
 
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -6440,7 +6942,8 @@ async function upsertOrderMonitorFromInput({
     isInternalRecord,
     isDepositOnly
   });
-  const intakeStatus = (!normalizationFailed && draftGate.allowed) ? 'READY_FOR_RAMI' : 'MANUAL_REVIEW';
+  const intakeStatus = (!normalizationFailed && !staffForwardedOrder && !isNewContact && draftGate.allowed) ? 'READY_FOR_RAMI' : 'MANUAL_REVIEW';
+  const maskedPhoneForCard = isNewContact ? maskSenderPhoneServer(cleanPhoneInput || meta.normalizedPhone || cleanChatInput) : '';
 
   const monitor = {
     id: \`ord_\${nowMs.toString(36)}_\${nodeCrypto.randomBytes(2).toString('hex')}\`,
@@ -6448,6 +6951,7 @@ async function upsertOrderMonitorFromInput({
     contactPhoneKey: phoneKey,
     normalizedPhone: phoneKey,
     localPhone: formatOrderDisplayPhoneServer(phoneKey),
+    contactPhoneMasked: maskedPhoneForCard || undefined,
     rawPhone: effectivePhoneCandidate || phoneKey,
     canonicalKey: phoneKey,
     rawChatId: cleanChatInput || effectivePhoneCandidate || resolvedGroupId || phoneKey,
@@ -6456,12 +6960,16 @@ async function upsertOrderMonitorFromInput({
     intakeType: finalIntakeType,
     intakeTypeReason: finalIntakeReason,
     intakeStatus,
+    senderRole: resolvedSenderIdentity.role,
+    forwardedByStaff: staffForwardedOrder || undefined,
+    isNewContact: isNewContact || undefined,
+    newContactReason: newContactReason || undefined,
     customerName: resolvedName || '',
     contactName: resolvedName || '',
-    accountName: meta.accountName || resolvedName || '',
+    accountName: INTERNAL_ROLE_SET_SERVER.has(resolvedSenderIdentity.role) ? '' : (meta.accountName || resolvedName || ''),
     comaxCustomerId: resolvedCustomerNo || '',
-    senderName: meta.senderName || '',
-    companyName: meta.companyName || (customerMatchStatus === 'matched' ? (contactDoc?.business_context?.companyName || '') : ''),
+    senderName: INTERNAL_ROLE_SET_SERVER.has(resolvedSenderIdentity.role) ? resolvedSenderIdentity.displayName : (meta.senderName || customerName || ''),
+    companyName: INTERNAL_ROLE_SET_SERVER.has(resolvedSenderIdentity.role) ? '' : (meta.companyName || (customerMatchStatus === 'matched' ? (contactDoc?.business_context?.companyName || '') : '')),
     customerNo: resolvedCustomerNo,
     customerMatchStatus,
     matchSource,
@@ -6553,12 +7061,22 @@ async function upsertOrderMonitorFromInput({
     agentState.customerInquiries = [];
   }
   const inqId = \`inq_\${monitor.id}\`;
+  const compactAlertCard = formatOrderMonitorWhatsAppAlert(monitor);
+  monitor.alertCard = compactAlertCard;
   if (!agentState.customerInquiries.some((x) => x.id === inqId)) {
     agentState.customerInquiries.unshift({
       id: inqId,
       phone: phoneKey,
       phoneKey,
-      contactName: resolvedGroupName ? \`\${resolvedName || 'לקוח לא מזוהה'} · \${resolvedGroupName}\` : (resolvedName || 'לקוח לא מזוהה'),
+      sourceGroupId: resolvedGroupId || undefined,
+      sourceGroupName: resolvedGroupName || undefined,
+      senderRole: resolvedSenderIdentity.role,
+      isNewContact: isNewContact || undefined,
+      newContactReason: newContactReason || undefined,
+      forwardedByStaff: staffForwardedOrder || undefined,
+      contactPhoneMasked: maskedPhoneForCard || undefined,
+      alertCard: compactAlertCard,
+      contactName: resolvedGroupName ? \`\${resolvedName || (isNewContact ? 'איש קשר חדש' : 'לקוח לא מזוהה')} · \${resolvedGroupName}\` : (resolvedName || (isNewContact ? 'איש קשר חדש' : 'לקוח לא מזוהה')),
       scope: 'business',
       summary: \`[\${finalIntakeType}] \${String(rawRequestText || '').slice(0, 480)}\`,
       status: 'handed_off',
@@ -6568,9 +7086,10 @@ async function upsertOrderMonitorFromInput({
     saveAgentState();
   }
 
-  if (notifyRamiFlag && !agentState.allMuted) {
-    const alertText = formatOrderMonitorWhatsAppAlert(monitor);
-    notifyRami(alertText).catch(() => {});
+  if (notifyRamiFlag && !agentState.allMuted && !INTERNAL_ROLE_SET_SERVER.has(resolvedSenderIdentity.role)) {
+    notifyRami(compactAlertCard).catch(() => {});
+  } else if (notifyRamiFlag && !agentState.allMuted && staffForwardedOrder) {
+    notifyRami(compactAlertCard).catch(() => {});
   }
 
   return monitor;
@@ -10899,6 +11418,13 @@ function initWhatsAppClients() {
         locInfo ? \`מיקום: \${locInfo.summary}\` : ''
       ].filter(Boolean).join('\\n');
 
+      const preSenderIdentity = resolveSenderIdentityServer({
+        authorRaw,
+        senderPhone: phoneInText || authorContact?.number || '',
+        senderName: customerName,
+        groupId: resolvedGroupId
+      });
+
       const createdMonitor = await upsertOrderMonitorFromInput({
         rawPhone: candidatePhone,
         rawChatId: (authorRaw && !authorRaw.includes('@g.us') ? authorRaw : candidatePhone),
@@ -10909,6 +11435,7 @@ function initWhatsAppClients() {
         quotedText,
         quotedAuthor,
         isInternalGroup,
+        senderRole: preSenderIdentity.isInternal ? preSenderIdentity.role : '',
         address,
         triggerSource: 'whatsapp_orders_group',
         waMessageId: waId,
@@ -10917,6 +11444,56 @@ function initWhatsAppClients() {
 
       if (!createdMonitor) {
         throw new Error('upsertOrderMonitorFromInput returned null');
+      }
+
+      if (createdMonitor.__silentHandled) {
+        if (waId && groupIntakeState.dedup[waId]) {
+          groupIntakeState.dedup[waId].intakeId = '';
+          groupIntakeState.dedup[waId].intakeType = 'internal_note';
+          groupIntakeState.dedup[waId].status = 'SKIPPED_DUPLICATE';
+          groupIntakeState.dedup[waId].processingState = 'skipped';
+          groupIntakeState.dedup[waId].skipReason = \`internal_role_\${createdMonitor.senderRole}\`;
+          groupIntakeState.dedup[waId].lastSeenAt = new Date().toISOString();
+        }
+        gMeta.lastCheckedAt = new Date().toISOString();
+        gMeta.lastError = null;
+        saveGroupIntakeState();
+        emitGroupIntakeLog({
+          waMessageId: waId,
+          sourceGroupId: resolvedGroupId,
+          sourceGroupName: resolvedGroupName,
+          action: 'skipped',
+          intakeType: 'internal_note',
+          status: 'SKIPPED_DUPLICATE',
+          reason: \`silent_log_\${createdMonitor.senderRole}\`,
+          durationMs: Date.now() - startMs
+        });
+        return true;
+      }
+
+      if (createdMonitor.__driverEvent || createdMonitor.__staffInternalNote) {
+        const opType = createdMonitor.__driverEvent ? 'delivery_share' : 'internal_note';
+        if (waId && groupIntakeState.dedup[waId]) {
+          groupIntakeState.dedup[waId].intakeId = '';
+          groupIntakeState.dedup[waId].intakeType = opType;
+          groupIntakeState.dedup[waId].status = 'MANUAL_REVIEW';
+          groupIntakeState.dedup[waId].processingState = 'processed';
+          groupIntakeState.dedup[waId].lastSeenAt = new Date().toISOString();
+        }
+        gMeta.lastSuccessfulIntakeAt = new Date().toISOString();
+        gMeta.lastError = null;
+        saveGroupIntakeState();
+        emitGroupIntakeLog({
+          waMessageId: waId,
+          sourceGroupId: resolvedGroupId,
+          sourceGroupName: resolvedGroupName,
+          action: 'processed',
+          intakeType: opType,
+          status: 'MANUAL_REVIEW',
+          reason: createdMonitor.__driverEvent ? 'driver_operational_event' : 'staff_internal_message',
+          durationMs: Date.now() - startMs
+        });
+        return true;
       }
 
       const finalIntakeStatus = createdMonitor.intakeStatus || 'MANUAL_REVIEW';
