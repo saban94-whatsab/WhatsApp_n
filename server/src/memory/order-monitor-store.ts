@@ -7,6 +7,11 @@ import type {
   NormalizedOrderLine,
 } from '../types/index.ts';
 import { readJsonFile, resolveSafePath, writeJsonAtomic } from './json-atomic.ts';
+import {
+  deriveStableRecordId,
+  isPrivateNonBusinessRole,
+  isSuspiciousLegacyMonitorRecord,
+} from '../core/intake-hygiene.ts';
 
 const MAX_MONITORS = 500;
 const MAX_MESSAGES = 2000;
@@ -119,33 +124,74 @@ export class OrderMonitorStore {
     for (const m of this.monitors) {
       if (m.status === 'comax_recorded' || m.status === 'closed') continue;
       const isGroupBackfill = Boolean(m.sourceGroupId || m.sourceChannel === 'whatsapp_group');
-      if (!isGroupBackfill) continue;
-      const missingStatus = !m.customerMatchStatus;
-      const invalidApproved = m.status === 'approved_for_comax' && !evaluateComaxApprovalGate(m).allowed;
-      if (missingStatus || invalidApproved) {
+      const missingStatus = isGroupBackfill && !m.customerMatchStatus;
+      const invalidApproved =
+        isGroupBackfill && m.status === 'approved_for_comax' && !evaluateComaxApprovalGate(m).allowed;
+      const suspectCheck = isSuspiciousLegacyMonitorRecord(m);
+      if (missingStatus || invalidApproved || suspectCheck.suspect) {
         if (!m.customerMatchStatus) m.customerMatchStatus = 'unmatched';
         if (!m.matchSource) m.matchSource = 'none';
+        if (m.customerMatchStatus !== 'matched' && m.customerNo) {
+          m.customerNo = '';
+        }
         if (m.status === 'approved_for_comax') m.status = 'pending_rami_approval';
         m.intakeStatus = 'MANUAL_REVIEW';
         m.needsApproval = true;
+        if (!m.quarantined || !m.legacySuspect) {
+          m.legacySuspect = true;
+          m.quarantined = true;
+          m.quarantineReason = suspectCheck.reason || (invalidApproved ? 'invalid_approved_for_comax' : 'missing_match_status');
+          touched += 1;
+        }
         const fields = new Set<string>(Array.isArray(m.missingFields) ? m.missingFields : []);
         fields.add(LEGACY_BACKFILL_REVIEW_REASON);
         m.missingFields = Array.from(fields);
         m.approvalReason = m.missingFields.join(' | ');
         m.updatedAt = now;
+      }
+    }
+    for (const inq of this.inquiries) {
+      const suspect =
+        isPrivateNonBusinessRole(inq.senderRole) ||
+        inq.scope === 'personal' ||
+        /BEGIN:VCARD|תמלול\s*מלא|פריטים\s*וכמויות/i.test(`${inq.displayName || ''} ${inq.senderName || ''}`);
+      if (suspect && (!inq.quarantined || !inq.legacySuspect)) {
+        inq.legacySuspect = true;
+        inq.quarantined = true;
+        inq.quarantineReason = isPrivateNonBusinessRole(inq.senderRole) || inq.scope === 'personal'
+          ? 'private_or_personal_role'
+          : 'vcard_or_transcription_header';
         touched += 1;
       }
     }
     return touched;
   }
 
-  async quarantineLegacyBackfillMonitors(): Promise<{ total: number; quarantined: number }> {
+  getQuarantineCounts(): {
+    monitorsTotal: number;
+    monitorsQuarantined: number;
+    inquiriesTotal: number;
+    inquiriesQuarantined: number;
+  } {
+    return {
+      monitorsTotal: this.monitors.length,
+      monitorsQuarantined: this.monitors.filter((m) => Boolean(m.quarantined || m.legacySuspect)).length,
+      inquiriesTotal: this.inquiries.length,
+      inquiriesQuarantined: this.inquiries.filter((i) => Boolean(i.quarantined || i.legacySuspect)).length,
+    };
+  }
+
+  async quarantineLegacyBackfillMonitors(): Promise<{
+    total: number;
+    quarantined: number;
+    counts: ReturnType<OrderMonitorStore['getQuarantineCounts']>;
+  }> {
     await this.init();
     const quarantined = this.applyLegacyBackfillQuarantineInMemory();
     if (quarantined > 0) {
       await this.flush();
     }
-    return { total: this.monitors.length, quarantined };
+    return { total: this.monitors.length, quarantined, counts: this.getQuarantineCounts() };
   }
 
   // --- SSE streaming ---
@@ -202,7 +248,14 @@ export class OrderMonitorStore {
     await this.init();
     const now = new Date().toISOString();
     const lookupWaId = input.waMessageId || input.sourceMessageId || '';
-    const existingById = input.id ? this.monitors.find((m) => m.id === input.id) : null;
+    const derived = deriveStableRecordId('ord', {
+      waMessageId: lookupWaId,
+      chatId: input.chatId || input.sourceGroupId || input.customerPhone,
+      timestamp: input.receivedAt || '',
+      text: input.rawRequestText,
+    });
+    const resolvedId = input.id || derived.id;
+    const existingById = this.monitors.find((m) => m.id === resolvedId) || null;
     const existingBySource =
       !existingById && lookupWaId
         ? this.monitors.find((m) => m.sourceMessageId === lookupWaId || m.waMessageId === lookupWaId)
@@ -218,6 +271,7 @@ export class OrderMonitorStore {
         ].filter(Boolean)),
       );
       Object.assign(existing, input, {
+        id: existing.id,
         waMessageId: existing.waMessageId || lookupWaId || undefined,
         sourceMessageId: existing.sourceMessageId || lookupWaId || undefined,
         ...(mergedIds.length > 0 ? { mergedWaMessageIds: mergedIds } : {}),
@@ -229,7 +283,7 @@ export class OrderMonitorStore {
     }
 
     const record: OrderMonitorRecord = {
-      id: input.id || `ord_${crypto.randomBytes(5).toString('hex')}`,
+      id: resolvedId,
       status: input.status,
       kind: input.kind,
       customerPhone: input.customerPhone,
@@ -296,6 +350,10 @@ export class OrderMonitorStore {
       ...(input.accountNote ? { accountNote: input.accountNote } : {}),
       ...(input.needsApproval !== undefined ? { needsApproval: Boolean(input.needsApproval) } : {}),
       ...(input.approvalReason ? { approvalReason: input.approvalReason } : {}),
+      ...(input.legacySuspect ? { legacySuspect: true } : {}),
+      ...(input.quarantined ? { quarantined: true } : {}),
+      ...(input.quarantineReason ? { quarantineReason: input.quarantineReason } : {}),
+      ...(input.scope ? { scope: input.scope } : {}),
       resolved: Boolean(input.resolved),
       createdAt: now,
       updatedAt: now,
@@ -468,14 +526,25 @@ export class OrderMonitorStore {
     isTest?: boolean;
     chatId?: string;
     allowApprovedReplyTest?: boolean;
+    legacySuspect?: boolean;
+    quarantined?: boolean;
+    quarantineReason?: string;
+    scope?: 'business' | 'personal';
   }): Promise<InquiryRecord> {
     await this.init();
+    const derived = deriveStableRecordId('inq', {
+      waMessageId: input.waMessageId,
+      chatId: input.chatId || input.sourceGroupId || input.phoneKey,
+      text: input.summary,
+    });
     if (input.waMessageId) {
-      const existing = this.findInquiryByWaMessageId(input.waMessageId);
-      if (existing) return existing;
+      const existingByWa = this.findInquiryByWaMessageId(input.waMessageId);
+      if (existingByWa) return existingByWa;
     }
+    const existingById = this.inquiries.find((i) => i.id === derived.id);
+    if (existingById) return existingById;
     const inquiry: InquiryRecord = {
-      id: `inq_${crypto.randomBytes(5).toString('hex')}`,
+      id: derived.id,
       phoneKey: input.phoneKey,
       ...(input.chatId ? { chatId: input.chatId } : {}),
       displayName: input.displayName,
@@ -510,6 +579,10 @@ export class OrderMonitorStore {
       ...(input.linkedTaskId ? { linkedTaskId: input.linkedTaskId } : {}),
       ...(input.isTest !== undefined ? { isTest: Boolean(input.isTest) } : {}),
       ...(input.allowApprovedReplyTest ? { allowApprovedReplyTest: true } : {}),
+      ...(input.legacySuspect ? { legacySuspect: true } : {}),
+      ...(input.quarantined ? { quarantined: true } : {}),
+      ...(input.quarantineReason ? { quarantineReason: input.quarantineReason } : {}),
+      ...(input.scope ? { scope: input.scope } : {}),
       createdAt: new Date().toISOString(),
     };
     this.inquiries.unshift(inquiry);

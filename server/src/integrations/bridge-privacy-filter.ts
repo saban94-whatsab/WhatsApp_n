@@ -7,6 +7,13 @@ import type {
 } from '../types/index.ts';
 import { JULIE_CANONICAL_PHONE, normalizePhoneKey } from '../memory/contact-memory.ts';
 import { maskPhoneForAudit } from '../core/control-policy.ts';
+import {
+  isPrivateNonBusinessRole,
+  isTranscriptionOrSummaryHeader,
+  isVcardContent,
+  sanitizeAddressField,
+  sanitizeIdentityField,
+} from '../core/intake-hygiene.ts';
 
 export const FORBIDDEN_BRIDGE_KEYS = new Set([
   'personal_context',
@@ -90,14 +97,21 @@ export function sanitizeMonitorForBridge(
   options: { includePersonal?: boolean } = {},
 ): Record<string, unknown> {
   const includePersonal = options.includePersonal === true;
+  const isMatched = rec.customerMatchStatus === 'matched' && Boolean(String(rec.customerNo || '').trim());
+  const cleanCustomerNo = isMatched ? String(rec.customerNo || '').trim() : null;
+  const cleanCompany = sanitizeIdentityField(rec.companyName) || null;
+  const cleanSender = sanitizeIdentityField(rec.senderName) || null;
+  const cleanCustomerName = sanitizeIdentityField(rec.customerName) || null;
+  const addrInfo = sanitizeAddressField(rec.address);
+  const cleanAddress = addrInfo.address || null;
   const safeObj = {
     id: rec.id,
     status: rec.status,
     kind: rec.kind,
     customerRef: maskPhoneForAudit(rec.customerPhone),
-    customerName: rec.customerName,
-    customerNo: rec.customerNo,
-    companyName: rec.companyName,
+    customerName: cleanCustomerName,
+    customerNo: cleanCustomerNo,
+    companyName: cleanCompany,
     customerMatchStatus: rec.customerMatchStatus || 'unmatched',
     customerMatchSource: rec.customerMatchSource,
     matchSource: rec.matchSource || 'none',
@@ -106,7 +120,8 @@ export function sanitizeMonitorForBridge(
     sourceGroupName: rec.sourceGroupName,
     sourceChannel: rec.sourceChannel,
     waMessageId: rec.waMessageId || rec.sourceMessageId,
-    senderName: rec.senderName,
+    senderName: cleanSender,
+    senderRole: rec.senderRole,
     receivedAt: rec.receivedAt || rec.createdAt,
     intakeType: rec.intakeType,
     intakeStatus: rec.intakeStatus,
@@ -127,7 +142,7 @@ export function sanitizeMonitorForBridge(
     normalizedLines: rec.normalizedLines,
     unrecognizedItems: rec.unrecognizedItems,
     depositsSummary: rec.depositsSummary,
-    address: rec.address,
+    address: cleanAddress,
     unloadingType: rec.unloadingType,
     requestedTime: rec.requestedTime,
     comaxOrderNumber: rec.comaxOrderNumber,
@@ -146,6 +161,8 @@ export function isPersonalMonitorRecord(
   rec: OrderMonitorRecord,
   contactsByKey?: Map<string, ContactMemoryDocument>,
 ): boolean {
+  if (rec.scope === 'personal') return true;
+  if (isPrivateNonBusinessRole(rec.senderRole)) return true;
   if (isPersonalContactIdentifier(rec.customerPhone, contactsByKey)) return true;
   if (isPersonalContactIdentifier(rec.chatId, contactsByKey)) return true;
   const hayParts = [
@@ -175,7 +192,11 @@ export function filterAndSanitizeMonitors(
 ): Array<Record<string, unknown>> {
   const includePersonal = options.includePersonal === true;
   return monitors
-    .filter((m) => includePersonal || !isPersonalMonitorRecord(m, contactsByKey))
+    .filter((m) => {
+      if (m.quarantined || m.legacySuspect) return false;
+      if (includePersonal) return true;
+      return !isPersonalMonitorRecord(m, contactsByKey);
+    })
     .map((m) => sanitizeMonitorForBridge(m, options));
 }
 
@@ -187,8 +208,10 @@ export function filterAndSanitizeInquiries(
   const includePersonal = options.includePersonal === true;
   return inquiries
     .filter((inq) => {
+      if (inq.quarantined || inq.legacySuspect) return false;
       if (includePersonal) return true;
-      if (inq.privateForRami) return false;
+      if (inq.privateForRami || inq.scope === 'personal') return false;
+      if (isPrivateNonBusinessRole(inq.senderRole)) return false;
       if (isPersonalContactIdentifier(inq.phoneKey, contactsByKey)) return false;
       if (inq.chatId && isPersonalContactIdentifier(inq.chatId, contactsByKey)) return false;
       const fields = [
@@ -324,7 +347,18 @@ export function findPrivacyViolationPath(payload: unknown): string | null {
       }
       return null;
     }
-    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    const obj = node as Record<string, unknown>;
+    if (obj.quarantined === true || obj.legacySuspect === true) return `${curPath}:quarantined_record`;
+    if (obj.privateForRami === true || obj.scope === 'personal') return `${curPath}:private_scope`;
+    if (typeof obj.senderRole === 'string' && isPrivateNonBusinessRole(obj.senderRole)) {
+      return `${curPath}:private_sender_role`;
+    }
+    for (const idField of ['senderName', 'customerName', 'companyName', 'address']) {
+      if (typeof obj[idField] === 'string' && (isVcardContent(obj[idField] as string) || isTranscriptionOrSummaryHeader(obj[idField] as string))) {
+        return `${curPath}.${idField}:polluted_identity_field`;
+      }
+    }
+    for (const [k, v] of Object.entries(obj)) {
       const nextPath = curPath ? `${curPath}.${k}` : k;
       if (FORBIDDEN_BRIDGE_KEYS.has(k)) return `${nextPath}:forbidden_key`;
       const res = walk(v, nextPath);

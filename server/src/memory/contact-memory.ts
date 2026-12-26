@@ -1,5 +1,10 @@
 import type { ContactCircle, ContactMemoryDocument, ContactTurnRecord } from '../types/index.ts';
 import { readJsonFile, resolveSafePath, writeJsonAtomic } from './json-atomic.ts';
+import {
+  JULIE_RULING_PREFERENCES,
+  JULIE_RULING_RELATIONSHIP_NOTES,
+  JULIE_RULING_TONE_RULES,
+} from '../core/julie-custody-policy.ts';
 
 export const JULIE_CANONICAL_PHONE = '972508898001';
 export const JULIE_LINKED_LID = '174921535742203@lid';
@@ -397,9 +402,9 @@ export class ContactMemoryStore {
       isHarel: false,
       isPersonalOnly: true,
       personal_context: {
-        relationshipNotes: 'אישי בלבד / משפחה — אם התאומים ניל ואדל (נולדו 27/01/2021). זמני שהות: שני 15:00, סופ״ש עד שבת 19:00.',
-        toneRules: 'ימי שישי רגישים — תגובות רגועות, ענייניות, ללא ויכוחים וללא חשיפת מיקום ראמי. חסימה עסקית מוחלטת.',
-        preferences: 'ענייני כספים ומשפטי מועברים ישירות לראמי.',
+        relationshipNotes: JULIE_RULING_RELATIONSHIP_NOTES,
+        toneRules: JULIE_RULING_TONE_RULES,
+        preferences: JULIE_RULING_PREFERENCES,
       },
       conversation_state: {
         stage: 'STAGE_4',

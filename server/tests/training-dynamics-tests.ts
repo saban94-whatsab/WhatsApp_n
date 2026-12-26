@@ -388,8 +388,13 @@ export async function runTrainingDynamicsTests(): Promise<void> {
         },
       ],
     };
+    const hygieneSnippet = extractStandaloneFn(
+      standaloneSrc,
+      'const PRIVATE_NON_BUSINESS_ROLE_SET_SERVER',
+      'function getConfiguredSenderIdentitiesServer()',
+    );
     vm.createContext(sandbox);
-    vm.runInContext(`${addrSnippet}\n${opSnippet}\n${aggSnippet}`, sandbox);
+    vm.runInContext(`${hygieneSnippet}\n${addrSnippet}\n${opSnippet}\n${aggSnippet}`, sandbox);
 
     const vmExtract = sandbox.extractHebrewAddressFromTextServer as (t: string) => { address: string; partial: boolean; missingFields: string[] };
     const vmOp = sandbox.isOperationalLineServer as (t: string) => boolean;

@@ -15,6 +15,12 @@ import {
   toOrderedRowValues,
 } from './google-sheets-orders.ts';
 import { extractHebrewAddressFromText } from '../core/address-extractor.ts';
+import {
+  isAbsurdOrMetadataQty,
+  isTranscriptionOrSummaryHeader,
+  isVcardContent,
+  sanitizeAddressField,
+} from '../core/intake-hygiene.ts';
 
 const SELF_ECHO_PATTERNS = [
   /מס['׳]?\s*לקוח\s*קומקס\s*:/i,
@@ -353,7 +359,7 @@ export class OrderNormalizer {
     const parsedAddr = input.address
       ? extractHebrewAddressFromText(`כתובת: ${input.address}`)
       : extractHebrewAddressFromText(rawText);
-    const address = input.address || parsedAddr.address;
+    const address = sanitizeAddressField(input.address || parsedAddr.address).address || '';
     const addressPartial = parsedAddr.partial;
     const addressMissingHouseNumber = parsedAddr.missingHouseNumber;
     const unloadingType = input.unloadingType || extractUnloading(rawText);
@@ -411,12 +417,16 @@ export class OrderNormalizer {
     let lineNumber = 0;
 
     // Stage B: Full product normalization against מילון_לוגסטי with strict schema & guardrails
+    const rawTextIsVcard = isVcardContent(rawText);
     for (const rawLine of rawLines) {
+      if (rawTextIsVcard || isVcardContent(rawLine) || isTranscriptionOrSummaryHeader(rawLine)) {
+        continue;
+      }
       if (isMetadataLine(rawLine, senderName)) {
         continue;
       }
       const cleanLine = stripLeadingSerialPrefix(rawLine);
-      if (!cleanLine || isMetadataLine(cleanLine, senderName)) {
+      if (!cleanLine || isMetadataLine(cleanLine, senderName) || isVcardContent(cleanLine) || isTranscriptionOrSummaryHeader(cleanLine)) {
         continue;
       }
       if (isOperationalLine(cleanLine)) {
@@ -472,7 +482,13 @@ export class OrderNormalizer {
           reviewReasons.push(`יחידת מידה חשודה ("${qtyResult.unitHint}") אינה תואמת את יחידת הקטלוג ("${match.product.unit}")`);
         }
 
-        const isOk = !kwMismatch && !lowConfidence && !missingQty && !isAmbiguousCement && !unverifiedKgConversion && !unitMismatch;
+        const qtyGuard =
+          qty !== null ? isAbsurdOrMetadataQty(qty, cleanLine, qtyResult.unitHint) : { suspicious: false, reason: '' };
+        if (qtyGuard.suspicious) {
+          suspiciousUnitLines = true;
+          reviewReasons.push(qtyGuard.reason || 'כמות חשודה / לא סבירה — לא אושרה אוטומטית');
+        }
+        const isOk = !kwMismatch && !lowConfidence && !missingQty && !qtyGuard.suspicious && !isAmbiguousCement && !unverifiedKgConversion && !unitMismatch;
         const status: NormalizedLineStatus = isOk ? 'OK' : 'MANUAL_REVIEW';
         // Never present unverified / low-confidence / mismatched / ambiguous SKU as verified!
         const verifiedSku = kwMismatch || lowConfidence || isAmbiguousCement ? null : match.product.sku;

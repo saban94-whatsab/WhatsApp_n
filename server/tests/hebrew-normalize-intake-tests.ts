@@ -135,11 +135,14 @@ export async function runHebrewNormalizeIntakeTests(): Promise<void> {
       await booted.engine.groupIntake.waitForIdle();
       assert.equal(failResult.accepted, true, 'Normalization failure must NOT drop customer message');
       const fallbackMonitors = booted.engine.monitors.listMonitors(50).filter((m) => m.waMessageId === failNormId);
-      assert.equal(fallbackMonitors.length, 1, 'Expected fallback monitor record created on normalizer error');
-      assert.equal(fallbackMonitors[0]?.intakeStatus, 'MANUAL_REVIEW');
+      assert.equal(fallbackMonitors.length, 0, 'Normalization failure must NOT default to an order monitor');
+      const fallbackInquiries = booted.engine.monitors.listInquiries(true).filter((i) => i.waMessageId === failNormId);
+      assert.equal(fallbackInquiries.length, 1, 'Expected conservative fallback inquiry record created on normalizer error');
+      assert.equal(fallbackInquiries[0]?.intakeType, 'inquiry');
+      assert.equal(fallbackInquiries[0]?.intakeStatus, 'MANUAL_REVIEW');
       assert.ok(
-        String(fallbackMonitors[0]?.rawRequestText || '').includes(rawFailText),
-        'Original raw text must be preserved in fallback MANUAL_REVIEW record',
+        String(fallbackInquiries[0]?.summary || '').includes(rawFailText),
+        'Original raw text must be preserved in fallback MANUAL_REVIEW inquiry',
       );
       const normFailureExcs = booted.engine.groupIntake
         .getExceptions(100)

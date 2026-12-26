@@ -6,7 +6,7 @@ export function generateFullNoaServerMjs(
 ): string {
   const embeddedConfig = JSON.stringify(
     {
-      version: config.version,
+      version: Math.max(163, Number(config.version || 0)),
       brainProvider: config.brainProvider,
       brainModel: config.brainModel,
       temperaturePercent: config.temperaturePercent,
@@ -495,20 +495,197 @@ function isMursiContactServer(contactDoc = null, profile = null) {
   return /מורסי|מרוסי|אבו\\s*ודיע|mursi|abu\\s*wadia/.test(hay);
 }
 
-function getJulieCustodyServerSnapshot() {
-  const il = nowIL();
-  const parts = String(il.hm || '00:00').split(':');
-  const mins = (Number(parts[0] || 0) * 60) + Number(parts[1] || 0);
-  const isWeekendWithRami = il.dow === 5 || (il.dow === 6 && mins < 19 * 60);
-  const isMondayAfternoonWithRami = il.dow === 1 && mins >= 15 * 60;
-  const isFridaySensitive = il.dow === 5;
-  return {
+function getJulieFridayIndexInMonthServer(dayOfMonth) {
+  const d = Math.floor(Number(dayOfMonth) || 0);
+  if (d < 1 || d > 31) return 0;
+  return Math.floor((d - 1) / 7) + 1;
+}
+
+function getJulieIsraelDatePartsServer(dateObj) {
+  const target = dateObj instanceof Date ? dateObj : (dateObj ? new Date(dateObj) : new Date());
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Jerusalem',
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    weekday: 'short'
+  }).formatToParts(target).map((x) => [x.type, x.value]));
+  const year = Number(p.year) || 1970;
+  const month = Number(p.month) || 1;
+  const day = Number(p.day) || 1;
+  const hourRaw = String(p.hour || '00');
+  const hour = hourRaw === '24' ? '00' : hourRaw.padStart(2, '0');
+  const minute = String(p.minute || '00').padStart(2, '0');
+  const dow = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }[p.weekday] ?? 0;
+  const dateIso = \`\${String(year).padStart(4, '0')}-\${String(month).padStart(2, '0')}-\${String(day).padStart(2, '0')}\`;
+  return { year, month, day, dow, hm: \`\${hour}:\${minute}\`, dateIso };
+}
+
+function getJulieCustodyServerSnapshot(dateOverride = null) {
+  const il = getJulieIsraelDatePartsServer(dateOverride);
+  const base = {
+    dateIso: il.dateIso,
+    year: il.year,
+    month: il.month,
+    day: il.day,
     dow: il.dow,
     hm: il.hm,
-    isWeekendWithRami,
-    isMondayAfternoonWithRami,
-    isFridaySensitive
+    returnLocation: 'קלנסווה',
+    isFridaySensitive: il.dow === 5,
+    rulingRef: 'תיק 3122/2025 (28/10/2026)'
   };
+  if (il.dow === 1) {
+    return {
+      ...base,
+      fridayWeekOfMonth: null,
+      status: 'monday_regular',
+      pickupStartTime: null,
+      returnTime: '19:00',
+      returnLabel: 'היום עד 19:00',
+      manualReview: false
+    };
+  }
+  if (il.dow === 5) {
+    const fridayWeek = getJulieFridayIndexInMonthServer(il.day);
+    if (fridayWeek === 1 || fridayWeek === 3) {
+      return {
+        ...base,
+        fridayWeekOfMonth: fridayWeek,
+        status: 'friday_week_1_3',
+        pickupStartTime: '10:30',
+        returnTime: '20:30',
+        returnLabel: 'היום עד 20:30',
+        manualReview: false
+      };
+    }
+    if (fridayWeek === 2 || fridayWeek === 4) {
+      return {
+        ...base,
+        fridayWeekOfMonth: fridayWeek,
+        status: 'friday_week_2_4',
+        pickupStartTime: '15:00',
+        returnTime: 'שבת 18:30',
+        returnLabel: 'מחר (שבת) עד 18:30',
+        manualReview: false
+      };
+    }
+    return {
+      ...base,
+      fridayWeekOfMonth: fridayWeek,
+      status: 'MANUAL_REVIEW',
+      pickupStartTime: null,
+      returnTime: null,
+      returnLabel: '',
+      manualReview: true
+    };
+  }
+  if (il.dow === 6) {
+    const yesterday = new Date(Date.UTC(il.year, il.month - 1, il.day - 1, 12, 0, 0));
+    const fridayWeek = getJulieFridayIndexInMonthServer(yesterday.getUTCDate());
+    if (fridayWeek === 2 || fridayWeek === 4) {
+      return {
+        ...base,
+        fridayWeekOfMonth: fridayWeek,
+        status: 'saturday_week_2_4',
+        pickupStartTime: null,
+        returnTime: '18:30',
+        returnLabel: 'היום (שבת) עד 18:30',
+        manualReview: false
+      };
+    }
+    if (fridayWeek === 5) {
+      return {
+        ...base,
+        fridayWeekOfMonth: fridayWeek,
+        status: 'MANUAL_REVIEW',
+        pickupStartTime: null,
+        returnTime: null,
+        returnLabel: '',
+        manualReview: true
+      };
+    }
+  }
+  return {
+    ...base,
+    fridayWeekOfMonth: null,
+    status: 'with_mother',
+    pickupStartTime: null,
+    returnTime: null,
+    returnLabel: '',
+    manualReview: false
+  };
+}
+
+function classifyJulieIntentServer(rawText = '') {
+  const text = String(rawText || '').trim();
+  if (!text) return 'general';
+  if (/מזונות|כסף|תשלום|שקל|ש["״]ח|העברה\\s*בנקאית|צ["״]ק|משפט|בית\\s*דין|בית\\s*משפט|עו["״]ד|עורך\\s*דין|עורכת\\s*דין|משמורת|תביעה|תוספת|הסלמה|ויכוח|סכום|חוזה|קומקס|הזמנה|חשבונית|קבלה|הוצאות|חצי|השתתפות|מחיר/i.test(text)) {
+    return 'legal_financial_escalation';
+  }
+  if (/איחור|מאחר|תאחר|אתעכב|נתעכב|עיכוב|פקק|לא\\s*אספיק|לא\\s*יספיק|באיחור/i.test(text)) {
+    return 'delay';
+  }
+  if (/חג|חגים|עיד|פסח|סוכות|רמדאן|טיסה|נסיעה|חו["״]ל|חופשה|דרכון|לינה\\s*נוספת|החלפת\\s*יום|חריג/i.test(text)) {
+    return 'holiday_or_travel';
+  }
+  if (/מה\\s*שלום\\s*(?:הילדים|ניל|אדל)|איך\\s*(?:הילדים|ניל|אדל)|מה\\s*מצב\\s*(?:הילדים|ניל|אדל)|הם\\s*בסדר|ניל\\s*ואדל\\s*בסדר|הילדים\\s*בסדר|הכל\\s*בסדר\\s*איתם/i.test(text)) {
+    return 'kids_status';
+  }
+  if (/מתי\\s*(?:הילדים\\s*)?(?:חוזרים|תחזיר|מחזיר|יחזרו|מחזירים|לחזור)|מתי\\s*ה?חזרה|שעת\\s*ה?חזרה|עד\\s*מתי|איפה\\s*הילדים|היכן\\s*הילדים|לו["״]ז\\s*(?:היום|שישי|שני|שבת)/i.test(text)) {
+    return 'return_time';
+  }
+  if (/מתי\\s*(?:ה?איסוף|אוסף|תאסוף|לאסוף)|שעת\\s*(?:ה?איסוף|התחלה)/i.test(text)) {
+    return 'pickup_time';
+  }
+  return 'general';
+}
+
+function buildJulieDeterministicReplyServer(rawText = '', dateOverride = null) {
+  const snapshot = getJulieCustodyServerSnapshot(dateOverride);
+  const intent = classifyJulieIntentServer(rawText);
+  if (intent === 'legal_financial_escalation') {
+    return { reply: "שלום ג'ולי, רשמתי את ההודעה והעברתי אותה ישירות לראמי להמשך טיפול.", status: 'HANDOFF', requiresRamiHandoff: true, intent, snapshot, reason: 'julie_legal_financial_handoff' };
+  }
+  if (intent === 'delay') {
+    return { reply: "שלום ג'ולי, רשמתי את העדכון והעברתי אותו מיד לראמי. לא תיקבע שעה חדשה ללא אישור ישיר ממנו.", status: 'HANDOFF', requiresRamiHandoff: true, intent, snapshot, reason: 'julie_delay_handoff' };
+  }
+  if (intent === 'holiday_or_travel') {
+    return { reply: "שלום ג'ולי, חגים ונסיעות מטופלים רק לפי פסק הדין ובתיאום מראש מול ראמי. העברתי לו את הפנייה.", status: 'HANDOFF', requiresRamiHandoff: true, intent, snapshot, reason: 'julie_holiday_travel_handoff' };
+  }
+  if (intent === 'kids_status') {
+    return { reply: 'ניל ואדל בסדר, תודה. מסר מראמי.', status: 'OK', requiresRamiHandoff: false, intent, snapshot, reason: 'julie_kids_status' };
+  }
+  if (intent === 'return_time' || intent === 'pickup_time') {
+    if (snapshot.manualReview) {
+      return { reply: "שלום ג'ולי, מדובר בשישי שבוע 5. העברתי את הפנייה לראמי לבדיקה ותיאום ישיר (MANUAL_REVIEW).", status: 'MANUAL_REVIEW', requiresRamiHandoff: true, intent, snapshot, reason: 'julie_friday_week_5_manual_review' };
+    }
+    if (snapshot.status === 'monday_regular') {
+      if (intent === 'pickup_time') {
+        return { reply: "שלום ג'ולי, לפי פסק הדין ביום שני האיסוף הוא אחרי סיום הלימודים וההחזרה לביתך בקלנסווה עד 19:00. שעת התחלה מדויקת תתואם ישירות מול ראמי.", status: 'OK', requiresRamiHandoff: false, intent, snapshot, reason: 'julie_monday_pickup' };
+      }
+      return { reply: "שלום ג'ולי, אחזיר את ניל ואדל היום עד 19:00 לפי פסק הדין.", status: 'OK', requiresRamiHandoff: false, intent, snapshot, reason: 'julie_monday_return' };
+    }
+    if (snapshot.status === 'friday_week_1_3') {
+      if (intent === 'pickup_time') {
+        return { reply: \`שלום ג'ולי, לפי פסק הדין ביום שישי זה (שבוע \${snapshot.fridayWeekOfMonth}) השהות היא בין 10:30 ל-20:30.\`, status: 'OK', requiresRamiHandoff: false, intent, snapshot, reason: 'julie_friday_w13_pickup' };
+      }
+      return { reply: "שלום ג'ולי, אחזיר את ניל ואדל היום עד 20:30 לפי פסק הדין.", status: 'OK', requiresRamiHandoff: false, intent, snapshot, reason: 'julie_friday_w13_return' };
+    }
+    if (snapshot.status === 'friday_week_2_4') {
+      if (intent === 'pickup_time') {
+        return { reply: \`שלום ג'ולי, לפי פסק הדין ביום שישי זה (שבוע \${snapshot.fridayWeekOfMonth}) השהות היא מיום שישי ב-15:00 עד שבת ב-18:30.\`, status: 'OK', requiresRamiHandoff: false, intent, snapshot, reason: 'julie_friday_w24_pickup' };
+      }
+      return { reply: "שלום ג'ולי, אחזיר את ניל ואדל מחר (שבת) עד 18:30 לפי פסק הדין.", status: 'OK', requiresRamiHandoff: false, intent, snapshot, reason: 'julie_friday_w24_return' };
+    }
+    if (snapshot.status === 'saturday_week_2_4') {
+      return { reply: "שלום ג'ולי, אחזיר את ניל ואדל היום (שבת) עד 18:30 לפי פסק הדין.", status: 'OK', requiresRamiHandoff: false, intent, snapshot, reason: 'julie_saturday_w24_return' };
+    }
+    return { reply: "שלום ג'ולי, לפי פסק הדין ניל ואדל אמורים להיות איתך ביום זה, אלא אם תואם אחרת מול ראמי. תרצי שאעביר לו הודעה?", status: 'OK', requiresRamiHandoff: false, intent, snapshot, reason: 'julie_non_custody_day' };
+  }
+  return { reply: "שלום ג'ולי, ההודעה התקבלה. בנושאי ילדים, לו״ז או בריאות אפשר לכתוב כאן ואעביר לראמי במידת הצורך.", status: 'OK', requiresRamiHandoff: false, intent: 'general', snapshot, reason: 'julie_general_personal' };
 }
 
 function stripInvisibleDirectionMarksServer(raw = '') {
@@ -4217,15 +4394,15 @@ function reconcileJulieContactOnDisk() {
       lastOrderAt: '',
     },
     personal_context: {
-      relationshipNotes: 'גרושתו של ראמי ואם התאומים ניל ואדל (נולדו 27/01/2021). ניל (Neil): סקרן וחושב לעומק. אדל (Adele): נסיכה (اميره), קוראת לראמי "סוכר" (سكر), ואוהבת את נועה. זמני שהות קבועים: ימי שני — ראמי אוסף מהגן ב-15:00; סוף שבוע — מיום שישי עד שבת ב-19:00 אצל ראמי. רגישות מיוחדת בימי שישי: יום רגיש — תגובות רגועות, ענייניות, ללא ויכוחים וללא הצפת מידע. פרטיות: מידע על הילדים נמסר רק כש-find_customer הוא של ג׳ולי; לעולם לא לחשוף היכן ראמי נמצא.',
-      preferences: 'חסימה עסקית מוחלטת: בלי תפריט עסקי, בלי כפתורי הזמנה ובלי חומרי בניין — גם על "שלום". שאלת "איפה הילדים?": בסופ"ש (שישי–שבת 19:00) -> "היי ג׳ולי 🌸 ניל ואדל נמצאים כרגע עם ראמי כחלק מזמני השהות של סוף השבוע (אצלו עד שבת ב-19:00). הכל בסדר גמור והם נהנים יחד."; שני מ-15:00 -> "שלום ג׳ולי 🌸 הילדים עם ראמי, נאספו מהגן ב-15:00 כמתוכנן והכל מצוין."; אחר -> "שלום ג׳ולי 🌸 לפי הלוז הקבוע הילדים אמורים להיות איתך, אלא אם תואם אחרת מול ראמי. תרצי שאעביר לו הודעה?". איסוף ימי שני: "בימי שני האיסוף של ניל ואדל מהגן מתוכנן כרגיל לשעה 15:00 על ידי ראמי.". כספים/משפטי: להעביר מיד לראמי (handoff_to_human).',
-      toneRules: 'מול ג׳ולי: חם, מכבד, רגוע ומרגיע (וברוח טובה כשהשיחה חיובית), לשון נקבה, ורגוע במיוחד בימי שישי ללא ויכוחים. מול ראמי: דיסקרטי, מסודר וברור, עם התראה מידית כשעולה נושא כספי/משפטי או שינוי בלו״ז איסוף.',
+      relationshipNotes: 'אישי בלבד / משפחה — ג׳ולי משמורנית ואם התאומים ניל ואדל (נולדו 27/01/2021). מקור מחייב: בית הדין השרעי בטייבה, תיק 3122/2025, פסק דין 28/10/2026, קאדי ד"ר עסאם סעיד אבו עלו. זמני שהות לפי פסק הדין בלבד: יום שני — איסוף אחרי סיום הלימודים (שעת התחלה טרם ניתנה, לא לקבוע שעת התחלה), החזרה לבית האם בקלנסווה עד 19:00; שישי שבוע 1 ו-3 בכל חודש — 10:30–20:30; שישי שבוע 2 ו-4 בכל חודש — שישי 15:00 עד שבת 18:30; שישי שבוע 5 — MANUAL_REVIEW (לא לנחש ולא לענות שעה). מספר השבוע נקבע לפי מספר יום השישי בחודש. חגים ונסיעות: רק לפי פסק הדין ותיאום מראש, בלי ניחוש. היומן של ראמי מכיל 48 אירועי שישי תקינים לשנה קדימה. פרטיות: מידע על הילדים נמסר רק לג׳ולי; לעולם לא לחשוף היכן ראמי נמצא.',
+      preferences: 'חסימה עסקית מוחלטת: בלי תפריט עסקי, בלי כפתורי הזמנה ובלי חומרי בניין — גם על "שלום". נושאים מותרים בלבד: ילדים, לו״ז ובריאות. שאלת חזרה: יום שני -> "שלום ג\\'ולי, אחזיר את ניל ואדל היום עד 19:00 לפי פסק הדין." (ללא קביעת שעת איסוף התחלתית); שישי שבוע 1/3 -> "שלום ג\\'ולי, אחזיר את ניל ואדל היום עד 20:30 לפי פסק הדין."; שישי שבוע 2/4 -> "שלום ג\\'ולי, אחזיר את ניל ואדל מחר (שבת) עד 18:30 לפי פסק הדין."; שבת אחרי שישי שבוע 2/4 -> "שלום ג\\'ולי, אחזיר את ניל ואדל היום (שבת) עד 18:30 לפי פסק הדין."; שישי שבוע 5 -> MANUAL_REVIEW ללא ציון שעה והעברה לראמי. שאלת מצב הילדים -> "ניל ואדל בסדר, תודה. מסר מראמי.". איחור צפוי -> אין להבטיח שעה חדשה בלי אישור ראמי, להעביר מיד לראמי. כספים/משפטי/חריג/הסלמה/חגים ונסיעות -> ללא מענה אוטונומי והתחייבות, העברה לראמי (handoff_to_human).',
+      toneRules: 'מול ג׳ולי: מכבד, רגוע, קצר וטכני בלבד (לשון נקבה). רק ילדים, לו״ז ובריאות. ללא תפריט עסקי, ללא התחייבות כספית או משפטית וללא ויכוחים. לא לחשוף מיקום פיזי של ראמי. בשישי שבוע 5 — MANUAL_REVIEW בלי שעה.',
       lastPersonalNoteAt: nowIso,
     },
     conversation_state: {
       ...(merged.conversation_state || {}),
       stage: 'PERSONAL',
-      lastIntent: merged.conversation_state?.lastIntent || 'JULIE_PERSONAL_VERIFIED',
+      lastIntent: merged.conversation_state?.lastIntent || 'JULIE_RULING_3122_2025_UPDATED',
       sharedLocation: null,
       lastSeenAt: merged.conversation_state?.lastSeenAt || nowIso,
       messageCount: Math.max(Number(merged.conversation_state?.messageCount || 0), Array.isArray(merged.recent_turns) ? merged.recent_turns.length : 0),
@@ -4236,9 +4413,13 @@ function reconcileJulieContactOnDisk() {
 
   linkContactAliases(JULIE_CANONICAL_PHONE, combinedRawIds);
   saveContactMemory(finalized, { syncCloud: false });
-  if (lidDisk) {
-    try { fs.unlinkSync(contactFilePath('lid_' + JULIE_LID_DIGITS)); } catch (_) {}
-  }
+  // Update both Julie memory files on disk (canonical phone and LID) with Ruling 3122/2025 without deleting the LID record.
+  writeJsonAtomic(contactFilePath('lid_' + JULIE_LID_DIGITS), {
+    ...finalized,
+    phoneKey: JULIE_CANONICAL_PHONE,
+    rawIdentifiers: combinedRawIds,
+    updatedAt: nowIso,
+  });
 
   let closedInquiriesCount = 0;
   if (Array.isArray(agentState.customerInquiries)) {
@@ -4899,7 +5080,127 @@ const DEFAULT_SENDER_IDENTITIES_SERVER = [
   }
 ];
 const INTERNAL_ROLE_SET_SERVER = new Set(['owner', 'management', 'driver', 'staff']);
+const PRIVATE_NON_BUSINESS_ROLE_SET_SERVER = new Set(['personal_family', 'unknown_private']);
 const silentGroupSenderLogServer = [];
+
+const VCARD_CONTENT_RE_SERVER = /(?:^|\\n|\\s)(?:BEGIN:VCARD|END:VCARD|VERSION:\\s*[234]\\.0|FN:|N:[^;\\n]*;|TEL(?:;[^:\\n]*)?:)/i;
+const TRANSCRIPTION_HEADER_RE_SERVER = /(?:תמלול\\s*מלא|פריטים\\s*וכמויות|כתובת\\s*אתר\\s*(?:\\/\\s*עיר\\s*\\/\\s*מיקום)?|סיכום\\s*קצר|סיכום\\s*שיחה|סיכום\\s*הקלטה|פרטי\\s*הזמנה|רשימת\\s*פריטים|ניתוח\\s*הודעה|החזר\\s*:?\\s*1\\)|BEGIN:VCARD|END:VCARD)/i;
+const NO_ADDRESS_DISCLAIMER_RE_SERVER = /(?:אין\\s+ציון\\s+(?:של\\s+)?כתובת|לא\\s+צוין(?:ה)?\\s+כתובת|ללא\\s+כתובת|לא\\s+נמסר(?:ה)?\\s+כתובת|כתובת\\s+לא\\s+ידועה|כתובת\\s+לא\\s+צוינה|לא\\s+קיים|אין\\s+כתובת)/i;
+const EXPLICIT_BUSINESS_ORDER_INTENT_RE_SERVER = /(?:הזמנ|להזמין|צריך|תוציא|שלח|אספק|מחיר|הצעת\\s*מחיר|זמינות|מלאי|מכולה|מנוף|מלט|חול|טיט|סומסום|בלוק|גבס|דבק|רובה|איטונג|סיקה|צינור|ברזל|עץ|פלטה|משטח|בלה|שק|דלי|קרטון|גליל)/i;
+const KNOWN_CITIES_RE_SERVER = /(?:נתניה|קלנסווה|טייבה|טירה|כפר\\s*יונה|קדימה|צורן|אבן\\s*יהודה|תל\\s*מונד|כפר\\s*סבא|רעננה|הרצליה|פתח\\s*תקווה|תל\\s*אביב|חדרה|אור\\s*עקיבא|קיסריה|פרדס\\s*חנה|כרכור|בנימינה|זכרון\\s*יעקב|בת\\s*חפר|כפר\\s*ויתקין|יפו|חולון|בת\\s*ים|ראשון\\s*לציון|רמת\\s*גן|גבעתיים|בני\\s*ברק|הוד\\s*השרון|כפר\\s*קאסם|אלעד|מודיעין|ירושלים|חיפה|עפולה|נהריה|עכו|באר\\s*שבע|אשדוד|אשקלון|רחובות|נס\\s*ציונה|לוד|רמלה|יבנה|ראש\\s*העין)/i;
+
+function isPrivateNonBusinessRoleServer(role) {
+  return PRIVATE_NON_BUSINESS_ROLE_SET_SERVER.has(String(role || '').trim().toLowerCase());
+}
+
+function isVcardContentServer(text) {
+  return VCARD_CONTENT_RE_SERVER.test(String(text || ''));
+}
+
+function isTranscriptionOrSummaryHeaderServer(text) {
+  return TRANSCRIPTION_HEADER_RE_SERVER.test(String(text || ''));
+}
+
+function hasExplicitBusinessOrderIntentServer(text) {
+  const s = String(text || '').trim();
+  if (!s || isVcardContentServer(s)) return false;
+  return EXPLICIT_BUSINESS_ORDER_INTENT_RE_SERVER.test(s);
+}
+
+function sanitizeIdentityFieldServer(value) {
+  const s = String(value || '').replace(/\\s+/g, ' ').trim();
+  if (!s) return null;
+  if (isVcardContentServer(s) || isTranscriptionOrSummaryHeaderServer(s) || NO_ADDRESS_DISCLAIMER_RE_SERVER.test(s)) {
+    return null;
+  }
+  if (/^\\d{7,15}$/.test(s.replace(/[\\s\\-()+]/g, ''))) return null;
+  if (/^(?:new\\s+)?(?:client|contact|lead|user|customer|chat|sender|group|msg)\\s*(?:at\\s+)?id\\b/i.test(s)) return null;
+  return s;
+}
+
+function sanitizeAddressFieldServer(value) {
+  const s = String(value || '').replace(/\\s+/g, ' ').trim();
+  if (!s) return null;
+  if (isVcardContentServer(s) || isTranscriptionOrSummaryHeaderServer(s) || NO_ADDRESS_DISCLAIMER_RE_SERVER.test(s)) {
+    return null;
+  }
+  return s;
+}
+
+function isAbsurdOrMetadataQtyServer(qty, rawLine = '', unit = '') {
+  if (qty === null || qty === undefined || !Number.isFinite(Number(qty))) {
+    return { suspicious: false, reason: '' };
+  }
+  const n = Number(qty);
+  const line = String(rawLine || '').trim();
+  if (isVcardContentServer(line)) {
+    return { suspicious: true, reason: 'שורת VCARD אינה כמות או פריט' };
+  }
+  if (n <= 0) {
+    return { suspicious: true, reason: \`כמות לא תקינה (\${n})\` };
+  }
+  if (Number.isInteger(n) && n >= 1000000) {
+    return { suspicious: true, reason: \`מספר נראה כמו טלפון/מזהה ולא כמות (\${n})\` };
+  }
+  if (Number.isInteger(n) && n >= 2020 && n <= 2035 && !/שק|בלוק|בורג|מסמר|ס["״']?מ|מ["״']?מ/.test(line)) {
+    return { suspicious: true, reason: \`מספר נראה כשנה ולא כמות (\${n})\` };
+  }
+  if (n >= 50000) {
+    return { suspicious: true, reason: \`כמות חריגה/לא סבירה (\${n})\` };
+  }
+  if (/^(?:מכולה|מכולות|משטח|משטחים|בלה|בלות|פלטה|פלטות|מנוף)$/i.test(String(unit || '').trim()) && n > 200) {
+    return { suspicious: true, reason: \`כמות חריגה ליחידה "\${unit}" (\${n})\` };
+  }
+  if (/^(?:דלי|דליים|פח|פחים|קרטון|קרטונים|ג['׳]?ריקן|ג['׳]?ריקנים|גריקן|גריקנים)$/i.test(String(unit || '').trim()) && n > 1000) {
+    return { suspicious: true, reason: \`כמות חריגה ליחידה "\${unit}" (\${n})\` };
+  }
+  if (/^05\\d{8}$/.test(String(Math.trunc(n))) || /^9725\\d{8}$/.test(String(Math.trunc(n)))) {
+    return { suspicious: true, reason: 'מספר טלפון אינו כמות' };
+  }
+  return { suspicious: false, reason: '' };
+}
+
+function deriveStableRecordIdServer(prefix, input = {}) {
+  const waId = String(input.waMessageId || '').trim();
+  const baseKey = waId
+    ? \`wa:\${waId}\`
+    : \`fb:\${String(input.chatId || '').trim()}|\${String(input.timestamp || '').trim()}|\${String(input.text || '').replace(/\\s+/g, ' ').trim().slice(0, 500)}\`;
+  const digest = nodeCrypto.createHash('sha256').update(baseKey).digest('hex').slice(0, 16);
+  return \`\${prefix}_\${digest}\`;
+}
+
+function isSuspiciousLegacyMonitorRecordServer(rec = {}) {
+  const reasons = [];
+  if (isPrivateNonBusinessRoleServer(rec.senderRole)) {
+    reasons.push('private_non_business_role');
+  }
+  if (rec.scope === 'personal') {
+    reasons.push('personal_scope');
+  }
+  const combinedIdentity = [rec.senderName, rec.customerName, rec.companyName, rec.accountName].filter(Boolean).join(' ');
+  if (isVcardContentServer(rec.rawRequestText || '') || isVcardContentServer(combinedIdentity)) {
+    reasons.push('vcard_content');
+  }
+  if (isTranscriptionOrSummaryHeaderServer(combinedIdentity)) {
+    reasons.push('summary_header_in_identity');
+  }
+  if (rec.address && (NO_ADDRESS_DISCLAIMER_RE_SERVER.test(String(rec.address)) || isTranscriptionOrSummaryHeaderServer(String(rec.address)))) {
+    reasons.push('invalid_address_disclaimer');
+  }
+  if (String(rec.customerNo || '').trim() === '601928' && rec.customerMatchStatus !== 'matched') {
+    reasons.push('default_601928_unmatched');
+  }
+  if (rec.customerNo && rec.customerMatchStatus !== 'matched') {
+    reasons.push('customer_no_without_verified_match');
+  }
+  if (Array.isArray(rec.verifiedItems) && rec.verifiedItems.some((v) => isAbsurdOrMetadataQtyServer(v?.qty ?? v?.quantity, v?.rawText || v?.name || '', v?.unit).suspicious)) {
+    reasons.push('absurd_or_metadata_qty');
+  }
+  if (rec.customerMatchStatus && rec.customerMatchStatus !== 'matched' && rec.status === 'approved_for_comax') {
+    reasons.push('invalid_approved_for_comax');
+  }
+  return { suspect: reasons.length > 0, reasons };
+}
 
 function getConfiguredSenderIdentitiesServer() {
   const fromCfg = Array.isArray(LIVE_CONFIG?.routingConfig?.senderIdentities)
@@ -4912,15 +5213,27 @@ function getConfiguredSenderIdentitiesServer() {
     names: Array.isArray(e.names) ? [...e.names] : [],
     groupIds: Array.isArray(e.groupIds) ? [...e.groupIds] : []
   }));
+  // Config-driven personal/family registry (Julie by phone + LID + name).
+  merged.push({
+    role: 'personal_family',
+    displayName: 'Julie (ג׳ולי)',
+    phones: [JULIE_CANONICAL_PHONE, '0' + JULIE_PHONE_SUFFIX],
+    lids: [JULIE_LID_DIGITS, JULIE_LID_DIGITS + '@lid', 'lid_' + JULIE_LID_DIGITS],
+    names: ['גולי', 'ג׳ולי', 'julie', 'julie 🌸'],
+    groupIds: []
+  });
   const envRaw = String(process.env.SENDER_IDENTITIES_JSON || '').trim();
-  if (envRaw) {
+  const personalEnvRaw = String(process.env.PERSONAL_IDENTITIES_JSON || '').trim();
+  for (const [rawJson, allowedRoles] of [[envRaw, INTERNAL_ROLE_SET_SERVER], [personalEnvRaw, PRIVATE_NON_BUSINESS_ROLE_SET_SERVER]]) {
+    if (!rawJson) continue;
     try {
-      const parsed = JSON.parse(envRaw);
+      const parsed = JSON.parse(rawJson);
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
-          if (item && typeof item === 'object' && INTERNAL_ROLE_SET_SERVER.has(String(item.role || '').toLowerCase()) && item.displayName) {
+          const r = String(item?.role || (allowedRoles === PRIVATE_NON_BUSINESS_ROLE_SET_SERVER ? 'personal_family' : '')).toLowerCase();
+          if (item && typeof item === 'object' && allowedRoles.has(r) && item.displayName) {
             merged.push({
-              role: String(item.role).toLowerCase(),
+              role: r,
               displayName: String(item.displayName).trim(),
               phones: Array.isArray(item.phones) ? item.phones.map(String) : [],
               lids: Array.isArray(item.lids) ? item.lids.map(String) : [],
@@ -5003,7 +5316,7 @@ function resolveSenderIdentityServer({
           displayName: entry.displayName,
           matchedBy: 'lid',
           maskedPhone: entry.maskedPhone || maskedPhone,
-          isInternal: true
+          isInternal: INTERNAL_ROLE_SET_SERVER.has(entry.role)
         };
       }
     }
@@ -5019,7 +5332,7 @@ function resolveSenderIdentityServer({
           displayName: entry.displayName,
           matchedBy: 'phone',
           maskedPhone: entry.maskedPhone || maskedPhone,
-          isInternal: true
+          isInternal: INTERNAL_ROLE_SET_SERVER.has(entry.role)
         };
       }
     }
@@ -5032,7 +5345,7 @@ function resolveSenderIdentityServer({
           displayName: entry.displayName,
           matchedBy: 'phone',
           maskedPhone: entry.maskedPhone,
-          isInternal: true
+          isInternal: INTERNAL_ROLE_SET_SERVER.has(entry.role)
         };
       }
     }
@@ -5049,7 +5362,7 @@ function resolveSenderIdentityServer({
             displayName: entry.displayName,
             matchedBy: 'name',
             maskedPhone: entry.maskedPhone || maskedPhone,
-            isInternal: true
+            isInternal: INTERNAL_ROLE_SET_SERVER.has(entry.role)
           };
         }
       }
@@ -5059,16 +5372,26 @@ function resolveSenderIdentityServer({
   if (isMatchedCustomer) {
     return {
       role: 'customer',
-      displayName: String(senderName || 'לקוח מזוהה').trim(),
+      displayName: sanitizeIdentityFieldServer(senderName) || 'לקוח מזוהה',
       matchedBy: 'customer_registry',
       maskedPhone: '',
       isInternal: false
     };
   }
 
+  if (!gid) {
+    return {
+      role: 'unknown_private',
+      displayName: sanitizeIdentityFieldServer(senderName) || 'פונה פרטי לא מזוהה',
+      matchedBy: 'default_unknown_private',
+      maskedPhone,
+      isInternal: false
+    };
+  }
+
   return {
     role: 'new_contact',
-    displayName: String(senderName || 'איש קשר חדש').trim(),
+    displayName: sanitizeIdentityFieldServer(senderName) || 'איש קשר חדש',
     matchedBy: 'default_new_contact',
     maskedPhone,
     isInternal: false
@@ -5303,20 +5626,33 @@ function evaluateComaxApprovalGateServer(rec = {}) {
 
 function quarantineLegacyBackfillMonitorsServer() {
   let quarantined = 0;
+  const reasonCounts = {};
   for (const m of orderMonitorsStore) {
-    const isGroupRecord = Boolean(m.sourceGroupId || m.triggerSource === 'whatsapp_orders_group' || m.sourceChannel === 'whatsapp_group');
-    if (!isGroupRecord) continue;
     const missingMatchStatus = !m.customerMatchStatus;
     const gate = evaluateComaxApprovalGateServer(m);
     const invalidApproved = m.status === 'approved_for_comax' && !gate.allowed;
-    if (missingMatchStatus || invalidApproved) {
+    const legacyCheck = isSuspiciousLegacyMonitorRecordServer(m);
+    if (missingMatchStatus || invalidApproved || legacyCheck.suspect) {
+      const reasons = Array.from(new Set([
+        ...(missingMatchStatus ? ['missing_match_status'] : []),
+        ...(invalidApproved ? ['invalid_approved_for_comax'] : []),
+        ...legacyCheck.reasons
+      ]));
       if (!m.customerMatchStatus) m.customerMatchStatus = 'unmatched';
       if (!m.matchSource) m.matchSource = 'none';
+      if (m.customerMatchStatus !== 'matched' && m.customerNo) {
+        m.customerNo = '';
+        m.comaxCustomerId = '';
+      }
       if (m.status === 'approved_for_comax') {
         m.status = 'pending_rami_approval';
         m.statusLabel = getOrderMonitorStatusLabelServer(m.status);
       }
       m.intakeStatus = 'MANUAL_REVIEW';
+      m.legacySuspect = true;
+      m.quarantined = true;
+      m.quarantineReason = reasons.join(',');
+      for (const r of reasons) reasonCounts[r] = (reasonCounts[r] || 0) + 1;
       const updatedGate = evaluateComaxApprovalGateServer(m);
       m.missingFields = Array.from(new Set([...(Array.isArray(m.missingFields) ? m.missingFields : []), ...updatedGate.missingFields]));
       if (!String(m.approvalReason || '').includes(LEGACY_BACKFILL_REVIEW_REASON_SERVER)) {
@@ -5329,10 +5665,51 @@ function quarantineLegacyBackfillMonitorsServer() {
       quarantined += 1;
     }
   }
+  let inquiriesQuarantined = 0;
+  if (Array.isArray(agentState?.customerInquiries)) {
+    for (const inq of agentState.customerInquiries) {
+      const hay = [inq.contactName, inq.senderName, inq.summary].filter(Boolean).join(' ');
+      if (isPrivateNonBusinessRoleServer(inq.senderRole) || isVcardContentServer(hay) || isTranscriptionOrSummaryHeaderServer(inq.contactName || '')) {
+        if (!inq.quarantined) {
+          inq.legacySuspect = true;
+          inq.quarantined = true;
+          inq.quarantineReason = isPrivateNonBusinessRoleServer(inq.senderRole)
+            ? 'private_non_business_role'
+            : (isVcardContentServer(hay) ? 'vcard_content' : 'summary_header_in_identity');
+          inquiriesQuarantined += 1;
+        }
+      }
+    }
+    if (inquiriesQuarantined > 0 && typeof saveAgentState === 'function') {
+      saveAgentState();
+    }
+  }
   if (quarantined > 0) {
     saveOrderMonitorsStore();
   }
-  return { total: orderMonitorsStore.length, quarantined };
+  return { total: orderMonitorsStore.length, quarantined, inquiriesQuarantined, counts: reasonCounts };
+}
+
+function getQuarantineCountsServer() {
+  ensureOrderMonitorsLoaded();
+  const reasonCounts = {};
+  let monitorsQuarantined = 0;
+  for (const m of orderMonitorsStore) {
+    if (m.quarantined || m.legacySuspect) {
+      monitorsQuarantined += 1;
+      const r = String(m.quarantineReason || 'unspecified');
+      reasonCounts[r] = (reasonCounts[r] || 0) + 1;
+    }
+  }
+  const inqs = Array.isArray(agentState?.customerInquiries) ? agentState.customerInquiries : [];
+  const inquiriesQuarantined = inqs.filter((i) => i.quarantined || i.legacySuspect).length;
+  return {
+    monitorsTotal: orderMonitorsStore.length,
+    monitorsQuarantined,
+    inquiriesTotal: inqs.length,
+    inquiriesQuarantined,
+    counts: reasonCounts
+  };
 }
 
 function ensureOrderMonitorsLoaded() {
@@ -5504,6 +5881,7 @@ function stripLeadingSerialPrefixServer(line = '') {
 function isSenderOrMetadataLine(line = '', extraSenderNames = []) {
   const clean = stripInvisibleDirectionMarksServer(line).replace(/^[•*\\-–—]+\\s*/, '').trim();
   if (!clean) return true;
+  if (isVcardContentServer(clean) || isTranscriptionOrSummaryHeaderServer(clean)) return true;
   if (/^[👤📱📞☎️🪪🏢🕒📌💬🧾👥🧭📍⚠️🟠🟢🪵✅📦🚚]/.test(clean)) return true;
   if (SYSTEM_CLIENT_ID_PATTERN_SERVER.test(clean)) return true;
   if (GENERIC_ID_ONLY_PATTERN_SERVER.test(clean)) return true;
@@ -5525,6 +5903,7 @@ function isSenderOrMetadataLine(line = '', extraSenderNames = []) {
 }
 
 function isMetadataOnlyMessageServer(rawText = '', extraSenderNames = []) {
+  if (isVcardContentServer(rawText)) return true;
   const senders = Array.isArray(extraSenderNames) ? extraSenderNames : (extraSenderNames ? [extraSenderNames] : []);
   const lines = stripInvisibleDirectionMarksServer(rawText)
     .replace(/\\r\\n/g, '\\n')
@@ -5623,45 +6002,54 @@ function cleanStreetTextServer(raw = '') {
 }
 
 function parseAddressPartsServer(candidate = '', source = 'explicit_street_city') {
-  const empty = { address: '', street: '', houseNumber: '', city: '', partial: false, missingHouseNumber: false, missingFields: [], source: 'none' };
-  const cleaned = cleanStreetTextServer(candidate);
-  if (!cleaned || cleaned.length < 4) return empty;
+  const empty = { address: '', street: '', houseNumber: '', city: '', partial: false, missingHouseNumber: false, missingCity: false, missingFields: [], source: 'none' };
+  const sanitized = sanitizeAddressFieldServer(candidate);
+  if (!sanitized) return empty;
+  const cleaned = cleanStreetTextServer(sanitized);
+  if (!cleaned || cleaned.length < 4 || NO_ADDRESS_DISCLAIMER_RE_SERVER.test(cleaned)) return empty;
   const cityMatch = cleaned.match(CITY_AT_END_RE_SERVER);
-  const city = cityMatch ? cityMatch[1].trim() : '';
-  const beforeCity = city ? cleaned.slice(0, cityMatch.index).replace(/[,.\\s\\-–—]+$/, '').trim() : cleaned;
+  const city = cityMatch ? cityMatch[1].trim() : (KNOWN_CITIES_RE_SERVER.test(cleaned) ? (cleaned.match(KNOWN_CITIES_RE_SERVER) || [''])[0] : '');
+  const beforeCity = cityMatch ? cleaned.slice(0, cityMatch.index).replace(/[,.\\s\\-–—]+$/, '').trim() : cleaned;
   const houseMatch = beforeCity.match(/^(.*?)\\s+(\\d{1,4}[א-תa-zA-Z]?)\\s*$/);
-  if (houseMatch) {
-    const street = cleanStreetTextServer(houseMatch[1]);
-    const houseNumber = houseMatch[2].trim();
-    if (street.length >= 2 && !/^\\d+$/.test(street)) {
-      return { address: cleaned, street, houseNumber, city, partial: false, missingHouseNumber: false, missingFields: [], source };
-    }
-  }
   const missingFields = [];
-  if (city || /^(?:רחוב|רח['׳]|שדרות|שד['׳]|דרך)\\s+/i.test(beforeCity)) {
-    missingFields.push('חסר מספר בית');
+  let street = '';
+  let houseNumber = '';
+  if (houseMatch) {
+    street = cleanStreetTextServer(houseMatch[1]);
+    houseNumber = houseMatch[2].trim();
+    if (street.length < 2 || /^\\d+$/.test(street)) {
+      street = cleanStreetTextServer(beforeCity);
+      houseNumber = '';
+    }
+  } else {
+    street = cleanStreetTextServer(beforeCity);
   }
+  const missingHouseNumber = !houseNumber && Boolean(city || /^(?:רחוב|רח['׳]|שדרות|שד['׳]|דרך)\\s+/i.test(beforeCity));
+  const missingCity = !city && !/^https?:\\/\\//i.test(cleaned);
+  if (missingHouseNumber) missingFields.push('חסר מספר בית');
+  if (missingCity) missingFields.push('חסרה עיר בכתובת האתר');
   return {
     address: cleaned,
-    street: cleanStreetTextServer(beforeCity),
-    houseNumber: '',
+    street,
+    houseNumber,
     city,
     partial: missingFields.length > 0,
-    missingHouseNumber: missingFields.length > 0,
+    missingHouseNumber,
+    missingCity,
     missingFields,
     source
   };
 }
 
 function extractHebrewAddressFromTextServer(rawText = '') {
-  const empty = { address: '', street: '', houseNumber: '', city: '', partial: false, missingHouseNumber: false, missingFields: [], source: 'none' };
+  const empty = { address: '', street: '', houseNumber: '', city: '', partial: false, missingHouseNumber: false, missingCity: false, missingFields: [], source: 'none' };
   const text = String(rawText || '').trim();
-  if (!text) return empty;
+  if (!text || isVcardContentServer(text)) return empty;
 
   const labeledMatch = text.match(/(?:כתובת|יעד|לאתר|אתר|אספקה\\s+ל)\\s*[:\\-]?\\s*([^\\n;|]{3,80})/i);
   if (labeledMatch) {
     const candidate = labeledMatch[1].replace(/\\s+(?:למחר|היום|מחר|בבוקר|בשעה|בוקר|צהריים|דחוף|מנוף|פריקה).*$/i, '').trim();
-    if (candidate && !ADDRESS_METADATA_GUARD_RE_SERVER.test(candidate)) {
+    if (candidate && sanitizeAddressFieldServer(candidate) && !ADDRESS_METADATA_GUARD_RE_SERVER.test(candidate)) {
       return parseAddressPartsServer(candidate, 'labeled');
     }
   }
@@ -5808,21 +6196,22 @@ function extractOrderMetadataServer(rawText = '') {
       const pHit = extractPhoneFromOrderLineServer(val);
       if (pHit) setPreferredPhone(pHit);
       if (/^לקוח|^חברה|^שם\\s*לקוח/i.test(key)) {
-        const cleanVal = val.replace(/\\([^)]*\\)/g, '').trim();
+        const cleanVal = sanitizeIdentityFieldServer(val.replace(/\\([^)]*\\)/g, '').trim()) || '';
         if (cleanVal && !companyName) companyName = cleanVal;
         if (cleanVal && !accountName) accountName = cleanVal;
         const parenSender = val.match(/שולח\\s*[:\\-]\\s*([^|)]+)/i);
-        if (parenSender && !senderName) senderName = parenSender[1].trim();
+        const cleanParenSender = parenSender ? (sanitizeIdentityFieldServer(parenSender[1].trim()) || '') : '';
+        if (cleanParenSender && !senderName) senderName = cleanParenSender;
       } else if (/שולח|איש\\s*קשר|מזמין|מזהה\\s*שולח/i.test(key)) {
-        const cleanSender = val
+        const cleanSender = sanitizeIdentityFieldServer(val
           .replace(/(?:\\+?972[-\\s]?|0)5\\d[-\\s]?\\d{3}[-\\s]?\\d{4}/g, '')
           .replace(/972\\d{8,10}/g, '')
           .replace(/[|()]+/g, ' ')
           .replace(/\\s+/g, ' ')
-          .trim();
+          .trim()) || '';
         if (cleanSender && !senderName) senderName = cleanSender;
       } else if (/כתובת|אתר|יעד/i.test(key) && !targetSite) {
-        targetSite = val;
+        targetSite = sanitizeAddressFieldServer(val) || '';
       } else if (/פריקה/i.test(key) && !unloadingType) {
         unloadingType = /מנוף/.test(val) ? 'מנוף' : (/רמפה/.test(val) ? 'רמפה' : val);
       }
@@ -6221,7 +6610,8 @@ async function parseOrderMaterialsServer(rawText = '', preExtractedLines = null,
       }
     }
 
-    if (matchedProd && (matchedProd.sku || matchedProd.name) && Number.isFinite(requestedQty) && requestedQty > 0) {
+    const qtyGuard = isAbsurdOrMetadataQtyServer(requestedQty, line, requestedUnit);
+    if (matchedProd && (matchedProd.sku || matchedProd.name) && Number.isFinite(requestedQty) && requestedQty > 0 && !qtyGuard.suspicious) {
       const resolvedSku = String(matchedProd.sku || parsed.explicitSku || '').trim();
       const resolvedName = String(matchedProd.name || cleanedDesc).trim();
       const unitMismatch = isSuspiciousUnitMismatchServer(requestedUnit, matchedProd.unit || '', resolvedName);
@@ -6239,7 +6629,7 @@ async function parseOrderMaterialsServer(rawText = '', preExtractedLines = null,
       );
       if (isDepositLineServer(line, resolvedSku)) sawDepositLine = true;
       verifiedItems.push({
-        id: \`vi_\${Date.now().toString(36)}_\${i}\`,
+        id: deriveStableRecordIdServer('vi', { text: \`\${i}|\${resolvedSku}|\${requestedQty}|\${line}\` }),
         lineNumber: parsed.lineNumber || verifiedItems.length + 1,
         rawText: line,
         sku: resolvedSku || 'GEN',
@@ -6258,15 +6648,16 @@ async function parseOrderMaterialsServer(rawText = '', preExtractedLines = null,
         source: 'logistics_dictionary',
         matchedBy: parsed.explicitSku ? 'exact_sku_and_catalog' : 'catalog_and_dictionary'
       });
-    } else if (!isSenderOrMetadataLine(line, extraSenders)) {
-      const hasValidQty = Number.isFinite(requestedQty) && requestedQty > 0;
+    } else if (!isSenderOrMetadataLine(line, extraSenders) && !isVcardContentServer(line)) {
+      if (qtyGuard.suspicious) suspiciousUnitLines = true;
+      const hasValidQty = Number.isFinite(requestedQty) && requestedQty > 0 && !qtyGuard.suspicious;
       unrecognizedItems.push({
-        id: \`ui_\${Date.now().toString(36)}_\${i}_\${nodeCrypto.randomBytes(2).toString('hex')}\`,
+        id: deriveStableRecordIdServer('ui', { text: \`\${i}|\${line}\` }),
         rawText: line,
         requestedQty: hasValidQty ? requestedQty : null,
         requestedUnit: requestedUnit || '',
         status: 'unrecognized',
-        statusLabel: 'לא מזוהה / לבדיקה',
+        statusLabel: qtyGuard.suspicious ? qtyGuard.reason : 'לא מזוהה / לבדיקה',
         assignedSku: parsed.explicitSku || '',
         assignedName: ''
       });
@@ -6511,6 +6902,7 @@ const groupIntakeState = {
   groupMeta: {},
   exceptions: [],
   lastBackfillAt: null,
+  backfillCheckpointSec: 0,
   reconnectAttempts: 0,
   lastReconnectAt: null,
   lastClientError: null
@@ -6529,6 +6921,7 @@ function loadGroupIntakeState() {
         groupIntakeState.groupMeta = parsed.groupMeta && typeof parsed.groupMeta === 'object' ? parsed.groupMeta : {};
         groupIntakeState.exceptions = Array.isArray(parsed.exceptions) ? parsed.exceptions.slice(0, 200) : [];
         groupIntakeState.lastBackfillAt = parsed.lastBackfillAt || null;
+        groupIntakeState.backfillCheckpointSec = Number(parsed.backfillCheckpointSec || 0);
         groupIntakeState.reconnectAttempts = Number(parsed.reconnectAttempts || 0);
         groupIntakeState.lastReconnectAt = parsed.lastReconnectAt || null;
         groupIntakeState.lastClientError = parsed.lastClientError || null;
@@ -6570,8 +6963,14 @@ function emitGroupIntakeLog(entry) {
 }
 
 function pushGroupIntakeException(kind, groupId, groupName, reason, waMessageId = '') {
+  const id = deriveStableRecordIdServer('gexc', {
+    waMessageId,
+    chatId: groupId,
+    text: \`\${kind}|\${reason}\`
+  });
+  if (groupIntakeState.exceptions.some((e) => e.id === id)) return;
   groupIntakeState.exceptions.unshift({
-    id: 'gexc_' + nodeCrypto.randomBytes(4).toString('hex'),
+    id,
     kind,
     sourceGroupId: groupId || '',
     sourceGroupName: groupName || '',
@@ -6751,11 +7150,18 @@ function classifyIntakeTypeServer({
 
   if (normalizationFailed) {
     return {
-      intakeType: 'order',
+      intakeType: 'inquiry',
       label: 'לבדיקה ידנית',
-      reason: 'כשל בנרמול הודעה — נשמר הטקסט המקורי לבדיקה ידנית',
+      reason: 'כשל בנרמול הודעה — נשמר כפנייה לבדיקה ידנית',
       normalizationFailed: true,
       normalizationError
+    };
+  }
+  if (isVcardContentServer(rawText)) {
+    return {
+      intakeType: 'internal_note',
+      label: 'כרטיס איש קשר',
+      reason: 'כרטיס VCARD/מטא-דאטה — אינו הזמנה או פנייה עסקית'
     };
   }
   if (isDeliveryShareSignal && nonContainerVerified.length === 0) {
@@ -6796,13 +7202,14 @@ function classifyIntakeTypeServer({
 
   const hasExplicitOrderKeywordsAndQty =
     /(?:\\[\\d{3,6}\\]|מק"?ט\\s*\\d{3,6}|\\b(?:מלט|בטון|איטונג|בלוק|בלוקים|חול|שומשום|חצץ|סומסום|מצע|טיט|דבק|סופר\\s*7|ad\\s*700|פח|פלטה|משטח|משטחים|שק|שקים|בלה|בלות|גליל|גלילים|קרטון)\\b)/i.test(norm) &&
+    hasExplicitBusinessOrderIntentServer(norm) &&
     /\\d+/.test(norm);
 
   const isQuestionOrLogistics =
     exceptionType === 'container_swap' ||
     /\\?|מתי\\s*(?:מגיע|יוצא|נכנס)|האם\\s*(?:יש|אפשר|להוסיף|זמין)|בדיקת\\s*(?:זמינות|יתרה|מלאי|מחיר)|תמחור|הצעת\\s*מחיר|עדכון\\s*(?:סידור|סטטוס)|מנוף\\s*זמין|החלפת\\s*מכולה|פינוי\\s*מכולה/i.test(norm);
 
-  if (hasExplicitOrderKeywordsAndQty && !isQuestionOrLogistics) {
+  if (hasExplicitOrderKeywordsAndQty && !isQuestionOrLogistics && (unrecognizedItems || []).length > 0) {
     return {
       intakeType: 'order',
       label: 'הזמנה',
@@ -6818,17 +7225,10 @@ function classifyIntakeTypeServer({
         : 'פנייה תפעולית / שאלת סטטוס, מלאי או תיאום אספקה לטיפול רמי'
     };
   }
-  if ((unrecognizedItems || []).length > 0 && /\\d/.test(norm) && !isDeliveryShareSignal) {
-    return {
-      intakeType: 'order',
-      label: 'הזמנה',
-      reason: \`בקשה עם \${unrecognizedItems.length} שורות/פריטים הדורשים בדיקת מק״ט של ראמי\`
-    };
-  }
   return {
     intakeType: 'inquiry',
     label: 'פניה',
-    reason: 'הודעת קבוצה ללא שורות מק״ט מפורשות — סווג כפנייה לעיון ראמי'
+    reason: 'הודעה ללא שורות מוצר/מק״ט מאומתות — סווגה באופן שמרני כפנייה לעיון ראמי'
   };
 }
 
@@ -6839,12 +7239,13 @@ function shouldNormalizeCustomerInquiryServer(text, effectiveLocation = null, cu
   if (isBotMenuOrSystemMessage(clean)) return false;
   if (isNormalizedOutputSelfLoopServer(clean, { allowComaxRawIngest: false })) return false;
   if (isStickerOrMediaOnlyServer(clean)) return false;
+  if (isVcardContentServer(clean)) return false;
   if (/^(?:שלום|היי|אהלן|בוקר\\s*טוב|צהריים\\s*טובים|ערב\\s*טוב|תודה(?:\\s*רבה)?|אוקיי|סבבה|בסדר|מעולה|כן|לא|יום\\s*טוב)[!.,\\s]*$/i.test(clean)) {
     return false;
   }
   if (effectiveLocation?.mapsUrl) return true;
   if (currentStage === 'NEW_ORDER' || currentStage === 'ASSISTED_ORDER' || currentStage === 'SCHEDULE_DELIVERY') return true;
-  return true;
+  return hasExplicitBusinessOrderIntentServer(clean);
 }
 
 function detectDuplicateUpdateOrSplitServer({ sourceGroupId = '', verifiedItems = [], rawRequestText = '', nowMs = Date.now(), excludeId = '' }) {
@@ -7100,6 +7501,31 @@ async function upsertOrderMonitorFromInput({
     groupId: resolvedGroupId
   });
   const effectiveSenderRole = senderRole || preSenderIdentity.role;
+
+  // Privacy gate: personal_family, unknown_private without explicit business intent, or VCARD-only -> NEVER create business monitor/inquiry/alert!
+  if (
+    isPrivateNonBusinessRoleServer(effectiveSenderRole) &&
+    !(effectiveSenderRole === 'unknown_private' && hasExplicitBusinessOrderIntentServer(rawRequestText))
+  ) {
+    return {
+      __privacySkipped: true,
+      id: '',
+      intakeType: 'internal_note',
+      intakeStatus: 'SKIPPED_DUPLICATE',
+      senderRole: effectiveSenderRole,
+      reason: effectiveSenderRole === 'personal_family' ? 'personal_family_filtered' : 'non_business_private_filtered'
+    };
+  }
+  if (isVcardContentServer(rawRequestText)) {
+    return {
+      __privacySkipped: true,
+      id: '',
+      intakeType: 'internal_note',
+      intakeStatus: 'SKIPPED_DUPLICATE',
+      senderRole: effectiveSenderRole,
+      reason: 'vcard_metadata_ignored'
+    };
+  }
 
   // Owner / Management: silent operational log ONLY, NEVER create inquiry/monitor/card/alert!
   if (effectiveSenderRole === 'owner' || effectiveSenderRole === 'management') {
@@ -7430,7 +7856,7 @@ async function upsertOrderMonitorFromInput({
   }
 
   const finalIntakeType = normalizationFailed
-    ? 'order'
+    ? 'inquiry'
     : staffForwardedOrder
       ? 'order'
       : (intakeType === 'order' || intakeType === 'inquiry' || intakeType === 'delivery_share' || intakeType === 'internal_note')
@@ -7450,17 +7876,26 @@ async function upsertOrderMonitorFromInput({
   });
 
   const hasCraneInItems = verifiedItems.some((v) => v.sku === '18075' || /מנוף/.test(v.name || ''));
-  // NEVER invent address from SKU 18075!
-  const resolvedAddress = String(address || meta.targetSite || '').slice(0, 300);
+  // NEVER invent address from SKU 18075 or disclaimer text!
+  const resolvedAddress = (sanitizeAddressFieldServer(String(address || meta.targetSite || '')) || '').slice(0, 300);
   const resolvedUnloading = String(unloadingType || meta.unloadingType || (hasCraneInItems ? 'מנוף' : '')).slice(0, 80);
 
   const isInternalRecord = finalIntakeType === 'internal_note' || (internalGroupFlag && customerMatchStatus !== 'matched' && verifiedItems.length === 0);
   // NEVER auto-approve incoming records to approved_for_comax
   const initialStatus = 'pending_rami_approval';
 
+  const safeCustomerNo = customerMatchStatus === 'matched' ? String(resolvedCustomerNo || '').trim() : '';
+  const safeCompanyName = INTERNAL_ROLE_SET_SERVER.has(resolvedSenderIdentity.role)
+    ? ''
+    : (customerMatchStatus === 'matched' ? (sanitizeIdentityFieldServer(meta.companyName || contactDoc?.business_context?.companyName || '') || '') : '');
+  const safeCustomerName = sanitizeIdentityFieldServer(resolvedName || '') || '';
+  const safeSenderName = INTERNAL_ROLE_SET_SERVER.has(resolvedSenderIdentity.role)
+    ? resolvedSenderIdentity.displayName
+    : (sanitizeIdentityFieldServer(meta.senderName || customerName || '') || '');
+
   const draftGate = evaluateComaxApprovalGateServer({
     customerMatchStatus,
-    customerNo: resolvedCustomerNo,
+    customerNo: safeCustomerNo,
     verifiedItems,
     unrecognizedItems,
     address: resolvedAddress,
@@ -7474,11 +7909,23 @@ async function upsertOrderMonitorFromInput({
     isInternalRecord,
     isDepositOnly
   });
-  const intakeStatus = (!normalizationFailed && !staffForwardedOrder && !isNewContact && draftGate.allowed) ? 'READY_FOR_RAMI' : 'MANUAL_REVIEW';
+  const missingFieldsCombined = Array.from(new Set([
+    ...draftGate.missingFields,
+    ...(Array.isArray(meta.addressMissingFields) ? meta.addressMissingFields : [])
+  ]));
+  const intakeStatus = (!normalizationFailed && !staffForwardedOrder && !isNewContact && draftGate.allowed && missingFieldsCombined.length === 0) ? 'READY_FOR_RAMI' : 'MANUAL_REVIEW';
   const maskedPhoneForCard = isNewContact ? maskSenderPhoneServer(cleanPhoneInput || meta.normalizedPhone || cleanChatInput) : '';
+  const stableMonitorId = deriveStableRecordIdServer('ord', {
+    waMessageId: cleanWaId,
+    chatId: resolvedGroupId || cleanChatInput || phoneKey,
+    timestamp: cleanWaId ? '' : nowIso.slice(0, 13),
+    text: normReqText
+  });
+  const existingByStableId = orderMonitorsStore.find((m) => m.id === stableMonitorId);
+  if (existingByStableId) return existingByStableId;
 
   const monitor = {
-    id: \`ord_\${nowMs.toString(36)}_\${nodeCrypto.randomBytes(2).toString('hex')}\`,
+    id: stableMonitorId,
     phoneKey,
     contactPhoneKey: phoneKey,
     normalizedPhone: phoneKey,
@@ -7496,13 +7943,13 @@ async function upsertOrderMonitorFromInput({
     forwardedByStaff: staffForwardedOrder || undefined,
     isNewContact: isNewContact || undefined,
     newContactReason: newContactReason || undefined,
-    customerName: resolvedName || '',
-    contactName: resolvedName || '',
-    accountName: INTERNAL_ROLE_SET_SERVER.has(resolvedSenderIdentity.role) ? '' : (meta.accountName || resolvedName || ''),
-    comaxCustomerId: resolvedCustomerNo || '',
-    senderName: INTERNAL_ROLE_SET_SERVER.has(resolvedSenderIdentity.role) ? resolvedSenderIdentity.displayName : (meta.senderName || customerName || ''),
-    companyName: INTERNAL_ROLE_SET_SERVER.has(resolvedSenderIdentity.role) ? '' : (meta.companyName || (customerMatchStatus === 'matched' ? (contactDoc?.business_context?.companyName || '') : '')),
-    customerNo: resolvedCustomerNo,
+    customerName: safeCustomerName,
+    contactName: safeCustomerName,
+    accountName: INTERNAL_ROLE_SET_SERVER.has(resolvedSenderIdentity.role) ? '' : (sanitizeIdentityFieldServer(meta.accountName || '') || safeCustomerName),
+    comaxCustomerId: safeCustomerNo,
+    senderName: safeSenderName,
+    companyName: safeCompanyName,
+    customerNo: safeCustomerNo,
     customerMatchStatus,
     matchSource,
     candidateCustomers: candidateCustomers.length > 0 ? candidateCustomers : undefined,
@@ -8725,19 +9172,15 @@ async function runNoaAutonomousBrain(text, profile, phone, chatId, contactDoc = 
         '--- כללי ברזל להפרדה מוחלטת (אישי מול עסקי) ---',
         isolated.isJulie
           ? [
-              '- את מדברת עם *ג׳ולי* (972508898001), גרושתו של ראמי ואמא של התאומים ניל ואדל (נולדו 27/01/2021). ניל: סקרן וחושב לעומק. אדל: נסיכה (اميره), קוראת לראמי "סוכר" (سكر) ואוהבת את נועה.',
-              '- זמני שהות: ימי שני ראמי אוסף מהגן ב-15:00. סוף שבוע: משישי עד שבת 19:00 אצל ראמי.',
-              \`- מצב שהות נוכחי לפי שעון ישראל (יום \${NOA_DAYS[isolated.custodySnapshot?.dow || 0]} \${isolated.custodySnapshot?.hm || ''}): \${isolated.custodySnapshot?.isWeekendWithRami ? 'סוף שבוע אצל ראמי (עד שבת 19:00)' : isolated.custodySnapshot?.isMondayAfternoonWithRami ? 'יום שני אחרי 15:00 — הילדים נאספו מהגן אצל ראמי' : 'אמורים להיות אצל ג׳ולי לפי הלוז הקבוע'}.\`,
-              isolated.custodySnapshot?.isFridaySensitive
-                ? '- היום יום שישי (יום רגיש): הקפידי על תגובות רגועות, ענייניות וללא שום ויכוח.'
-                : '- טון: חם, מכבד, מרגיע. כשהשיחה ברוח טובה מותר לחייך בחום על ניל המבריק או אדל הנסיכה.',
-              '- אסור בתכלית האיסור לשלוח תפריט עסקי, כפתורי הזמנה או הצעות חומרי בניין — גם על "שלום".',
-              '- אם ג׳ולי שואלת "איפה הילדים?": עני בדיוק לפי המצב הנוכחי:',
-              '  * סופ"ש עד שבת 19:00: "היי ג׳ולי 🌸 ניל ואדל נמצאים כרגע עם ראמי כחלק מזמני השהות של סוף השבוע (אצלו עד שבת ב-19:00). הכל בסדר גמור והם נהנים יחד."',
-              '  * יום שני מ-15:00: "שלום ג׳ולי 🌸 הילדים עם ראמי, נאספו מהגן ב-15:00 כמתוכנן והכל מצוין."',
-              '  * אחרת: "שלום ג׳ולי 🌸 לפי הלוז הקבוע הילדים אמורים להיות איתך, אלא אם תואם אחרת מול ראמי. תרצי שאעביר לו הודעה?"',
-              '- אם שואלת על איסוף בימי שני: "בימי שני האיסוף של ניל ואדל מהגן מתוכנן כרגיל לשעה 15:00 על ידי ראמי."',
-              '- נושאי כספים או עניינים משפטיים: אל תתווכחי ואל תתחייבי על שום סכום! עני: "רשמתי את ההודעה בדיוק כפי שביקשת, ואני מעבירה אותה ישירות לראמי שיחזור אלייך." והפעילי handoff_to_human.',
+              '- את מדברת עם *ג׳ולי* (972508898001 / 174921535742203@lid), גרושתו של ראמי (משמורנית) ואם התאומים ניל ואדל (נולדו 27/01/2021).',
+              '- מקור מחייב: בית הדין השרעי בטייבה, תיק 3122/2025, פסק דין 28/10/2026, קאדי ד"ר עסאם סעיד אבו עלו.',
+              '- זמני שהות לפי פסק הדין בלבד: שני — איסוף אחרי סיום הלימודים (שעת התחלה טרם ניתנה, לא לקבוע שעת התחלה!), החזרה לבית האם בקלנסווה עד 19:00; שישי שבוע 1 ו-3 — 10:30–20:30; שישי שבוע 2 ו-4 — שישי 15:00 עד שבת 18:30; שישי שבוע 5 — MANUAL_REVIEW (לא לנחש ולא לענות שעה). חגים ונסיעות רק לפי פסק הדין ותיאום מראש.',
+              \`- מצב שהות נוכחי לפי שעון ישראל (יום \${NOA_DAYS[isolated.custodySnapshot?.dow || 0]} \${isolated.custodySnapshot?.dateIso || ''} \${isolated.custodySnapshot?.hm || ''}): \${isolated.custodySnapshot?.manualReview ? 'MANUAL_REVIEW (שישי שבוע 5 — לא לנחש ולא לענות שעה, להעביר לראמי)' : isolated.custodySnapshot?.status === 'monday_regular' ? 'יום שני — החזרה עד 19:00 לבית האם בקלנסווה (ללא קביעת שעת התחלה)' : isolated.custodySnapshot?.status === 'friday_week_1_3' ? 'שישי שבוע ' + isolated.custodySnapshot.fridayWeekOfMonth + ' (10:30–20:30, החזרה היום עד 20:30)' : isolated.custodySnapshot?.status === 'friday_week_2_4' ? 'שישי שבוע ' + isolated.custodySnapshot.fridayWeekOfMonth + ' (משישי 15:00 עד שבת 18:30)' : isolated.custodySnapshot?.status === 'saturday_week_2_4' ? 'שבת אחרי שישי שבוע ' + isolated.custodySnapshot.fridayWeekOfMonth + ' (החזרה היום שבת עד 18:30)' : 'יום שאינו יום שהות קבוע אלא אם תואם אחרת מול ראמי'}.\`,
+              '- טון: מכבד, רגוע, קצר וטכני בלבד. רק ילדים, לו״ז ובריאות. ללא ויכוחים וללא הצפת מידע.',
+              '- אסור בתכלית האיסור לשלוח תפריט עסקי, כפתורי הזמנה, חומרי בניין או התחייבות כספית/משפטית — גם על "שלום".',
+              '- שאלת מצב הילדים: "ניל ואדל בסדר, תודה. מסר מראמי."',
+              '- שאלת מתי הילדים חוזרים: שני -> "שלום ג\\'ולי, אחזיר את ניל ואדל היום עד 19:00 לפי פסק הדין."; שישי שבוע 1/3 -> "שלום ג\\'ולי, אחזיר את ניל ואדל היום עד 20:30 לפי פסק הדין."; שישי שבוע 2/4 -> "שלום ג\\'ולי, אחזיר את ניל ואדל מחר (שבת) עד 18:30 לפי פסק הדין."; שבת אחרי 2/4 -> "שלום ג\\'ולי, אחזיר את ניל ואדל היום (שבת) עד 18:30 לפי פסק הדין."; שישי שבוע 5 -> MANUAL_REVIEW ללא ציון שעה.',
+              '- איחור צפוי / כספי / משפטי / חריג / הסלמה: אין להבטיח שעה חדשה או סכום, להעביר מיד לראמי עם handoff_to_human.',
               '- לעולם אל תחשפי איפה ראמי נמצא פיזית.'
             ].join('\\n')
           : isolated.isMursi
@@ -9105,7 +9548,7 @@ async function resolveSenderPhone(msg) {
 function buildPersonalFallbackReply(contactDoc, profile = null) {
   const isJulie = isJulieContactServer(contactDoc?.phoneKey, contactDoc) || Boolean(profile?.isJulie);
   if (isJulie) {
-    return 'שלום ג׳ולי 🌸 הכל בסדר גמור. אם תרצי שאעביר משהו לראמי — אני כאן.';
+    return "שלום ג'ולי, ההודעה התקבלה. בנושאי ילדים, לו״ז או בריאות אפשר לכתוב כאן ואעביר לראמי במידת הצורך.";
   }
   const isMursi = isMursiContactServer(contactDoc, profile) || Boolean(profile?.isMursi);
   if (isMursi) {
@@ -9304,6 +9747,16 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
       metadata: { stage: nextStage || currentStage, intent, rawFrom: msg.from, personalOnly }
     }).catch(() => {});
   };
+
+  if (detectedJulie) {
+    const julieDecision = buildJulieDeterministicReplyServer(text);
+    await sendAsNoa(msg.from, julieDecision.reply, msg);
+    commitTurn(julieDecision.reply, 'PERSONAL', julieDecision.reason || julieDecision.intent);
+    if (julieDecision.requiresRamiHandoff && !isSimulatedChameleon) {
+      notifyRami(\`⚠️ *פנייה מג׳ולי (\${julieDecision.status === 'MANUAL_REVIEW' ? 'MANUAL_REVIEW' : 'HANDOFF'} · \${julieDecision.snapshot.dateIso}):*\\n"\${text.replace(/\\s+/g, ' ').slice(0, 300)}"\`).catch(() => {});
+    }
+    return;
+  }
 
   if (!personalOnly) {
     const dictationGate = await checkNewContactDictationGateServer({
@@ -10564,6 +11017,9 @@ function isPersonalBridgeRecord(text = '', phoneOrId = '') {
 }
 
 function isPersonalMonitorForBridgeServer(m = {}) {
+  if (m.quarantined || m.legacySuspect || m.scope === 'personal' || isPrivateNonBusinessRoleServer(m.senderRole)) {
+    return true;
+  }
   const idList = [m.phoneKey, m.rawPhone, m.rawChatId, m.contactPhoneKey, m.canonicalKey].filter(Boolean);
   for (const id of idList) {
     if (isPersonalBridgeRecord('', String(id))) return true;
@@ -10588,15 +11044,22 @@ function isPersonalMonitorForBridgeServer(m = {}) {
 }
 
 function sanitizeMonitorForBridgeServer(rec = {}) {
+  const matched = rec.customerMatchStatus === 'matched';
+  const safeCustNo = matched ? (rec.customerNo || null) : null;
+  const safeCompany = matched ? (sanitizeIdentityFieldServer(rec.companyName || '') || null) : null;
+  const safeCustName = sanitizeIdentityFieldServer(rec.customerName || '') || null;
+  const safeSenderName = sanitizeIdentityFieldServer(rec.senderName || '') || null;
+  const safeAddr = sanitizeAddressFieldServer(rec.address || rec.targetSite || '') || null;
   return deepSanitizeForBridgeServer({
     id: rec.id,
     status: rec.status,
     intakeType: rec.intakeType,
     intakeStatus: rec.intakeStatus || (evaluateComaxApprovalGateServer(rec).allowed ? 'READY_FOR_RAMI' : 'MANUAL_REVIEW'),
+    senderRole: rec.senderRole || undefined,
     customerRef: maskPhoneForBridgeServer(rec.phoneKey || rec.rawPhone || ''),
-    customerName: rec.customerName || '',
-    customerNo: rec.customerNo || '',
-    companyName: rec.companyName || '',
+    customerName: safeCustName,
+    customerNo: safeCustNo,
+    companyName: safeCompany,
     customerMatchStatus: rec.customerMatchStatus || 'unmatched',
     matchSource: rec.matchSource || 'none',
     candidateCustomers: rec.candidateCustomers || undefined,
@@ -10604,7 +11067,7 @@ function sanitizeMonitorForBridgeServer(rec = {}) {
     sourceGroupName: rec.sourceGroupName || undefined,
     sourceChannel: rec.sourceChannel || undefined,
     waMessageId: rec.waMessageId || undefined,
-    senderName: rec.senderName || '',
+    senderName: safeSenderName,
     missingFields: rec.missingFields || [],
     possibleDuplicateOf: rec.possibleDuplicateOf ?? null,
     possibleUpdateOf: rec.possibleUpdateOf ?? null,
@@ -10621,7 +11084,7 @@ function sanitizeMonitorForBridgeServer(rec = {}) {
     verifiedItems: rec.verifiedItems || [],
     unrecognizedItems: rec.unrecognizedItems || [],
     depositsSummary: rec.depositsSummary || '',
-    address: rec.address || '',
+    address: safeAddr,
     unloadingType: rec.unloadingType || '',
     requestedTime: rec.requestedTime || '',
     comaxOrderNumber: rec.comaxOrderNumber || '',
@@ -10668,8 +11131,9 @@ function filterInquiriesForBridgeServer() {
   const list = Array.isArray(agentState.customerInquiries) ? agentState.customerInquiries : [];
   return list
     .filter((inq) => {
+      if (inq.quarantined || inq.legacySuspect) return false;
       if (NOA_OWNER_FULL_READ_APPROVED) return true;
-      if (inq.privateForRami || inq.scope === 'personal') return false;
+      if (inq.privateForRami || inq.scope === 'personal' || isPrivateNonBusinessRoleServer(inq.senderRole)) return false;
       const idList = [inq.phoneKey, inq.phone, inq.contactPhoneKey].filter(Boolean);
       if (idList.some((id) => isPersonalBridgeRecord('', String(id)))) return false;
       const hay = [
@@ -10731,9 +11195,23 @@ function findPrivacyViolationPathServer(payload) {
       }
       return null;
     }
+    if (node.quarantined === true || node.legacySuspect === true) {
+      return \`\${curPath}:quarantined_record\`;
+    }
+    if (node.privateForRami === true || node.scope === 'personal') {
+      return \`\${curPath}:personal_scope\`;
+    }
+    if (node.senderRole && isPrivateNonBusinessRoleServer(node.senderRole)) {
+      return \`\${curPath}:private_sender_role\`;
+    }
     for (const [k, v] of Object.entries(node)) {
       const nextPath = curPath ? \`\${curPath}.\${k}\` : k;
       if (FORBIDDEN_BRIDGE_KEYS_SERVER.has(k)) return \`\${nextPath}:forbidden_key\`;
+      if ((k === 'senderName' || k === 'customerName' || k === 'companyName' || k === 'address' || k === 'displayName') && typeof v === 'string' && v.trim()) {
+        if (isVcardContentServer(v) || isTranscriptionOrSummaryHeaderServer(v)) {
+          return \`\${nextPath}:polluted_identity_or_address\`;
+        }
+      }
       const res = walk(v, nextPath);
       if (res) return res;
     }
@@ -10746,9 +11224,26 @@ function verifyPrivacyCleanServer(payload) {
   return findPrivacyViolationPathServer(payload) === null;
 }
 
+function sendSafeBridgeJsonServer(res, reqPath, payload, auditCount = 0) {
+  const filtered = computeBridgeFilteredFlagServer(payload, reqPath);
+  if (!NOA_OWNER_FULL_READ_APPROVED && !filtered) {
+    res.status(500).json({
+      ok: false,
+      readOnly: true,
+      ownerFullReadApproved: false,
+      personalDataFiltered: false,
+      error: 'privacy_filter_violation'
+    });
+    return;
+  }
+  logBridgeFullReadAuditServer(reqPath, auditCount);
+  res.json({ ...payload, personalDataFiltered: filtered });
+}
+
 function buildBridgeSnapshotServer() {
   ensureOrderMonitorsLoaded();
   const monitors = orderMonitorsStore
+    .filter((m) => !m.quarantined && !m.legacySuspect)
     .filter((m) => NOA_OWNER_FULL_READ_APPROVED || !isPersonalMonitorForBridgeServer(m))
     .slice(0, 200)
     .map(sanitizeMonitorForBridgeServer);
@@ -10779,12 +11274,13 @@ function buildBridgeSnapshotServer() {
       workTasks: tasks.length
     }
   };
-  return { ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) };
+  return { ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload, 'snapshot') };
 }
 
 app.get('/bridge/v1/health', (req, res) => {
   const snap = buildBridgeSnapshotServer();
   const groupStatus = buildGroupIntakeStatusSnapshot();
+  const quarantine = getQuarantineCountsServer();
   const payload = {
     ok: true,
     service: 'noa-server-v2_secure_bridge',
@@ -10800,7 +11296,8 @@ app.get('/bridge/v1/health', (req, res) => {
       dedupCount: groupStatus.dedupCount,
       reconnectAttempts: groupStatus.reconnectAttempts
     }),
-    counts: snap.counts
+    counts: snap.counts,
+    quarantine
   };
   const filtered = NOA_OWNER_FULL_READ_APPROVED ? false : verifyPrivacyCleanServer(payload) && snap.personalDataFiltered;
   if (!NOA_OWNER_FULL_READ_APPROVED && !filtered) {
@@ -10810,6 +11307,16 @@ app.get('/bridge/v1/health', (req, res) => {
       offendingKey: findPrivacyViolationPathServer(payload) || 'snapshot_failed',
       ts: new Date().toISOString()
     }));
+    res.status(500).json({
+      ok: false,
+      service: 'noa-server-v2_secure_bridge',
+      readOnly: true,
+      ownerFullReadApproved: false,
+      personalDataFiltered: false,
+      error: 'privacy_filter_violation',
+      quarantine
+    });
+    return;
   }
   logBridgeFullReadAuditServer(req.path, snap.counts.orderMonitors + snap.counts.openInquiries + snap.counts.workTasks);
   res.json({ ...payload, personalDataFiltered: filtered });
@@ -10817,21 +11324,18 @@ app.get('/bridge/v1/health', (req, res) => {
 
 app.get('/bridge/v1/group-intake-status', (req, res) => {
   const payload = { ok: true, readOnly: true, ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED, ...deepSanitizeForBridgeServer(buildGroupIntakeStatusSnapshot()) };
-  logBridgeFullReadAuditServer(req.path, 1);
-  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
+  sendSafeBridgeJsonServer(res, req.path, payload, 1);
 });
 
 app.get('/bridge/v1/snapshot', (req, res) => {
   const snap = buildBridgeSnapshotServer();
-  logBridgeFullReadAuditServer(req.path, snap.orderMonitors.length + snap.inquiries.length + snap.tasks.length);
-  res.json(snap);
+  sendSafeBridgeJsonServer(res, req.path, snap, snap.orderMonitors.length + snap.inquiries.length + snap.tasks.length);
 });
 
 app.get('/bridge/v1/order-monitors', (req, res) => {
   const snap = buildBridgeSnapshotServer();
   const payload = { ok: true, readOnly: true, ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED, count: snap.orderMonitors.length, orderMonitors: snap.orderMonitors };
-  logBridgeFullReadAuditServer(req.path, snap.orderMonitors.length);
-  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
+  sendSafeBridgeJsonServer(res, req.path, payload, snap.orderMonitors.length);
 });
 
 app.get('/bridge/v1/exceptions', (req, res) => {
@@ -10852,30 +11356,26 @@ app.get('/bridge/v1/exceptions', (req, res) => {
     intakeExceptions,
     openBusinessInquiries: openInquiries
   };
-  logBridgeFullReadAuditServer(req.path, snap.exceptions.length + intakeExceptions.length + openInquiries.length);
-  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
+  sendSafeBridgeJsonServer(res, req.path, payload, snap.exceptions.length + intakeExceptions.length + openInquiries.length);
 });
 
 app.get('/bridge/v1/inquiries', (req, res) => {
   const inquiries = filterInquiriesForBridgeServer();
   const payload = { ok: true, readOnly: true, ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED, count: inquiries.length, inquiries };
-  logBridgeFullReadAuditServer(req.path, inquiries.length);
-  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
+  sendSafeBridgeJsonServer(res, req.path, payload, inquiries.length);
 });
 
 app.get('/bridge/v1/tasks', (req, res) => {
   const tasks = filterTasksForBridgeServer();
   const payload = { ok: true, readOnly: true, ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED, count: tasks.length, tasks };
-  logBridgeFullReadAuditServer(req.path, tasks.length);
-  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
+  sendSafeBridgeJsonServer(res, req.path, payload, tasks.length);
 });
 
 app.get('/bridge/v1/catalog', async (req, res) => {
   const rows = await fetchLogisticsCatalogRows('').catch(() => []);
   const catalog = deepSanitizeForBridgeServer(Array.isArray(rows) ? rows.slice(0, 300) : []);
   const payload = { ok: true, readOnly: true, ownerFullReadApproved: NOA_OWNER_FULL_READ_APPROVED, count: catalog.length, catalog };
-  logBridgeFullReadAuditServer(req.path, catalog.length);
-  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
+  sendSafeBridgeJsonServer(res, req.path, payload, catalog.length);
 });
 
 app.get('/bridge/v1/daily-report', (req, res) => {
@@ -10890,8 +11390,7 @@ app.get('/bridge/v1/daily-report', (req, res) => {
     summary: snap.counts,
     orderGroups: deepSanitizeForBridgeServer(WATCHED_ORDER_GROUPS_SERVER)
   };
-  logBridgeFullReadAuditServer(req.path, snap.counts.orderMonitors + snap.counts.openInquiries);
-  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
+  sendSafeBridgeJsonServer(res, req.path, payload, snap.counts.orderMonitors + snap.counts.openInquiries);
 });
 
 app.get('/bridge/v1/business-events', (req, res) => {
@@ -10941,8 +11440,7 @@ app.get('/bridge/v1/business-events', (req, res) => {
     nextCursor,
     serverTime: new Date().toISOString()
   };
-  logBridgeFullReadAuditServer(req.path, slice.length);
-  res.json({ ...payload, personalDataFiltered: computeBridgeFilteredFlagServer(payload) });
+  sendSafeBridgeJsonServer(res, req.path, payload, slice.length);
 });
 
 // ==============================================================================
@@ -11890,8 +12388,14 @@ function initWhatsAppClients() {
     groupBackfillInProgress = true;
     const nowIso = new Date().toISOString();
     const limit = Math.min(100, Math.max(1, Number(opts.limit || 50)));
-    const sinceSec = Math.floor((Date.now() - 24 * 60 * 60 * 1000) / 1000);
-    let queuedCount = 0;
+    const checkpointSec = Number(groupIntakeState.backfillCheckpointSec || 0);
+    const defaultSinceSec = Math.floor((Date.now() - 24 * 60 * 60 * 1000) / 1000);
+    const sinceSec = Math.max(defaultSinceSec, checkpointSec > 0 ? checkpointSec - 300 : defaultSinceSec);
+    let maxSeenSec = checkpointSec;
+    let scanned = 0;
+    let skippedPrivate = 0;
+    let skippedDuplicate = 0;
+    let createdOrUpdated = 0;
     try {
       if (!isNoaReady || !clientNoa) {
         for (const grp of WATCHED_ORDER_GROUPS_SERVER) {
@@ -11905,14 +12409,18 @@ function initWhatsAppClients() {
         }
         groupIntakeState.lastBackfillAt = nowIso;
         saveGroupIntakeState();
-        return { started: true, alreadyRunning: false, queuedCount: 0, snapshot: buildGroupIntakeStatusSnapshot() };
+        return { started: true, alreadyRunning: false, scanned, skippedPrivate, skippedDuplicate, createdOrUpdated, queuedCount: createdOrUpdated, snapshot: buildGroupIntakeStatusSnapshot() };
       }
 
       const chats = await clientNoa.getChats();
       const groupChatMap = new Map();
       for (const ch of chats || []) {
         const cid = String(ch?.id?._serialized || '').trim();
-        if (cid.endsWith('@g.us')) groupChatMap.set(cid, ch);
+        if (!cid.endsWith('@g.us')) {
+          skippedPrivate += 1;
+          continue;
+        }
+        groupChatMap.set(cid, ch);
       }
 
       for (const grp of WATCHED_ORDER_GROUPS_SERVER) {
@@ -11932,9 +12440,17 @@ function initWhatsAppClients() {
           const messages = await ch.fetchMessages({ limit });
           for (const m of messages || []) {
             if (!m) continue;
-            if (Number(m.timestamp || 0) > 0 && Number(m.timestamp) < sinceSec) continue;
+            scanned += 1;
+            const mTs = Number(m.timestamp || 0);
+            if (mTs > 0 && mTs < sinceSec) continue;
+            if (mTs > maxSeenSec) maxSeenSec = mTs;
+            const waIdCheck = String(m?.id?._serialized || '').trim();
+            if (waIdCheck && groupIntakeState.dedup[waIdCheck]) {
+              skippedDuplicate += 1;
+              continue;
+            }
             const ok = await maybeIngestCustomerOrdersGroupMessage(m);
-            if (ok) queuedCount += 1;
+            if (ok) createdOrUpdated += 1;
           }
           meta.lastBackfillStatus = 'ok';
           meta.lastError = null;
@@ -11951,8 +12467,9 @@ function initWhatsAppClients() {
         groupIntakeState.groupMeta[grp.id] = meta;
       }
       groupIntakeState.lastBackfillAt = nowIso;
+      if (maxSeenSec > 0) groupIntakeState.backfillCheckpointSec = maxSeenSec;
       saveGroupIntakeState();
-      return { started: true, alreadyRunning: false, queuedCount, snapshot: buildGroupIntakeStatusSnapshot() };
+      return { started: true, alreadyRunning: false, scanned, skippedPrivate, skippedDuplicate, createdOrUpdated, queuedCount: createdOrUpdated, snapshot: buildGroupIntakeStatusSnapshot() };
     } finally {
       groupBackfillInProgress = false;
     }
@@ -12117,6 +12634,21 @@ function initWhatsAppClients() {
 
       if (!createdMonitor) {
         throw new Error('upsertOrderMonitorFromInput returned null');
+      }
+
+      if (createdMonitor.__privacySkipped) {
+        if (waId && groupIntakeState.dedup[waId]) {
+          groupIntakeState.dedup[waId].intakeId = '';
+          groupIntakeState.dedup[waId].intakeType = 'internal_note';
+          groupIntakeState.dedup[waId].status = 'SKIPPED_DUPLICATE';
+          groupIntakeState.dedup[waId].processingState = 'skipped';
+          groupIntakeState.dedup[waId].skipReason = createdMonitor.reason || 'privacy_filtered';
+          groupIntakeState.dedup[waId].lastSeenAt = new Date().toISOString();
+        }
+        gMeta.lastCheckedAt = new Date().toISOString();
+        gMeta.lastError = null;
+        saveGroupIntakeState();
+        return true;
       }
 
       if (createdMonitor.__metadataOnly) {

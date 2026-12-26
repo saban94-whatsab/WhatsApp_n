@@ -50,6 +50,13 @@ import {
   resolveSenderIdentity,
   staffMessageContainsCustomerOrder,
 } from './sender-identity.ts';
+import {
+  deriveStableRecordId,
+  isPrivateNonBusinessRole,
+  isVcardContent,
+  sanitizeAddressField,
+  sanitizeIdentityField,
+} from './intake-hygiene.ts';
 
 const IGNORED_WA_MSG_TYPES = new Set([
   'e2e_notification',
@@ -357,8 +364,15 @@ export class WhatsappGroupOnlineIntake {
   }
 
   private pushException(exc: Omit<GroupIntakeException, 'id' | 'createdAt'>): GroupIntakeException {
+    const id = deriveStableRecordId('gexc', {
+      waMessageId: exc.waMessageId,
+      chatId: exc.sourceGroupId,
+      text: `${exc.kind}|${exc.reason}`,
+    }).id;
+    const existing = this.exceptions.find((e) => e.id === id);
+    if (existing) return existing;
     const record: GroupIntakeException = {
-      id: `gexc_${crypto.randomBytes(4).toString('hex')}`,
+      id,
       createdAt: new Date().toISOString(),
       ...exc,
       reason: redactTextForBridge(String(exc.reason || '').slice(0, 320)),
@@ -1176,15 +1190,22 @@ export class WhatsappGroupOnlineIntake {
 
     const sourceGroupId = matchedGroup.id;
     const sourceGroupName = matchedGroup.name;
-    const waMessageId = String(msg.waMessageId || `wa_gen_${crypto.randomBytes(5).toString('hex')}`).trim();
+    const bodyStr = String(msg.body || msg.caption || '').trim();
+    const waMessageId = String(
+      msg.waMessageId ||
+        deriveStableRecordId('msg', {
+          chatId: sourceGroupId,
+          timestamp: msg.timestampMs || 0,
+          text: `${msg.author || msg.senderPhone || ''}|${bodyStr}`,
+        }).id,
+    ).trim();
     const nowIso = new Date().toISOString();
     const receivedDate = msg.timestampMs ? new Date(msg.timestampMs) : new Date();
     const receivedAtIso = receivedDate.toISOString();
     const receivedAtIl = formatIsraelTimestamp(receivedDate);
-    const bodyStr = String(msg.body || msg.caption || '').trim();
     const locSummary = formatLocationSummary(msg.location);
     const authorRaw = String(msg.author || msg.senderPhone || msg.from || '').trim();
-    const senderName = String(msg.senderName || '').trim() || 'שולח קבוצה';
+    const senderName = sanitizeIdentityField(String(msg.senderName || '').trim()) || 'שולח קבוצה';
     const isTest = Boolean(msg.isTest);
     const gMeta = this.getOrCreateGroupMeta(sourceGroupId);
 
@@ -1197,6 +1218,25 @@ export class WhatsappGroupOnlineIntake {
         groupId: sourceGroupId,
         configIdentities: this.senderIdentities,
       });
+
+      // Rule 0: personal_family / unknown_private / VCARD-only -> never create business monitor, inquiry, or alert.
+      if (isPrivateNonBusinessRole(preIdentity.role) || (bodyStr && isVcardContent(bodyStr))) {
+        this.recordDedup({
+          waMessageId,
+          sourceGroupId,
+          sourceGroupName,
+          intakeId: '',
+          intakeType: 'internal_note',
+          status: 'SKIPPED_DUPLICATE',
+          firstSeenAt: this.dedup.get(waMessageId)?.firstSeenAt || nowIso,
+          lastSeenAt: nowIso,
+          processingState: 'skipped',
+          skipReason: isPrivateNonBusinessRole(preIdentity.role) ? 'personal_family_filtered' : 'vcard_metadata_ignored',
+          isTest,
+        });
+        await this.flush();
+        return;
+      }
 
       // Rule 1: Owner / Management — silent operational log ONLY, NEVER create inquiry/monitor/card/approval alert!
       // If the group has an open customer inquiry/monitor, mark it "טופל על ידי ראמי בקבוצה" with timestamp (WITHOUT deleting).
@@ -1518,7 +1558,7 @@ export class WhatsappGroupOnlineIntake {
       // Stage 3: Classify intake type (including internal_note & deposit-only guard)
       const classified = normalizationFailed
         ? {
-            intakeType: 'order' as GroupIntakeType,
+            intakeType: 'inquiry' as GroupIntakeType,
             reason: 'כשל בנרמול הודעה — נשמר הטקסט המקורי לבדיקה ידנית',
             isInternalRecord: false,
             isCommercialHandoff: false,
@@ -1801,10 +1841,10 @@ export class WhatsappGroupOnlineIntake {
             status: monitorStatus,
             kind: 'order',
             customerPhone: safeCustomerPhone,
-            customerName: customer.customerName,
+            customerName: sanitizeIdentityField(customer.customerName) || '',
             contactPhoneMasked: customer.contactPhoneMasked,
-            customerNo: customer.customerNo,
-            companyName: customer.companyName,
+            customerNo: customer.customerMatchStatus === 'matched' ? customer.customerNo : '',
+            companyName: customer.customerMatchStatus === 'matched' ? (sanitizeIdentityField(customer.companyName) || '') : '',
             customerMatchStatus: customer.customerMatchStatus,
             customerMatchSource: customer.customerMatchSource,
             matchSource: customer.matchSource,
@@ -1843,7 +1883,7 @@ export class WhatsappGroupOnlineIntake {
             normalizedLines: normalized.lines,
             unrecognizedItems: normalized.unrecognizedItems,
             depositsSummary: normalized.depositsSummary,
-            address: normalized.address,
+            address: sanitizeAddressField(normalized.address).address || '',
             addressPartial: Boolean(normalized.addressPartial),
             addressMissingHouseNumber: Boolean(normalized.addressMissingHouseNumber),
             unloadingType: normalized.unloadingType,

@@ -25,6 +25,8 @@ import { runHebrewNormalizeIntakeTests } from './hebrew-normalize-intake-tests.t
 import { runSenderIdentityAlertTests } from './sender-identity-alert-tests.ts';
 import { runSingleAlertMetadataTests } from './single-alert-metadata-tests.ts';
 import { runTrainingDynamicsTests } from './training-dynamics-tests.ts';
+import { runJulieCustodyRulingTests } from './julie-custody-ruling-tests.ts';
+import { runPrivacyHygieneRulingTests } from './privacy-hygiene-ruling-tests.ts';
 
 const TEST_SECRET = 'unit-test-secret-token-2026';
 const TEST_WEBHOOK_SECRET = 'unit-test-meta-app-secret-2026';
@@ -781,6 +783,8 @@ async function runTests(): Promise<void> {
     await runSenderIdentityAlertTests();
     await runSingleAlertMetadataTests();
     await runTrainingDynamicsTests();
+    await runJulieCustodyRulingTests();
+    await runPrivacyHygieneRulingTests();
 
     console.log('ALL_NOA_SERVER_TESTS_PASSED');
   } finally {

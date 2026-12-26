@@ -164,7 +164,7 @@ export interface CustomerSiteRecord {
 export interface CustomerResolutionResult {
   matched: boolean;
   registryPopulated: boolean;
-  customerStatus: 'matched' | 'unknown' | 'registry_empty';
+  customerStatus: 'matched' | 'unknown' | 'ambiguous' | 'registry_empty';
   matchReason?: 'phone' | 'comax_id' | 'name_alias';
   comaxPrimaryNo: string;
   customerNameUnified: string;
@@ -299,10 +299,18 @@ export type OrderMonitorStatus =
   | 'inquiry_only'
   | 'closed';
 
-export type SenderRole = 'owner' | 'management' | 'driver' | 'staff' | 'customer' | 'new_contact';
+export type SenderRole =
+  | 'owner'
+  | 'management'
+  | 'driver'
+  | 'staff'
+  | 'customer'
+  | 'new_contact'
+  | 'personal_family'
+  | 'unknown_private';
 
 export interface SenderIdentityEntry {
-  role: Exclude<SenderRole, 'customer' | 'new_contact'>;
+  role: Exclude<SenderRole, 'customer' | 'new_contact' | 'unknown_private'>;
   displayName: string;
   phones?: string[];
   lids?: string[];
@@ -397,6 +405,10 @@ export interface OrderMonitorRecord {
   accountNote?: string;
   needsApproval?: boolean;
   approvalReason?: string;
+  legacySuspect?: boolean;
+  quarantined?: boolean;
+  quarantineReason?: string;
+  scope?: 'business' | 'personal';
   resolved: boolean;
   createdAt: string;
   updatedAt: string;
@@ -452,6 +464,10 @@ export interface InquiryRecord {
   linkedTaskId?: string;
   isTest?: boolean;
   allowApprovedReplyTest?: boolean;
+  legacySuspect?: boolean;
+  quarantined?: boolean;
+  quarantineReason?: string;
+  scope?: 'business' | 'personal';
   createdAt: string;
   resolvedAt?: string;
   resolutionNote?: string;

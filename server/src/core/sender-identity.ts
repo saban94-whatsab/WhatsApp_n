@@ -75,12 +75,24 @@ export const DEFAULT_SENDER_IDENTITIES: SenderIdentityEntry[] = [
     lids: [],
     names: ['איציק'],
   },
+  {
+    role: 'personal_family',
+    displayName: 'Julie',
+    phones: ['972508898001', '0508898001'],
+    lids: ['lid_174921535742203', '174921535742203'],
+    names: ['ג\'ולי', 'ג׳ולי', 'julie'],
+  },
 ];
 
 const INTERNAL_ROLES = new Set<SenderRole>(['owner', 'management', 'driver', 'staff']);
+const PERSONAL_FAMILY_ROLES = new Set<SenderRole>(['personal_family']);
 
 export function isInternalSenderRole(role?: SenderRole | string): boolean {
   return INTERNAL_ROLES.has(String(role || '').toLowerCase() as SenderRole);
+}
+
+export function isPersonalFamilySenderRole(role?: SenderRole | string): boolean {
+  return PERSONAL_FAMILY_ROLES.has(String(role || '').toLowerCase() as SenderRole);
 }
 
 export function loadSenderIdentities(overrides?: SenderIdentityEntry[]): SenderIdentityEntry[] {
@@ -92,16 +104,18 @@ export function loadSenderIdentities(overrides?: SenderIdentityEntry[]): SenderI
     groupIds: e.groupIds ? [...e.groupIds] : [],
   }));
 
-  const envRaw = String(process.env.SENDER_IDENTITIES_JSON || '').trim();
-  if (envRaw) {
+  for (const envKey of ['SENDER_IDENTITIES_JSON', 'PERSONAL_IDENTITIES_JSON']) {
+    const envRaw = String(process.env[envKey] || '').trim();
+    if (!envRaw) continue;
     try {
       const parsed = JSON.parse(envRaw);
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
           if (item && typeof item === 'object' && typeof item.role === 'string' && typeof item.displayName === 'string') {
-            if (isInternalSenderRole(item.role)) {
+            const roleStr = item.role.trim().toLowerCase();
+            if (isInternalSenderRole(roleStr) || isPersonalFamilySenderRole(roleStr)) {
               result.push({
-                role: item.role as Exclude<SenderRole, 'customer' | 'new_contact'>,
+                role: roleStr as Exclude<SenderRole, 'customer' | 'new_contact' | 'unknown_private'>,
                 displayName: item.displayName.trim(),
                 phones: Array.isArray(item.phones) ? item.phones.map(String) : [],
                 lids: Array.isArray(item.lids) ? item.lids.map(String) : [],
@@ -120,7 +134,7 @@ export function loadSenderIdentities(overrides?: SenderIdentityEntry[]): SenderI
 
   if (Array.isArray(overrides)) {
     for (const item of overrides) {
-      if (item && isInternalSenderRole(item.role)) {
+      if (item && (isInternalSenderRole(item.role) || isPersonalFamilySenderRole(item.role))) {
         result.push(item);
       }
     }
@@ -205,7 +219,7 @@ export function resolveSenderIdentity(input: {
           displayName: entry.displayName,
           matchedBy: 'lid',
           maskedPhone: entry.maskedPhone || maskedPhone,
-          isInternal: true,
+          isInternal: isInternalSenderRole(entry.role),
         };
       }
     }
@@ -222,7 +236,7 @@ export function resolveSenderIdentity(input: {
           displayName: entry.displayName,
           matchedBy: 'phone',
           maskedPhone: entry.maskedPhone || maskedPhone,
-          isInternal: true,
+          isInternal: isInternalSenderRole(entry.role),
         };
       }
     }
@@ -241,7 +255,7 @@ export function resolveSenderIdentity(input: {
           displayName: entry.displayName,
           matchedBy: 'phone',
           maskedPhone: entry.maskedPhone,
-          isInternal: true,
+          isInternal: isInternalSenderRole(entry.role),
         };
       }
     }
@@ -260,7 +274,7 @@ export function resolveSenderIdentity(input: {
             displayName: entry.displayName,
             matchedBy: 'name',
             maskedPhone: entry.maskedPhone || maskedPhone,
-            isInternal: true,
+            isInternal: isInternalSenderRole(entry.role),
           };
         }
       }
@@ -273,6 +287,17 @@ export function resolveSenderIdentity(input: {
       displayName: String(input.senderName || 'לקוח מזוהה').trim(),
       matchedBy: 'customer_registry',
       maskedPhone: '',
+      isInternal: false,
+    };
+  }
+
+  const isPrivateDirectChannel = !groupId;
+  if (isPrivateDirectChannel) {
+    return {
+      role: 'unknown_private',
+      displayName: String(input.senderName || 'פונה פרטי').trim(),
+      matchedBy: 'default_new_contact',
+      maskedPhone,
       isInternal: false,
     };
   }

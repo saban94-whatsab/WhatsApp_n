@@ -6,6 +6,7 @@ import type {
 import { normalizePhoneKey } from '../memory/contact-memory.ts';
 import { readJsonFile, resolveSafePath, writeJsonAtomic } from '../memory/json-atomic.ts';
 import { normalizeMultilingualText } from '../memory/semantic-store.ts';
+import { sanitizeIdentityField } from '../core/intake-hygiene.ts';
 
 function splitListField(raw: unknown): string[] {
   if (Array.isArray(raw)) {
@@ -333,45 +334,83 @@ export class CustomerSiteRegistry {
       };
     }
 
-    // 1. Match by normalized phone
+    // 1. Match by normalized phone (strict uniqueness)
     let matchedCustomer: UnifiedComaxCustomer | null = null;
     let matchReason: CustomerResolutionResult['matchReason'];
+    let phoneMatch: UnifiedComaxCustomer | null = null;
+    let idMatch: UnifiedComaxCustomer | null = null;
+    let nameMatch: UnifiedComaxCustomer | null = null;
+
     if (normPhone) {
-      matchedCustomer = this.customers.find((c) => c.phones.includes(normPhone)) || null;
-      if (matchedCustomer) matchReason = 'phone';
+      const phoneHits = this.customers.filter((c) => c.phones.includes(normPhone));
+      if (phoneHits.length === 1) phoneMatch = phoneHits[0];
     }
 
-    // 2. Match by Comax primary or linked ID
-    if (!matchedCustomer) {
-      const candidateIds = new Set<string>();
-      if (explicitComax) candidateIds.add(explicitComax);
-      const idMatches = rawText.match(/\b(\d{4,10})\b/g) || [];
-      for (const m of idMatches) candidateIds.add(m);
-      if (candidateIds.size > 0) {
-        matchedCustomer =
-          this.customers.find(
-            (c) =>
-              candidateIds.has(c.comaxPrimaryNo) ||
-              c.comaxLinkedIds.some((l) => candidateIds.has(l.id)),
-          ) || null;
-        if (matchedCustomer) matchReason = 'comax_id';
-      }
+    // 2. Match ONLY explicitly labeled Comax primary or linked ID (NEVER bare arbitrary numbers!)
+    const candidateIds = new Set<string>();
+    if (explicitComax && /^\d{4,10}$/.test(explicitComax)) candidateIds.add(explicitComax);
+    const labeledIds = rawText.match(/(?:קומקס|מס['׳]?\s*לקוח)\s*[:#\-]?\s*(\d{4,10})/gi) || [];
+    for (const seg of labeledIds) {
+      const m = seg.match(/(\d{4,10})/);
+      if (m) candidateIds.add(m[1]);
+    }
+    if (candidateIds.size > 0) {
+      const idHits = this.customers.filter(
+        (c) =>
+          candidateIds.has(c.comaxPrimaryNo) ||
+          c.comaxLinkedIds.some((l) => candidateIds.has(l.id)),
+      );
+      if (idHits.length === 1) idMatch = idHits[0];
     }
 
-    // 3. Match by unified name or original aliases
-    if (!matchedCustomer) {
-      const probe = normalizeMultilingualText(senderName);
-      if (probe) {
-        matchedCustomer =
-          this.customers.find((c) => {
-            const names = [c.customerNameUnified, ...c.originalNamesAliases];
-            return names.some((n) => {
-              const nn = normalizeMultilingualText(n);
-              return Boolean(nn && (nn === probe || (nn.length >= 3 && (probe.includes(nn) || nn.includes(probe)))));
-            });
-          }) || null;
-        if (matchedCustomer) matchReason = 'name_alias';
-      }
+    // 3. Match by sanitized sender/company name or alias (reject VCARD / transcription headers!)
+    const safeSender = sanitizeIdentityField(senderName);
+    const probe = normalizeMultilingualText(safeSender);
+    if (probe && probe.length >= 3) {
+      const nameHits = this.customers.filter((c) => {
+        const names = [c.customerNameUnified, ...c.originalNamesAliases];
+        return names.some((n) => {
+          const nn = normalizeMultilingualText(n);
+          return Boolean(nn && nn.length >= 3 && (nn === probe || probe.includes(nn)));
+        });
+      });
+      if (nameHits.length === 1) nameMatch = nameHits[0];
+    }
+
+    // Conflict check: if two independent verified probes point to DIFFERENT customers -> MANUAL_REVIEW (no silent pick!)
+    const distinctMatched = new Map<string, UnifiedComaxCustomer>();
+    for (const cand of [phoneMatch, idMatch, nameMatch]) {
+      if (cand) distinctMatched.set(cand.comaxPrimaryNo, cand);
+    }
+    if (distinctMatched.size > 1) {
+      return {
+        matched: false,
+        registryPopulated: true,
+        customerStatus: 'ambiguous',
+        comaxPrimaryNo: '',
+        customerNameUnified: '',
+        selectedSiteComaxNo: '',
+        selectedSiteAddress: input.explicitAddress || '',
+        depositExempt: false,
+        keyContractor: '',
+        preferredSite: '',
+        needsSiteVerification: true,
+        siteWarning: '⚠️ התנגשות בין טלפון / מספר לקוח / שם — נדרש אימות ידני (MANUAL_REVIEW)',
+        missingFields: ['התנגשות שיוך לקוח'],
+        availableSitesCount: 0,
+        candidateSites: [],
+      };
+    }
+
+    if (phoneMatch) {
+      matchedCustomer = phoneMatch;
+      matchReason = 'phone';
+    } else if (idMatch) {
+      matchedCustomer = idMatch;
+      matchReason = 'comax_id';
+    } else if (nameMatch) {
+      matchedCustomer = nameMatch;
+      matchReason = 'name_alias';
     }
 
     if (!matchedCustomer) {

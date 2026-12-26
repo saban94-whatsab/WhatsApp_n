@@ -388,6 +388,10 @@ export async function runSenderIdentityAlertTests(): Promise<void> {
     const sandbox: Record<string, unknown> = {
       LIVE_CONFIG: { routingConfig: { senderIdentities: DEFAULT_SENDER_IDENTITIES } },
       process: { env: {} },
+      JULIE_CANONICAL_PHONE: '972508898001',
+      JULIE_PHONE_SUFFIX: '508898001',
+      JULIE_LID_DIGITS: '174921535742203',
+      nodeCrypto: { createHash: () => ({ update: () => ({ digest: () => '0000000000000000' }) }) },
       agentState: { customerInquiries: [] },
       orderMonitorsStore: [],
       saveAgentState: () => {},

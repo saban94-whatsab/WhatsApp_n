@@ -69,6 +69,25 @@ export function createBridgeRouter(engine: NoaEngine): Router {
     return true;
   };
 
+  const sendSafeBridgeJson = (res: import('express').Response, reqPath: string, payload: Record<string, unknown>, countForAudit = 0): void => {
+    const filtered = computeFilteredFlag(payload, reqPath);
+    if (!ownerFullReadApproved && !filtered) {
+      res.status(500).json({
+        ok: false,
+        readOnly: true,
+        ownerFullReadApproved: false,
+        personalDataFiltered: false,
+        error: 'privacy_filter_violation',
+      });
+      return;
+    }
+    logFullReadAuditIfApproved(reqPath, countForAudit);
+    res.json({
+      ...payload,
+      personalDataFiltered: filtered,
+    });
+  };
+
   const buildSanitizedSupervisorMeta = () => ({
     controlChannel: {
       ...CONTROL_CHANNEL_CONFIG,
@@ -159,6 +178,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       },
       ...buildSanitizedSupervisorMeta(),
       counts: snapshot.counts,
+      quarantine: engine.monitors.getQuarantineCounts(),
     };
     const personalDataFiltered = ownerFullReadApproved
       ? false
@@ -173,6 +193,16 @@ export function createBridgeRouter(engine: NoaEngine): Router {
           ts: new Date().toISOString(),
         }),
       );
+      res.status(500).json({
+        ok: false,
+        service: 'noa-ai-muse-control-bridge',
+        readOnly: true,
+        ownerFullReadApproved: false,
+        personalDataFiltered: false,
+        error: 'privacy_filter_violation',
+        quarantine: engine.monitors.getQuarantineCounts(),
+      });
+      return;
     }
     const totalCount =
       snapshot.counts.orderMonitors +
@@ -194,11 +224,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       ownerFullReadApproved,
       ...status,
     };
-    logFullReadAuditIfApproved(req.path, 1);
-    res.json({
-      ...payload,
-      personalDataFiltered: computeFilteredFlag(payload),
-    });
+    sendSafeBridgeJson(res, req.path, payload, 1);
   });
 
   router.get('/bridge/v1/snapshot', (req, res) => {
@@ -208,8 +234,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       snapshot.inquiries.length +
       snapshot.tasks.length +
       snapshot.recentMessages.length;
-    logFullReadAuditIfApproved(req.path, totalCount);
-    res.json(snapshot);
+    sendSafeBridgeJson(res, req.path, snapshot, totalCount);
   });
 
   router.get('/bridge/v1/exceptions', (req, res) => {
@@ -231,8 +256,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       intakeExceptions: excList,
       openBusinessInquiries: openInquiries,
     };
-    logFullReadAuditIfApproved(req.path, snapshot.exceptions.length + excList.length + openInquiries.length);
-    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload, req.path) });
+    sendSafeBridgeJson(res, req.path, payload, snapshot.exceptions.length + excList.length + openInquiries.length);
   });
 
   router.get('/bridge/v1/order-monitors', (req, res) => {
@@ -247,8 +271,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       count: monitors.length,
       orderMonitors: monitors,
     };
-    logFullReadAuditIfApproved(req.path, monitors.length);
-    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload, req.path) });
+    sendSafeBridgeJson(res, req.path, payload, monitors.length);
   });
 
   router.get('/bridge/v1/inquiries', (req, res) => {
@@ -263,8 +286,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       count: inquiries.length,
       inquiries,
     };
-    logFullReadAuditIfApproved(req.path, inquiries.length);
-    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
+    sendSafeBridgeJson(res, req.path, payload, inquiries.length);
   });
 
   router.get('/bridge/v1/tasks', (req, res) => {
@@ -278,8 +300,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       count: tasks.length,
       tasks,
     };
-    logFullReadAuditIfApproved(req.path, tasks.length);
-    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
+    sendSafeBridgeJson(res, req.path, payload, tasks.length);
   });
 
   router.get('/bridge/v1/catalog', (req, res) => {
@@ -292,8 +313,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       count: list.length,
       catalog: list,
     };
-    logFullReadAuditIfApproved(req.path, list.length);
-    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
+    sendSafeBridgeJson(res, req.path, payload, list.length);
   });
 
   router.get('/bridge/v1/ituran', (req, res) => {
@@ -304,8 +324,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       configured: Boolean(engine.config.ituranUrl),
       status: engine.config.ituranUrl ? 'configured' : 'not_configured',
     };
-    logFullReadAuditIfApproved(req.path, 1);
-    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
+    sendSafeBridgeJson(res, req.path, payload, 1);
   });
 
   router.get('/bridge/v1/daily-report', (req, res) => {
@@ -326,8 +345,7 @@ export function createBridgeRouter(engine: NoaEngine): Router {
       },
       orderGroups: deepSanitizeForBridge(KNOWN_ORDER_GROUPS),
     };
-    logFullReadAuditIfApproved(req.path, snapshot.counts.orderMonitors + snapshot.counts.openInquiries);
-    res.json({ ...payload, personalDataFiltered: computeFilteredFlag(payload) });
+    sendSafeBridgeJson(res, req.path, payload, snapshot.counts.orderMonitors + snapshot.counts.openInquiries);
   });
 
   router.get('/bridge/v1/business-events', async (req, res, next) => {
@@ -368,7 +386,17 @@ export function createBridgeRouter(engine: NoaEngine): Router {
         nextCursor: result.nextCursor,
         serverTime: new Date().toISOString(),
       };
-      const personalDataFiltered = computeFilteredFlag(payload);
+      const personalDataFiltered = computeFilteredFlag(payload, req.path);
+      if (!ownerFullReadApproved && !personalDataFiltered) {
+        res.status(500).json({
+          ok: false,
+          readOnly: true,
+          ownerFullReadApproved: false,
+          personalDataFiltered: false,
+          error: 'privacy_filter_violation',
+        });
+        return;
+      }
       // Redacted audit log (no tokens, no message content, no full phone numbers).
       const reqId = (req as { requestId?: string }).requestId || '';
       if (process.env.NODE_ENV !== 'test') {

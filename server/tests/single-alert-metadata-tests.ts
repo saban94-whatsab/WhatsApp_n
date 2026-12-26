@@ -283,7 +283,10 @@ export async function runSingleAlertMetadataTests(): Promise<void> {
     };
 
     vm.createContext(ctx);
-    vm.runInContext(`${metaSnippet}\n${parseQtySnippet}\n${reminderSnippet}`, ctx);
+    const hygieneStart = standaloneSrc.indexOf('const PRIVATE_NON_BUSINESS_ROLE_SET_SERVER');
+    const hygieneEnd = standaloneSrc.indexOf('function getConfiguredSenderIdentitiesServer()');
+    const hygieneSnippet = hygieneStart >= 0 && hygieneEnd > hygieneStart ? standaloneSrc.slice(hygieneStart, hygieneEnd) : '';
+    vm.runInContext(`${hygieneSnippet}\n${metaSnippet}\n${parseQtySnippet}\n${reminderSnippet}`, ctx);
 
     const sIsMeta = ctx.isSenderOrMetadataLine as (l: string, senders?: string[]) => boolean;
     const sIsMetaOnly = ctx.isMetadataOnlyMessageServer as (t: string, senders?: string[]) => boolean;

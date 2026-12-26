@@ -17,6 +17,11 @@ import {
 } from './control-policy.ts';
 import { routeIntent } from './intent-router.ts';
 import { maskSenderPhone } from './sender-identity.ts';
+import {
+  buildJulieDeterministicReply,
+  isJulieIdentifierOrContact,
+} from './julie-custody-policy.ts';
+import { isBusinessChannelOrIntent, isVcardContent } from './intake-hygiene.ts';
 
 export interface OrchestrateMessageInput {
   requestId: string;
@@ -28,6 +33,7 @@ export interface OrchestrateMessageInput {
   allowGroupIngest?: boolean;
   sourceMessageId?: string;
   requestedTools?: Array<{ name: string; input: Record<string, unknown> }>;
+  now?: Date;
 }
 
 export class NoaOrchestrator {
@@ -236,6 +242,11 @@ export class NoaOrchestrator {
           },
         });
 
+        const hasBizIntent = isBusinessChannelOrIntent({
+          text: input.text,
+          hasProductItems: false,
+          isMatchedCustomer: false,
+        });
         const existingOpenCard = this.monitors
           .listInquiries(true)
           .find(
@@ -243,7 +254,7 @@ export class NoaOrchestrator {
               i.phoneKey === (contactDoc?.phoneKey || phoneKey) &&
               i.reason === 'awaiting_owner_dictation',
           );
-        if (!existingOpenCard) {
+        if (!existingOpenCard && hasBizIntent && !isVcardContent(input.text)) {
           const suggestedDraft = `שלום, נועה מח. סבן חומרי בניין. קיבלתי את פנייתך, מעבירה לראמי לחזרה מסודרת.`;
           const ilTime = new Intl.DateTimeFormat('en-GB', {
             timeZone: 'Asia/Jerusalem',
@@ -300,6 +311,84 @@ export class NoaOrchestrator {
           reason: 'awaiting_owner_dictation',
         };
       }
+    }
+
+    // Deterministic Ruling 3122/2025 handling for Julie (personal-only family contact).
+    if (
+      !isGroup &&
+      circle === 'family' &&
+      !input.requestedTools?.length &&
+      isJulieIdentifierOrContact(input.phone, contactDoc)
+    ) {
+      const julieDecision = buildJulieDeterministicReply({
+        text: input.text,
+        date: input.now || new Date(),
+      });
+      const canonicalPhone = contactDoc?.phoneKey || phoneKey;
+      const nowIso = (input.now || new Date()).toISOString();
+
+      if (canonicalPhone && !isGroupJid(canonicalPhone)) {
+        await this.contacts.upsert({
+          phoneKey: canonicalPhone,
+          displayName: contactDoc?.identity.displayName || 'Julie 🌸 (ג׳ולי)',
+          role: 'family',
+          isPersonalOnly: true,
+          turn: {
+            role: 'user',
+            text: input.text,
+            intent: julieDecision.intent,
+            timestamp: nowIso,
+          },
+        });
+        await this.contacts.upsert({
+          phoneKey: canonicalPhone,
+          role: 'family',
+          isPersonalOnly: true,
+          turn: {
+            role: 'assistant',
+            text: julieDecision.reply,
+            intent: julieDecision.intent,
+            timestamp: nowIso,
+          },
+        });
+      }
+
+      await this.monitors.appendMessage({
+        chatId,
+        phoneKey: canonicalPhone,
+        role: 'assistant',
+        text: julieDecision.reply,
+        senderName: 'נועה AI',
+        direction: 'outbound',
+      });
+
+      if (julieDecision.requiresRamiHandoff) {
+        await this.monitors.createInquiry({
+          phoneKey: canonicalPhone,
+          chatId,
+          displayName: contactDoc?.identity.displayName || 'Julie 🌸 (ג׳ולי)',
+          reason: julieDecision.reason,
+          summary: `${julieDecision.status === 'MANUAL_REVIEW' ? 'MANUAL_REVIEW' : 'HANDOFF'} | ג׳ולי (${julieDecision.snapshot.dateIso}): ${input.text.slice(0, 300)}`,
+          privateForRami: true,
+          scope: 'personal',
+          senderRole: 'personal_family',
+          sourceChannel: 'direct_whatsapp',
+          waMessageId: input.sourceMessageId,
+          senderName: input.senderName || 'Julie 🌸 (ג׳ולי)',
+          intakeType: 'inquiry',
+          intakeStatus: julieDecision.status === 'MANUAL_REVIEW' ? 'MANUAL_REVIEW' : 'HANDOFF',
+        });
+      }
+
+      return {
+        reply: julieDecision.reply,
+        provider: 'local',
+        model: 'julie-ruling-3122-2025',
+        circle: 'family',
+        toolCallsExecuted: [],
+        blocked: false,
+        reason: julieDecision.status === 'MANUAL_REVIEW' ? 'MANUAL_REVIEW' : julieDecision.reason,
+      };
     }
 
     const routed = routeIntent(input.text, circle);

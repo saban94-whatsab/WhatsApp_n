@@ -303,7 +303,11 @@ export async function runOwnerFullReadTests(): Promise<void> {
     const startIdx = standaloneSrc.indexOf('const FORBIDDEN_BRIDGE_KEYS_SERVER =');
     const endIdx = standaloneSrc.indexOf("app.get('/bridge/v1/health'", startIdx);
     assert.ok(startIdx >= 0 && endIdx > startIdx, 'Standalone bridge filter block must exist');
-    const bridgeBlock = standaloneSrc.slice(startIdx, endIdx);
+    const hygieneStart = standaloneSrc.indexOf('const PRIVATE_NON_BUSINESS_ROLE_SET_SERVER');
+    const hygieneEnd = standaloneSrc.indexOf('function getConfiguredSenderIdentitiesServer()');
+    assert.ok(hygieneStart >= 0 && hygieneEnd > hygieneStart, 'Standalone hygiene helpers must exist');
+    const hygieneBlock = standaloneSrc.slice(hygieneStart, hygieneEnd);
+    const bridgeBlock = `${hygieneBlock}\n${standaloneSrc.slice(startIdx, endIdx)}`;
 
     const runStandaloneCheck = (flagApproved: boolean) => {
       const ctx: Record<string, unknown> = {
