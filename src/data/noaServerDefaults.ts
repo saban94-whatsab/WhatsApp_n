@@ -404,7 +404,7 @@ export const NOA_STUDIO_ORDER_NORMALIZATION_COMMAND = [
 ].join('\n');
 
 export const DEFAULT_NOA_SERVER_CONFIG: NoaServerConfig = {
-  version: 164,
+  version: 172,
   brainProvider: 'gemini',
   brainModel: 'gemini-2.5-flash',
   temperaturePercent: 30,

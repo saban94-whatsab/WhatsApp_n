@@ -277,11 +277,73 @@ export async function runReplyUiV3Tests(): Promise<void> {
     assert.equal(config.host, '127.0.0.1');
     results.push({ num: 13, name: 'Bridge read-only & loopback guard', status: 'PASS', evidence: 'GET 200 readOnly=true personalDataFiltered=true; POST 405; host=127.0.0.1' });
 
-    // 14. גרסה עודכנה ל-164+ (נוכחות קוד עצמאי תקין נבדקת גם עם node --check)
+    // 14. גרסה עודכנה מעל 171 (172+), resolveMenuImageSource מוגדר לפני buildHealthPayload, buildHealthPayload לא זורק לעולם, ונסרין=אחות
     const standaloneRaw = await fs.readFile(path.resolve(process.cwd(), 'noa_server_v2_secure_bridge.mjs'), 'utf8');
     const verMatch = standaloneRaw.match(/"version"\s*:\s*(\d+)/);
-    assert.ok(verMatch && Number(verMatch[1]) >= 164, `Expected standalone version >= 164, got ${verMatch?.[1]}`);
-    results.push({ num: 14, name: 'Standalone version bump >= 164', status: 'PASS', evidence: `embedded configVersion=${verMatch[1]}` });
+    assert.ok(verMatch && Number(verMatch[1]) > 171, `Expected standalone version > 171, got ${verMatch?.[1]}`);
+
+    const defIdx = standaloneRaw.indexOf('function resolveMenuImageSource()');
+    const healthIdx = standaloneRaw.indexOf('function buildHealthPayload()');
+    assert.ok(defIdx > 0 && healthIdx > defIdx, 'resolveMenuImageSource must be defined before buildHealthPayload');
+
+    const nasrinCheck = resolveSenderIdentity({ senderName: 'נסרין' });
+    assert.equal(nasrinCheck.role, 'personal_family');
+    assert.ok(nasrinCheck.displayName.includes('אחות'), `Expected Nasrin displayName to include אחות, got ${nasrinCheck.displayName}`);
+    const momNotNasrin = resolveSenderIdentity({ senderName: 'אמא' });
+    assert.ok(!momNotNasrin.displayName.includes('נסרין'), 'אמא must not resolve to נסרין');
+    assert.ok(!standaloneRaw.includes("names: ['נסרין', 'אמא']"), 'Standalone file must not list אמא under נסרין');
+
+    // Run extracted buildHealthPayload in a bare VM context where optional helpers are missing or throw
+    const healthEndIdx = standaloneRaw.indexOf("\napp.get('/health'", healthIdx);
+    assert.ok(healthEndIdx > healthIdx, 'Could not locate end of buildHealthPayload');
+    const healthSnippet = standaloneRaw.slice(healthIdx, healthEndIdx);
+    const bareCtx: Record<string, unknown> = {
+      getBrainToolsRegistry: () => { throw new Error('boom'); },
+      listOrderMonitors: () => { throw new Error('boom'); },
+      listAllLocalContacts: () => { throw new Error('boom'); },
+      getMediaPool: () => { throw new Error('boom'); },
+      activeBrainProvider: () => { throw new Error('boom'); },
+      brainAvailable: () => { throw new Error('boom'); },
+      process: { env: {} },
+    };
+    vm.createContext(bareCtx);
+    vm.runInContext(healthSnippet, bareCtx);
+    const fallbackHealth = (bareCtx.buildHealthPayload as () => Record<string, unknown>)();
+    assert.equal(fallbackHealth.ok, true);
+    assert.equal(fallbackHealth.menuImageSource, 'unavailable');
+    assert.equal(fallbackHealth.orderMonitorsCount, 0);
+    assert.equal(fallbackHealth.messagesCount, 0);
+
+    // Also test with resolveMenuImageSource defined returning local_file / remote_url / none
+    const fullCtx: Record<string, unknown> = {
+      ...bareCtx,
+      LIVE_CONFIG: { version: 172, brainModel: 'gemini-2.5-flash' },
+      isNoaReady: true,
+      agentState: { allMuted: false, commandMode: 'scheduled' },
+      chatMessagesByKey: new Map([['c1', [{ id: 1 }, { id: 2 }]]]),
+      resolveMenuImageSource: () => 'remote_url',
+      getBrainToolsRegistry: () => ({ tools: { a: {}, b: {} } }),
+      listOrderMonitors: () => [{ id: 'm1' }],
+      listAllLocalContacts: () => [{ id: 'ct1' }],
+      getMediaPool: () => [{ id: 'md1' }],
+      activeBrainProvider: () => 'gemini',
+      brainAvailable: () => true,
+    };
+    vm.createContext(fullCtx);
+    vm.runInContext(healthSnippet, fullCtx);
+    const okHealth = (fullCtx.buildHealthPayload as () => Record<string, unknown>)();
+    assert.equal(okHealth.ok, true);
+    assert.equal(okHealth.configVersion, 172);
+    assert.equal(okHealth.menuImageSource, 'remote_url');
+    assert.equal(okHealth.messagesCount, 2);
+    assert.equal(okHealth.orderMonitorsCount, 1);
+
+    results.push({
+      num: 14,
+      name: 'Standalone v172+, safe health & Nasrin sister fix',
+      status: 'PASS',
+      evidence: `configVersion=${verMatch[1]}; resolveMenuImageSource@${defIdx} < buildHealthPayload@${healthIdx}; bare fallback ok=true; Nasrin=${nasrinCheck.displayName}`,
+    });
 
     console.log('REPLY_UI_V3_TESTS_PASSED', JSON.stringify(results));
   } finally {

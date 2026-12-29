@@ -98,10 +98,10 @@ export const DEFAULT_SENDER_IDENTITIES: SenderIdentityEntry[] = [
   },
   {
     role: 'personal_family',
-    displayName: 'נסרין',
+    displayName: 'נסרין (אחות)',
     phones: [],
     lids: [],
-    names: ['נסרין', 'אמא'],
+    names: ['נסרין', 'אחות', 'אחותי'],
   },
   {
     role: 'personal_family',

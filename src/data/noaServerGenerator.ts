@@ -6,7 +6,7 @@ export function generateFullNoaServerMjs(
 ): string {
   const embeddedConfig = JSON.stringify(
     {
-      version: Math.max(164, Number(config.version || 0)),
+      version: Math.max(172, Number(config.version || 0)),
       brainProvider: config.brainProvider,
       brainModel: config.brainModel,
       temperaturePercent: config.temperaturePercent,
@@ -2424,6 +2424,19 @@ function resolveMenuImageCandidates() {
     candidates.push({ type: 'url', value: toDirectMediaUrl(envUrl), source: 'menu_url' });
   }
   return candidates;
+}
+
+function resolveMenuImageSource() {
+  try {
+    const candidates = resolveMenuImageCandidates();
+    if (!candidates.length) return 'none';
+    const first = candidates[0];
+    if (first?.source === 'menu_local') return 'local_file';
+    if (first?.source === 'menu_url') return 'remote_url';
+    return String(first?.source || first?.type || 'configured');
+  } catch {
+    return 'unavailable';
+  }
 }
 
 async function loadMenuMedia() {
@@ -5094,10 +5107,10 @@ const DEFAULT_SENDER_IDENTITIES_SERVER = [
   },
   {
     role: 'personal_family',
-    displayName: 'נסרין',
+    displayName: 'נסרין (אחות)',
     phones: [],
     lids: [],
-    names: ['נסרין', 'אמא']
+    names: ['נסרין', 'אחות', 'אחותי']
   },
   {
     role: 'personal_family',
@@ -10807,52 +10820,76 @@ let isNoaReady = false;
 let clientNoa = null;
 
 function buildHealthPayload() {
-  const { tools } = getBrainToolsRegistry();
-  let totalMessagesCount = 0;
-  for (const list of chatMessagesByKey.values()) {
-    totalMessagesCount += Array.isArray(list) ? list.length : 0;
-  }
+  const safeVal = (fn, fallback) => {
+    try {
+      const value = fn();
+      return value === undefined ? fallback : value;
+    } catch {
+      return fallback;
+    }
+  };
+  const tools = safeVal(() => getBrainToolsRegistry()?.tools || {}, {});
+  const totalMessagesCount = safeVal(() => {
+    let count = 0;
+    for (const list of chatMessagesByKey.values()) {
+      count += Array.isArray(list) ? list.length : 0;
+    }
+    return count;
+  }, 0);
+  const liveCfg = safeVal(() => LIVE_CONFIG || {}, {});
+  const state = safeVal(() => agentState || {}, {});
+  const gasInfo = safeVal(() => gasConnectorInfo || {}, {});
+  const aliasesObj = safeVal(() => (memoryAliases && memoryAliases.byKey) || {}, {});
+  const oneSignalTargets = safeVal(() => (Array.isArray(ONESIGNAL_TARGET_EXTERNAL_IDS) ? ONESIGNAL_TARGET_EXTERNAL_IDS.length : 0), 0);
+  const geminiKeysCount = safeVal(() => (Array.isArray(RAW_GEMINI_KEYS) ? RAW_GEMINI_KEYS.length : 0), 0);
+  const menuImageSource = safeVal(
+    () => (typeof resolveMenuImageSource === 'function' ? resolveMenuImageSource() : 'unavailable'),
+    'unavailable'
+  );
   return {
     ok: true,
     service: 'noa-server-v2_3_2',
-    configVersion: LIVE_CONFIG.version,
-    isNoaReady,
-    whatsappConnected: isNoaReady,
-    allMuted: Boolean(agentState.allMuted),
-    commandMode: agentState.commandMode,
-    brainProvider: activeBrainProvider(),
-    brainModel: LIVE_CONFIG.brainModel,
-    brainAvailable: brainAvailable(),
+    configVersion: safeVal(() => liveCfg.version ?? 0, 0),
+    isNoaReady: safeVal(() => Boolean(isNoaReady), false),
+    whatsappConnected: safeVal(() => Boolean(isNoaReady), false),
+    allMuted: Boolean(state.allMuted),
+    commandMode: state.commandMode || 'scheduled',
+    brainProvider: safeVal(() => activeBrainProvider(), 'unavailable'),
+    brainModel: safeVal(() => liveCfg.brainModel || '', ''),
+    brainAvailable: safeVal(() => Boolean(brainAvailable()), false),
     messagesCount: totalMessagesCount,
-    chatsCount: chatMessagesByKey.size,
-    orderMonitorsCount: listOrderMonitors(250).length,
+    chatsCount: safeVal(() => chatMessagesByKey.size, 0),
+    orderMonitorsCount: safeVal(() => listOrderMonitors(250).length, 0),
     customerOrdersGroup: {
-      name: process.env.CUSTOMER_ORDERS_GROUP_NAME || LIVE_CONFIG.routingConfig?.customerOrdersGroupName || 'הזמנות לקוחות בלבד ח.סבן',
-      id: process.env.CUSTOMER_ORDERS_GROUP_ID || LIVE_CONFIG.routingConfig?.customerOrdersGroupId || '120363390702096083@g.us'
+      name: safeVal(() => process.env.CUSTOMER_ORDERS_GROUP_NAME || liveCfg.routingConfig?.customerOrdersGroupName || 'הזמנות לקוחות בלבד ח.סבן', 'הזמנות לקוחות בלבד ח.סבן'),
+      id: safeVal(() => process.env.CUSTOMER_ORDERS_GROUP_ID || liveCfg.routingConfig?.customerOrdersGroupId || '120363390702096083@g.us', '120363390702096083@g.us')
     },
     oneSignal: {
-      configured: Boolean(ONESIGNAL_REST_API_KEY),
-      appId: ONESIGNAL_APP_ID,
-      targetsCount: ONESIGNAL_TARGET_EXTERNAL_IDS.length
+      configured: safeVal(() => Boolean(ONESIGNAL_REST_API_KEY), false),
+      appId: safeVal(() => ONESIGNAL_APP_ID || '', ''),
+      targetsCount: oneSignalTargets
     },
     fieldIntake: {
-      debounceWindowMs: DEBOUNCE_WINDOW_MS,
-      activeDebounceQueues: debounceQueues.size,
-      storedLocations: customerLocationContext.size,
-      multimodalGeminiReady: RAW_GEMINI_KEYS.length > 0
+      debounceWindowMs: safeVal(() => DEBOUNCE_WINDOW_MS, 0),
+      activeDebounceQueues: safeVal(() => debounceQueues.size, 0),
+      storedLocations: safeVal(() => customerLocationContext.size, 0),
+      multimodalGeminiReady: geminiKeysCount > 0
     },
     memoryEngine: {
-      contactsCount: listAllLocalContacts(500).length,
-      aliasesCount: Object.keys(memoryAliases.byKey || {}).length,
-      contactsDir: MEMORY_CONTACTS_DIR,
-      cloudSyncEnabled: Boolean(NOA_CONTACTS_API_URL && NOA_SERVER_SECRET)
+      contactsCount: safeVal(() => listAllLocalContacts(500).length, 0),
+      aliasesCount: safeVal(() => Object.keys(aliasesObj).length, 0),
+      contactsDir: safeVal(() => MEMORY_CONTACTS_DIR || '', ''),
+      cloudSyncEnabled: safeVal(() => Boolean(NOA_CONTACTS_API_URL && NOA_SERVER_SECRET), false)
     },
-    menuImageSource: resolveMenuImageSource(),
-    mediaPoolCount: getMediaPool().length,
-    toolsCount: Object.keys(tools).length,
-    geminiKeysCount: RAW_GEMINI_KEYS.length,
-    gasEndpoint: gasConnectorInfo.gasExecUrl,
-    workerEndpoint: gasConnectorInfo.workerProxyUrl
+    menuImageSource,
+    mediaPoolCount: safeVal(() => {
+      const pool = getMediaPool();
+      return Array.isArray(pool) ? pool.length : 0;
+    }, 0),
+    toolsCount: safeVal(() => Object.keys(tools).length, 0),
+    geminiKeysCount,
+    gasEndpoint: safeVal(() => gasInfo.gasExecUrl || '', ''),
+    workerEndpoint: safeVal(() => gasInfo.workerProxyUrl || '', '')
   };
 }
 
