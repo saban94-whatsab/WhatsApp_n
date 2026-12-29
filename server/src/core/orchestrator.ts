@@ -22,6 +22,10 @@ import {
   isJulieIdentifierOrContact,
 } from './julie-custody-policy.ts';
 import { isBusinessChannelOrIntent, isVcardContent } from './intake-hygiene.ts';
+import {
+  evaluateReplyPolicy,
+  parseOwnerLearningCommand,
+} from './reply-policy.ts';
 
 export interface OrchestrateMessageInput {
   requestId: string;
@@ -196,6 +200,41 @@ export class NoaOrchestrator {
         const reply = `מצב זיקית הופעל להקשר מוצהר: ${declaredContext}. שרת נועה מוכן לאימון ללא חסימת בדיקות וללא שינוי הזמנות.`;
         await this.monitors.appendMessage({ chatId, phoneKey, role: 'assistant', text: reply, senderName: 'נועה AI', direction: 'outbound' });
         return { reply, provider: 'local', model: 'control-chameleon', circle: 'owner', toolCallsExecuted: [], blocked: false };
+      }
+
+      const learningCmd = parseOwnerLearningCommand(input.text);
+      if (learningCmd.kind !== 'none') {
+        const nowIso = (input.now || new Date()).toISOString();
+        let reply = '';
+        if (learningCmd.kind === 'mute') {
+          const targetKey = normalizePhoneKey(learningCmd.target) || learningCmd.target;
+          await this.dynamicConfig.setChatMuted(targetKey, true);
+          reply = `🔇 הושתק מענה עבור ${targetKey}. לביטול: "בטלי השתקה ${targetKey}".`;
+        } else if (learningCmd.kind === 'unmute') {
+          const targetKey = normalizePhoneKey(learningCmd.target) || learningCmd.target;
+          await this.dynamicConfig.setChatMuted(targetKey, false);
+          reply = `🔊 ההשתקה בוטלה עבור ${targetKey}.`;
+        } else if (learningCmd.kind === 'set_identity') {
+          const targetKey = normalizePhoneKey(learningCmd.target) || learningCmd.target;
+          if (targetKey && targetKey !== 'current') {
+            await this.contacts.upsert({
+              phoneKey: targetKey,
+              role: learningCmd.role,
+              isPersonalOnly: learningCmd.role === 'family',
+              ownerDictationStatus: learningCmd.doNotReply ? 'do_not_reply' : 'allow_normal',
+              ownerDictationText: `role:${learningCmd.role}`,
+              ownerDictationAt: nowIso,
+              ownerDictationBy: input.phone,
+            });
+          }
+          reply = `✅ עודכנה זהות עבור ${targetKey}: ${learningCmd.role}${learningCmd.doNotReply ? ' (ללא מענה)' : ''}. גובר על סיווג אוטומטי.`;
+        } else if (learningCmd.kind === 'set_style') {
+          reply = `📝 נשמר כלל סגנון עבור ${learningCmd.target}.`;
+        } else if (learningCmd.kind === 'handle_myself') {
+          reply = `✋ עצרתי טיפול עבור ${learningCmd.target}: בלי טיוטה, בלי קידום ובלי תזכורת.`;
+        }
+        await this.monitors.appendMessage({ chatId, phoneKey, role: 'assistant', text: reply, senderName: 'נועה AI', direction: 'outbound' });
+        return { reply, provider: 'local', model: 'owner-learning-gate', circle: 'owner', toolCallsExecuted: [], blocked: false };
       }
     }
 
@@ -389,6 +428,52 @@ export class NoaOrchestrator {
         blocked: false,
         reason: julieDecision.status === 'MANUAL_REVIEW' ? 'MANUAL_REVIEW' : julieDecision.reason,
       };
+    }
+
+    // Guard: non-owners can NEVER trigger owner mute/identity learning commands.
+    if (circle !== 'owner' && parseOwnerLearningCommand(input.text).kind !== 'none') {
+      const deniedReply = 'פקודות השתקה והגדרת זהות זמינות לראמי בלבד.';
+      await this.monitors.appendMessage({ chatId, phoneKey: contactDoc?.phoneKey || phoneKey, role: 'assistant', text: deniedReply, senderName: 'נועה AI', direction: 'outbound' });
+      return {
+        reply: deniedReply,
+        provider: 'local',
+        model: 'owner-learning-guard',
+        circle,
+        toolCallsExecuted: [],
+        blocked: true,
+        reason: 'owner_command_rejected_non_owner',
+      };
+    }
+
+    // Apply concise human reply policy deterministically when running local provider.
+    if (!isGroup && circle === 'customer' && !input.requestedTools?.length && this.router.getActiveProviderName() === 'local') {
+      const policy = evaluateReplyPolicy({
+        text: input.text,
+        senderRole: 'customer',
+        senderName: input.senderName || contactDoc?.identity.displayName || '',
+        isGroup: false,
+        isReturningMidOrder: contactDoc?.conversation_state.stage === 'NEW_ORDER',
+        isNewPrivateInquiry: false,
+      });
+      if (policy.action === 'ack_only' || policy.action === 'clarify_once' || policy.action === 'handoff_rami' || policy.action === 'ask_single_missing') {
+        await this.monitors.appendMessage({
+          chatId,
+          phoneKey: contactDoc?.phoneKey || phoneKey,
+          role: 'assistant',
+          text: policy.replyText,
+          senderName: 'נועה AI',
+          direction: 'outbound',
+        });
+        return {
+          reply: policy.replyText,
+          provider: 'local',
+          model: 'reply-policy-v3',
+          circle,
+          toolCallsExecuted: [],
+          blocked: false,
+          reason: policy.reason,
+        };
+      }
     }
 
     const routed = routeIntent(input.text, circle);

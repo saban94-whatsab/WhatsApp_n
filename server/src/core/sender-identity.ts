@@ -70,10 +70,24 @@ export const DEFAULT_SENDER_IDENTITIES: SenderIdentityEntry[] = [
   },
   {
     role: 'staff',
-    displayName: 'איציק',
+    displayName: 'איציק זהבי',
     phones: [],
     lids: [],
-    names: ['איציק'],
+    names: ['איציק זהבי', 'איציק'],
+  },
+  {
+    role: 'staff',
+    displayName: 'אורן',
+    phones: [],
+    lids: [],
+    names: ['אורן'],
+  },
+  {
+    role: 'driver',
+    displayName: 'שאול',
+    phones: [],
+    lids: [],
+    names: ['שאול'],
   },
   {
     role: 'personal_family',
@@ -81,6 +95,27 @@ export const DEFAULT_SENDER_IDENTITIES: SenderIdentityEntry[] = [
     phones: ['972508898001', '0508898001'],
     lids: ['lid_174921535742203', '174921535742203'],
     names: ['ג\'ולי', 'ג׳ולי', 'julie'],
+  },
+  {
+    role: 'personal_family',
+    displayName: 'נסרין',
+    phones: [],
+    lids: [],
+    names: ['נסרין', 'אמא'],
+  },
+  {
+    role: 'personal_family',
+    displayName: 'ניל',
+    phones: [],
+    lids: [],
+    names: ['ניל'],
+  },
+  {
+    role: 'personal_family',
+    displayName: 'אדל',
+    phones: [],
+    lids: [],
+    names: ['אדל'],
   },
 ];
 

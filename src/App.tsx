@@ -17,6 +17,7 @@ import {RamiCalendarView} from './components/RamiCalendarView';
 import {RamiWorkspaceChatView} from './components/RamiWorkspaceChatView';
 import {TemplatesView} from './components/TemplatesView';
 import {NoaKnowledgeHubApp} from './components/knowledgeHub/NoaKnowledgeHubApp';
+import {NoaV3Dashboard} from './components/NoaV3Dashboard';
 import {APPROVED_TEMPLATES} from './data/initialData';
 import {DEFAULT_NOA_SERVER_CONFIG} from './data/noaServerDefaults';
 import {findWatchedOrderGroup} from './data/watchedOrderGroups';
@@ -218,7 +219,7 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [syncWarning, setSyncWarning] = useState<string | null>(null);
 
-  const [workspaceMode, setWorkspaceMode] = useState<'knowledge_hub' | 'legacy_studio'>('knowledge_hub');
+  const [workspaceMode, setWorkspaceMode] = useState<'v3_home' | 'knowledge_hub' | 'legacy_studio'>('v3_home');
   const [activeTab, setActiveTab] = useState<ActiveTab>('inbox');
   const [settingsSubTab, setSettingsSubTab] = useState<'api' | 'templates'>('api');
 
@@ -2003,6 +2004,53 @@ export default function App() {
     ]);
   };
 
+  if (workspaceMode === 'v3_home') {
+    return (
+      <NoaV3Dashboard
+        bridgeSnapshot={bridgeSnapshot}
+        isRefreshingBridge={isRefreshingBridge}
+        onRefreshBridge={() => void refreshBridge(resolvedBridgeUrl)}
+        inquiries={mergedInquiries}
+        orderMonitors={mergedOrderMonitors}
+        contacts={Array.from(contactMemoryByPhoneKey.values())}
+        onApproveMonitor={handleApproveOrderMonitor}
+        onMarkHandleMyself={async (itemId, kind) => {
+          if (kind === 'inquiry') {
+            await updateNoaInquiryStatusInFirestore(itemId, 'muted').catch(() => {});
+          } else {
+            const mon = mergedOrderMonitors.find((m) => m.id === itemId);
+            if (mon) {
+              await handleOpenOrderMonitorInquiry(mon).catch(() => {});
+            }
+          }
+        }}
+        onToggleMuteChat={async (chatId, mute) => {
+          await toggleChatMuteOnLocalBridge(resolvedBridgeUrl, chatId, mute).catch(() => {});
+          void refreshBridge(resolvedBridgeUrl);
+        }}
+        onTeachIdentity={async (phoneKey, role) => {
+          const existingContact = contactMemoryByPhoneKey.get(phoneKey) || null;
+          const nextScope = role === 'family' ? 'personal' : 'business';
+          await upsertWhatsappContactState({
+            uid: user.uid,
+            phoneKey,
+            existing: existingContact,
+            scope: nextScope,
+          }).catch(() => {});
+        }}
+        onSaveDraftReply={async (_itemId, draftText) => {
+          try {
+            localStorage.setItem(`noa_v3_draft_${_itemId}`, draftText);
+          } catch {
+            // ignore storage restrictions
+          }
+        }}
+        onOpenKnowledgeHub={() => setWorkspaceMode('knowledge_hub')}
+        onOpenLegacyStudio={() => setWorkspaceMode('legacy_studio')}
+      />
+    );
+  }
+
   if (workspaceMode === 'knowledge_hub') {
     return (
       <NoaKnowledgeHubApp
@@ -2788,6 +2836,13 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setWorkspaceMode('v3_home')}
+            className="inline-flex min-h-10 items-center rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap shrink-0"
+          >
+            מסך בית נועה v3
+          </button>
           <button
             type="button"
             onClick={() => setWorkspaceMode('knowledge_hub')}

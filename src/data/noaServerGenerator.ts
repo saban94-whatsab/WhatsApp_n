@@ -6,7 +6,7 @@ export function generateFullNoaServerMjs(
 ): string {
   const embeddedConfig = JSON.stringify(
     {
-      version: Math.max(163, Number(config.version || 0)),
+      version: Math.max(164, Number(config.version || 0)),
       brainProvider: config.brainProvider,
       brainModel: config.brainModel,
       temperaturePercent: config.temperaturePercent,
@@ -5073,15 +5073,213 @@ const DEFAULT_SENDER_IDENTITIES_SERVER = [
   },
   {
     role: 'staff',
-    displayName: 'איציק',
+    displayName: 'איציק זהבי',
     phones: [],
     lids: [],
-    names: ['איציק']
+    names: ['איציק זהבי', 'איציק']
+  },
+  {
+    role: 'staff',
+    displayName: 'אורן',
+    phones: [],
+    lids: [],
+    names: ['אורן']
+  },
+  {
+    role: 'driver',
+    displayName: 'שאול',
+    phones: [],
+    lids: [],
+    names: ['שאול']
+  },
+  {
+    role: 'personal_family',
+    displayName: 'נסרין',
+    phones: [],
+    lids: [],
+    names: ['נסרין', 'אמא']
+  },
+  {
+    role: 'personal_family',
+    displayName: 'ניל',
+    phones: [],
+    lids: [],
+    names: ['ניל']
+  },
+  {
+    role: 'personal_family',
+    displayName: 'אדל',
+    phones: [],
+    lids: [],
+    names: ['אדל']
   }
 ];
 const INTERNAL_ROLE_SET_SERVER = new Set(['owner', 'management', 'driver', 'staff']);
 const PRIVATE_NON_BUSINESS_ROLE_SET_SERVER = new Set(['personal_family', 'unknown_private']);
 const silentGroupSenderLogServer = [];
+const ownerLearningLogServer = [];
+
+const GRATITUDE_ACK_RE_SERVER = /^(?:תודה(?:\\s+רבה|\\s+לכם|\\s+לך|\\s+ראמי|\\s+נועה|\\s+מאוד)?|תנקס|thanks|thank\\s*you|شكرا|يعطيك\\s*العافية|מעולה|אחלה|סבבה|בסדר|אוקיי|אוקי|ok|okay|👍|🙏|✅|❤️)+[!?.،,\\s]*$/i;
+const SINGLE_GREETING_RE_SERVER = /^(?:שלום|היי|הי|אהלן|בוקר\\s*טוב|צהריים\\s*טובים|ערב\\s*טוב|שבוע\\s*טוב|مرحبا|صباح\\s*الخير|مساء\\s*الخير)[!?.،,\\s]*$/i;
+const ARABIC_CHAR_RE_SERVER = /[\\u0600-\\u06FF]/;
+const PRICE_DISCOUNT_PAYMENT_RE_SERVER = /(?:מחיר|כמה\\s+עולה|הנחה|הוזלה|תשלום|שולם|העברה\\s*בנקאית|חוב|כרטסת|חשבונית|קבלה|אשראי|צ['׳]?ק|הצעת\\s*מחיר|להוריד\\s+מחיר|سعر|كم\\s+سعر|خصم|دفع)/i;
+const COMPLAINT_RE_SERVER = /(?:תלונה|בעיה\\s+רצינית|פגם|שבור|פגום|לא\\s+הגיע|איחור\\s+חמור|מאכזב|חוצפה|כעס|החזר|זיכוי|טעות\\s+במשלוח|مشكل[ةه]|شكوى)/i;
+const INVENTORY_RE_SERVER = /(?:יש\\s+במלאי|במלאי|זמינות|זמין|קיים\\s+אצלכם|موجود|متوفر)/i;
+const DELIVERY_STATUS_RE_SERVER = /(?:איפה\\s+המשלוח|איפה\\s+ההזמנה|מתי\\s+מגיע|מתי\\s+הנהג|סטטוס\\s+אספקה|סטטוס\\s+הזמנה|הגיע\\s+כבר|יצא\\s+המשאית|وين\\s+الطلب)/i;
+const EXPLICIT_ORDER_VERB_RE_SERVER = /(?:להזמין|הזמנה|מזמין|מזמינה|תשלח|תשלחו|שלחו|תביא|תביאו|צריך|צריכה|צריכים|תוציא|תוציאו|תוסיף|תוסיפו|عايز|بدي|اطلب)/i;
+const MATERIAL_KEYWORD_RE_SERVER = /(?:מלט|חול|שומשום|סומסום|חצץ|מצע|טיט|גבס|דבק|פריימר|סיקה|sika|ad\\s*700|תרמוקיר|בלוק|בלוקים|איטונג|קלסימו|קרה\\s*קולור|רובה|אלסטוסיל|צינור|צינורות|ברזל|עץ|צבע|בורג|ברגים|פלטה|משטח|בלה|שק|ג['׳]?ריקן|קרטון|ملاط|اسمنت|رمل|بلوك)/i;
+const EXPLICIT_QTY_RE_SERVER = /(?:^|\\s)\\d+(?:\\.\\d+)?(?:\\s*(?:שק|שקים|בלה|בלות|משטח|משטחים|פלטה|פלטות|דלי|דליים|ג['׳]?ריקן|קרטון|קרטונים|גליל|חבילה|חבילות|פח|מכולה|לוח|לוחות|טון|קוב|יח['׳]?|יחידות|יחידה))?(?=\\s|$|[,.!?])/i;
+const NOISY_FRAGMENT_RE_SERVER = /^(?:הצעה|295\\s*לפני|לפני|\\d{1,5}|כן|לא|אולי|מחר|היום|רגע|חכה|תבדוק|בדיקה)[!?.،,\\s]*$/i;
+
+const CUSTOMER_ACTION_MENU_BUTTONS_SERVER = [
+  { id: 'new_order', label: 'הזמנה חדשה' },
+  { id: 'inventory', label: 'בדיקת מלאי' },
+  { id: 'delivery_status', label: 'סטטוס אספקה' },
+  { id: 'talk_rami', label: 'לדבר עם ראמי' }
+];
+
+function isGratitudeOrAckOnlyServer(text) {
+  const s = String(text || '').trim();
+  return Boolean(s && GRATITUDE_ACK_RE_SERVER.test(s));
+}
+
+function isNonOrderFragmentServer(text) {
+  const s = String(text || '').replace(/\\s+/g, ' ').trim();
+  if (!s) return true;
+  if (GRATITUDE_ACK_RE_SERVER.test(s) || NOISY_FRAGMENT_RE_SERVER.test(s)) return true;
+  const words = s.split(' ').filter(Boolean);
+  if (words.length === 1 && !MATERIAL_KEYWORD_RE_SERVER.test(s) && !EXPLICIT_ORDER_VERB_RE_SERVER.test(s) && !INVENTORY_RE_SERVER.test(s) && !DELIVERY_STATUS_RE_SERVER.test(s)) {
+    return true;
+  }
+  return false;
+}
+
+function classifySingleIntentServer(text, senderRole = 'customer') {
+  const clean = String(text || '').replace(/\\s+/g, ' ').trim();
+  const role = String(senderRole || '').toLowerCase();
+  if (role === 'personal_family' || role === 'family' || role === 'friend') return 'family';
+  if (role === 'owner' || role === 'management' || role === 'staff' || role === 'driver') return 'internal_ops';
+  if (!clean) return 'unclear';
+  if (COMPLAINT_RE_SERVER.test(clean)) return 'complaint';
+  if (PRICE_DISCOUNT_PAYMENT_RE_SERVER.test(clean)) return 'price_discount_payment';
+  if (DELIVERY_STATUS_RE_SERVER.test(clean)) return 'delivery_status';
+  if (INVENTORY_RE_SERVER.test(clean)) return 'inventory';
+  if (GRATITUDE_ACK_RE_SERVER.test(clean) || SINGLE_GREETING_RE_SERVER.test(clean)) return 'general_inquiry';
+  if (NOISY_FRAGMENT_RE_SERVER.test(clean)) return 'unclear';
+  const hasVerb = EXPLICIT_ORDER_VERB_RE_SERVER.test(clean);
+  const hasMat = MATERIAL_KEYWORD_RE_SERVER.test(clean);
+  if ((hasVerb && hasMat) || (hasMat && clean.split(' ').length >= 2 && EXPLICIT_QTY_RE_SERVER.test(clean))) return 'order';
+  if (/הצעת\\s*מחיר/i.test(clean)) return 'quote';
+  if (hasVerb) return 'order';
+  return 'unclear';
+}
+
+function shouldSendVerifiedProductCardServer({ text, matchedSkuCount = 0, verifiedSku = '', explicitProductRequest = false, intent = 'unclear' }) {
+  if (matchedSkuCount !== 1) return false;
+  if (!verifiedSku || verifiedSku === 'GEN') return false;
+  if (['family', 'internal_ops', 'unclear', 'complaint', 'price_discount_payment'].includes(intent)) return false;
+  if (isNonOrderFragmentServer(text)) return false;
+  return Boolean(explicitProductRequest || (MATERIAL_KEYWORD_RE_SERVER.test(text) && String(text || '').trim().split(/\\s+/).length >= 2));
+}
+
+function buildHumanClarifyLineServer({ name = '', arabic = false, includeMenuIntro = false } = {}) {
+  const first = String(name || '').trim().split(/\\s+/)[0] || '';
+  if (arabic) {
+    const greet = first ? ('صباح الخير ' + first) : 'أهلاً وسهلاً';
+    return includeMenuIntro
+      ? (greet + '، أنا نوعا من ח. سابن. كيف بقدر أساعدك — طلب، توفر مخزون أو حالة توصيل؟')
+      : (greet + '، أنا نوعا من ח. سابن. كيف بقدر أساعدك — طلب، سعر أو فحص مخزون؟');
+  }
+  const greet = first ? ('שלום ' + first) : 'שלום';
+  return includeMenuIntro
+    ? (greet + ', אני נועה מח. סבן. במה אפשר לעזור — הזמנה, בדיקת מלאי או סטטוס אספקה?')
+    : (greet + ', אני נועה מח. סבן. במה אפשר לעזור — הזמנה, מחיר או בדיקת מלאי?');
+}
+
+function evaluateReplyPolicyServer({ text, senderRole = 'customer', senderName = '', isGroup = false, isReturningMidOrder = false, isNewPrivateInquiry = false, matchedSkuCount = 0, verifiedSku = '', explicitProductRequest = false } = {}) {
+  const clean = String(text || '').replace(/\\s+/g, ' ').trim();
+  const role = String(senderRole || '').toLowerCase();
+  const arabic = ARABIC_CHAR_RE_SERVER.test(clean);
+  const firstName = String(senderName || '').trim().split(/\\s+/)[0] || '';
+  const intent = classifySingleIntentServer(clean, senderRole);
+
+  if (isGroup) {
+    return { intent: role === 'driver' ? 'internal_ops' : intent, action: role === 'driver' ? 'driver_event' : 'silent_log', allowProductCard: false, allowCustomerMenu: false, allowAutonomousPrice: false, replyText: '', reason: 'group_passive_listen_only' };
+  }
+  if (role === 'owner' || role === 'management' || role === 'staff') {
+    return { intent: 'internal_ops', action: 'silent_log', allowProductCard: false, allowCustomerMenu: false, allowAutonomousPrice: false, replyText: '', reason: 'internal_role_' + role };
+  }
+  if (role === 'driver') {
+    return { intent: 'internal_ops', action: 'driver_event', allowProductCard: false, allowCustomerMenu: false, allowAutonomousPrice: false, replyText: '', reason: 'driver_operational_event_only' };
+  }
+  if (role === 'personal_family' || role === 'family' || role === 'friend') {
+    return { intent: 'family', action: 'family_boundary', allowProductCard: false, allowCustomerMenu: false, allowAutonomousPrice: false, replyText: 'קיבלתי את ההודעה שלך. אני כאן והעברתי לראמי לעדכון רגוע ומסודר.', reason: 'family_boundary_enforced' };
+  }
+  if (isGratitudeOrAckOnlyServer(clean)) {
+    return { intent: 'general_inquiry', action: 'ack_only', allowProductCard: false, allowCustomerMenu: false, allowAutonomousPrice: false, replyText: arabic ? ('على الرحب والسعة' + (firstName ? ' ' + firstName : '') + '! إذا احتجت أي شيء أنا هنا.') : ('בשמחה' + (firstName ? ' ' + firstName : '') + '! אם צריך עוד משהו אני כאן.'), reason: 'gratitude_no_order_or_card' };
+  }
+  if (intent === 'price_discount_payment' || intent === 'quote' || intent === 'complaint') {
+    const label = intent === 'complaint' ? 'את הפנייה שלך' : 'את בקשת המחיר';
+    return { intent, action: 'handoff_rami', allowProductCard: false, allowCustomerMenu: false, allowAutonomousPrice: false, replyText: arabic ? ('استلمت طلبك بخصوص السعر/الخدمة ومررته لرامي ليرد عليك شخصياً.') : ((firstName ? ('היי ' + firstName + ', ') : 'היי, ') + 'קיבלתי ' + label + ' והעברתי ישירות לראמי. הוא יחזור אליך אישית עם תשובה מדויקת.'), reason: 'handoff_' + intent };
+  }
+  if (isNewPrivateInquiry && !isReturningMidOrder) {
+    if (NOISY_FRAGMENT_RE_SERVER.test(clean)) {
+      return { intent: 'unclear', action: 'clarify_once', allowProductCard: false, allowCustomerMenu: false, allowAutonomousPrice: false, replyText: buildHumanClarifyLineServer({ name: firstName, arabic, includeMenuIntro: false }), reason: 'ambiguous_single_word_clarify_only' };
+    }
+    return { intent: intent === 'unclear' ? 'general_inquiry' : intent, action: 'clarify_then_menu', allowProductCard: false, allowCustomerMenu: true, allowAutonomousPrice: false, replyText: buildHumanClarifyLineServer({ name: firstName, arabic, includeMenuIntro: true }), menuButtons: CUSTOMER_ACTION_MENU_BUTTONS_SERVER, reason: 'new_private_clarify_then_menu' };
+  }
+  if (intent === 'unclear' || isNonOrderFragmentServer(clean)) {
+    return { intent: 'unclear', action: 'clarify_once', allowProductCard: false, allowCustomerMenu: false, allowAutonomousPrice: false, replyText: buildHumanClarifyLineServer({ name: firstName, arabic, includeMenuIntro: false }), reason: 'unclear_single_question_no_menu' };
+  }
+  if (intent === 'order') {
+    const hasMat = MATERIAL_KEYWORD_RE_SERVER.test(clean);
+    const hasQty = EXPLICIT_QTY_RE_SERVER.test(clean);
+    if (hasMat && !hasQty) {
+      return { intent: 'order', action: 'ask_single_missing', allowProductCard: false, allowCustomerMenu: false, allowAutonomousPrice: false, missingField: 'כמות', replyText: (firstName ? ('היי ' + firstName + ', ') : '') + 'קיבלתי את בקשת ההזמנה. איזו כמות תרצה?', reason: 'order_missing_qty_single_question' };
+    }
+    const allowCard = shouldSendVerifiedProductCardServer({ text: clean, matchedSkuCount, verifiedSku, explicitProductRequest, intent });
+    return { intent: 'order', action: allowCard ? 'product_card_allowed' : 'continue_order', allowProductCard: allowCard, allowCustomerMenu: false, allowAutonomousPrice: false, replyText: (firstName ? ('היי ' + firstName + ', ') : '') + 'קיבלתי את פרטי ההזמנה שלך.\\nהעברתי לאישור ראמי לפני פתיחה בקומקס — אעדכן אותך מיד.', reason: allowCard ? 'order_with_single_verified_sku' : 'order_forwarded_for_rami_approval' };
+  }
+  return { intent, action: 'continue_order', allowProductCard: false, allowCustomerMenu: false, allowAutonomousPrice: false, replyText: intent === 'delivery_status' ? ((firstName ? ('היי ' + firstName + ', ') : '') + 'בודקת מול הסידור את סטטוס האספקה שלך ומעבירה לעדכון ראמי.') : ((firstName ? ('היי ' + firstName + ', ') : '') + 'בודקת את הזמינות במחסן ומעבירה את השאלה לראמי.'), reason: 'intent_' + intent };
+}
+
+function parseOwnerLearningCommandServer(text) {
+  const s = String(text || '').trim();
+  if (!s) return { kind: 'none' };
+  const handleSelf = s.match(/^(?:אטפל\\s+בעצמי|מטפל\\s+בעצמי)(?:\\s*,?\\s*בלי\\s+נוסח)?(?:\\s+(?:ב|ל)?(.+))?$/i);
+  if (handleSelf) return { kind: 'handle_myself', target: String(handleSelf[1] || 'current').trim(), rawText: s };
+  const unmuteMatch = s.match(/^(?:בטלי|בטל|שחררי|שחרר|הפסיקי)\\s+השתקה(?:\\s+(?:ל|של|על|את)\\s*|\\s+)(.+)$/i);
+  if (unmuteMatch && unmuteMatch[1]) return { kind: 'unmute', target: unmuteMatch[1].trim(), rawText: s };
+  const muteMatch = s.match(/^(?:השתקי|השתק|שתיקה|אל\\s+תעני)\\s+(?:ל|על|את)\\s*(.+)$/i) || s.match(/^(?:השתקי|השתק)\\s+(.+)$/i);
+  if (muteMatch && muteMatch[1]) return { kind: 'mute', target: muteMatch[1].trim(), rawText: s };
+  const styleMatch = s.match(/^תעני\\s+ככה(?:\\s+ל\\s*([^:]+))?\\s*[:\\-]\\s*([\\s\\S]{2,500})$/i);
+  if (styleMatch && styleMatch[2]) return { kind: 'set_style', target: String(styleMatch[1] || 'general').trim(), styleText: styleMatch[2].trim(), rawText: s };
+  const idMatch = s.match(/^(?:זה|זו|זאת)\\s+(לקוח|משפחה|צוות|נהג)(?:\\s*[:\\-]?\\s*(.*))?$/i);
+  if (idMatch && idMatch[1]) {
+    const roleMap = { 'לקוח': 'customer', 'משפחה': 'family', 'צוות': 'staff', 'נהג': 'driver' };
+    const rest = String(idMatch[2] || '').trim();
+    const doNotReply = /אל\\s+תעני/i.test(rest);
+    const target = rest.replace(/[,\\.\\-–—]*\\s*אל\\s+תעני(?:\\s+לו|\\s+לה)?/i, '').trim() || 'current';
+    return { kind: 'set_identity', target, role: roleMap[idMatch[1].trim()] || 'customer', doNotReply, rawText: s };
+  }
+  return { kind: 'none' };
+}
+
+function recordOwnerLearningEventServer(entry) {
+  const item = {
+    id: 'learn_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+    ts: new Date().toISOString(),
+    source: entry.source || 'rami_whatsapp',
+    approvedBy: entry.approvedBy || 'ראמי מסארווה',
+    kind: entry.kind,
+    target: String(entry.target || '').slice(0, 120),
+    value: String(entry.value || '').slice(0, 400),
+    reason: String(entry.reason || '').slice(0, 200)
+  };
+  ownerLearningLogServer.push(item);
+  if (ownerLearningLogServer.length > 300) ownerLearningLogServer.shift();
+  return item;
+}
 
 const VCARD_CONTENT_RE_SERVER = /(?:^|\\n|\\s)(?:BEGIN:VCARD|END:VCARD|VERSION:\\s*[234]\\.0|FN:|N:[^;\\n]*;|TEL(?:;[^:\\n]*)?:)/i;
 const TRANSCRIPTION_HEADER_RE_SERVER = /(?:תמלול\\s*מלא|פריטים\\s*וכמויות|כתובת\\s*אתר\\s*(?:\\/\\s*עיר\\s*\\/\\s*מיקום)?|סיכום\\s*קצר|סיכום\\s*שיחה|סיכום\\s*הקלטה|פרטי\\s*הזמנה|רשימת\\s*פריטים|ניתוח\\s*הודעה|החזר\\s*:?\\s*1\\)|BEGIN:VCARD|END:VCARD)/i;
@@ -9887,11 +10085,47 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
       return;
     }
 
-    if (/^(0|0️⃣|תפריט|התחל|התחלה|חזור|חזרה|ראשי|שלום|היי|הי|אהלן|בוקר טוב|צהריים טובים|ערב טוב|סבן)$/i.test(cleanMenuNoKeycap)) {
+    // Human reply policy check: gratitude / single unclear words / price / complaint NEVER trigger menu or product cards.
+    const policyDecision = evaluateReplyPolicyServer({
+      text,
+      senderRole: profile?.found ? 'customer' : 'unknown_private',
+      senderName: contactDoc?.identity?.displayName || profile?.firstName || '',
+      isGroup: false,
+      isReturningMidOrder: Boolean(currentStage === 'NEW_ORDER' || currentStage === 'SCHEDULE_DELIVERY'),
+      isNewPrivateInquiry: !profile?.found && (!currentStage || currentStage === 'ROOT'),
+      matchedSkuCount: 0,
+      verifiedSku: '',
+      explicitProductRequest: /^(?:מוצר|מילון\\s*לוגסטי|פרטי\\s*מוצר|כרטיס\\s*מוצר)\\s+/i.test(text)
+    });
+    if (policyDecision.action === 'ack_only' || policyDecision.action === 'handoff_rami') {
+      await sendAsNoa(msg.from, policyDecision.replyText, msg);
+      commitTurn(policyDecision.replyText, policyDecision.action === 'handoff_rami' ? 'RAMI_APPROVAL_WAIT' : currentStage, policyDecision.reason.toUpperCase());
+      if (policyDecision.action === 'handoff_rami' && !isSimulatedChameleon) {
+        notifyRami(\`💬 *\${contactDoc?.identity?.displayName || phone}* (\${policyDecision.intent}): "\${text.replace(/\\s+/g, ' ').slice(0, 140)}" — ממתין למענה שלך.\`).catch(() => {});
+      }
+      return;
+    }
+    if (policyDecision.action === 'ask_single_missing' && !isOrderDetailsReplyCheck(currentStage, sessState)) {
+      await sendAsNoa(msg.from, policyDecision.replyText, msg);
+      commitTurn(policyDecision.replyText, 'NEW_ORDER', 'ORDER_ASK_SINGLE_MISSING');
+      return;
+    }
+
+    if (/^(0|0️⃣|תפריט|התחל|התחלה|חזור|חזרה|ראשי)$/i.test(cleanMenuNoKeycap)) {
       pendingSubQuestions.delete(msg.from);
       pendingProductCardFollowUps.delete(msg.from);
       await sendMenuWithImage(msg.from, profile, msg);
       commitTurn(buildDesignedMenuText(profile), 'ROOT', 'MENU');
+      return;
+    }
+    if (/^(שלום|היי|הי|אהלן|בוקר טוב|צהריים טובים|ערב טוב|סבן)$/i.test(cleanMenuNoKeycap)) {
+      const greetLine = buildHumanClarifyLineServer({
+        name: contactDoc?.identity?.displayName || profile?.firstName || '',
+        arabic: ARABIC_CHAR_RE_SERVER.test(text),
+        includeMenuIntro: !profile?.found
+      });
+      await sendAsNoa(msg.from, greetLine, msg);
+      commitTurn(greetLine, 'ROOT', 'GREETING_CLARIFY');
       return;
     }
 
@@ -9954,9 +10188,9 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
           /\\d/.test(text) &&
           !/^(?:מוצר|כרטיס\\s*מוצר|מפרט|פרטי\\s*מוצר|מילון\\s*לוגסטי|ad|sku|מק"ט|מק״ט)/i.test(text)));
 
-    if (!isOrderDetailsReply) {
+    if (!isOrderDetailsReply && !isNonOrderFragmentServer(text) && text.trim().split(/\\s+/).length >= 2) {
       const liveCatalogProduct = await matchProductFromCatalog(text);
-      if (liveCatalogProduct) {
+      if (liveCatalogProduct && liveCatalogProduct.sku && liveCatalogProduct.sku !== 'GEN') {
         const sentCatalog = await sendCatalogProductCardAsNoa(msg.from, liveCatalogProduct, {
           showPrice: false,
           originalMsg: msg,
@@ -10118,8 +10352,17 @@ async function handleCustomerAgentMessage(msg, intakeMeta = null) {
     return;
   }
 
-  await sendMenuWithImage(msg.from, profile, msg);
-  commitTurn(buildDesignedMenuText(profile), 'ROOT', 'MENU_FALLBACK');
+  const clarifyFallback = buildHumanClarifyLineServer({
+    name: contactDoc?.identity?.displayName || profile?.firstName || '',
+    arabic: ARABIC_CHAR_RE_SERVER.test(text),
+    includeMenuIntro: !profile?.found
+  });
+  await sendAsNoa(msg.from, clarifyFallback, msg);
+  commitTurn(clarifyFallback, 'ROOT', 'CLARIFY_FALLBACK');
+}
+
+function isOrderDetailsReplyCheck(currentStage, sessState) {
+  return Boolean(sessState && sessState.lastProduct && (currentStage === 'NEW_ORDER' || currentStage === 'SCHEDULE_DELIVERY'));
 }
 
 function isRamiSender(msg) {
@@ -10168,7 +10411,8 @@ function isRamiCommand(bodyText) {
     norm === 'דוח יומי' ||
     norm === 'סיכום יומי' ||
     norm === 'דוח מצב' ||
-    norm === 'בדיקת בעלים'
+    norm === 'בדיקת בעלים' ||
+    parseOwnerLearningCommandServer(bodyText).kind !== 'none'
   );
 }
 
@@ -10177,6 +10421,51 @@ async function handleRamiControlCommand(msg) {
   const textNorm = textTrimmed.toLowerCase().replace(/[,;?!.״"']+/g, ' ').replace(/\\s+/g, ' ').trim();
   const targetJid = msg.from || getOwnerJid();
   const replyTarget = (txt) => sendAsNoa(targetJid, txt);
+
+  // Rami-only WhatsApp learning commands (mute/unmute target, identity dictation, style rule, handle_myself)
+  const learnCmd = parseOwnerLearningCommandServer(textTrimmed);
+  if (learnCmd.kind !== 'none' && isRamiPrivateDirectSender(msg)) {
+    if (learnCmd.kind === 'mute') {
+      const targetKey = normalizePhoneKey(learnCmd.target) || learnCmd.target;
+      agentState.chatMutes = (agentState.chatMutes && typeof agentState.chatMutes === 'object') ? agentState.chatMutes : {};
+      agentState.chatMutes[targetKey] = true;
+      saveAgentState();
+      recordOwnerLearningEventServer({ kind: 'mute', target: targetKey, value: 'muted', reason: textTrimmed });
+      await replyTarget(\`🔇 הושתק מענה עבור: \${targetKey}. נרשם בלוג הלמידה. לביטול: "בטלי השתקה \${targetKey}".\`);
+      return true;
+    }
+    if (learnCmd.kind === 'unmute') {
+      const targetKey = normalizePhoneKey(learnCmd.target) || learnCmd.target;
+      if (agentState.chatMutes && typeof agentState.chatMutes === 'object') {
+        delete agentState.chatMutes[targetKey];
+        saveAgentState();
+      }
+      recordOwnerLearningEventServer({ kind: 'unmute', target: targetKey, value: 'unmuted', reason: textTrimmed });
+      await replyTarget(\`🔊 ההשתקה בוטלה עבור: \${targetKey}. נרשם בלוג הלמידה.\`);
+      return true;
+    }
+    if (learnCmd.kind === 'set_identity') {
+      const targetKey = normalizePhoneKey(learnCmd.target) || learnCmd.target;
+      if (typeof saveOwnerDictationServer === 'function' && targetKey !== 'current') {
+        try {
+          saveOwnerDictationServer(targetKey, learnCmd.doNotReply ? 'do_not_reply' : 'allow_normal', \`role:\${learnCmd.role}\`, 'ראמי (ווטסאפ)');
+        } catch {}
+      }
+      recordOwnerLearningEventServer({ kind: 'set_identity', target: targetKey, value: learnCmd.role + (learnCmd.doNotReply ? ':do_not_reply' : ''), reason: textTrimmed });
+      await replyTarget(\`✅ עודכנה זהות עבור \${targetKey}: \${learnCmd.role}\${learnCmd.doNotReply ? ' (ללא מענה)' : ''}. גובר על סיווג אוטומטי ונרשם בלוג.\`);
+      return true;
+    }
+    if (learnCmd.kind === 'set_style') {
+      recordOwnerLearningEventServer({ kind: 'set_style', target: learnCmd.target, value: learnCmd.styleText, reason: textTrimmed });
+      await replyTarget(\`📝 נשמר כלל סגנון עבור \${learnCmd.target}. נרשם בלוג הלמידה.\`);
+      return true;
+    }
+    if (learnCmd.kind === 'handle_myself') {
+      recordOwnerLearningEventServer({ kind: 'handle_myself', target: learnCmd.target, value: 'stopped', reason: 'אטפל בעצמי, בלי נוסח' });
+      await replyTarget(\`✋ עצרתי טיפול עבור \${learnCmd.target}: בלי טיוטה, בלי קידום ובלי תזכורת. ממשיכה להאזין לחדש בלבד.\`);
+      return true;
+    }
+  }
 
   if (isChameleonSimulator(msg.from)) {
     const simReply = handleChameleonControl(msg.from, textTrimmed);

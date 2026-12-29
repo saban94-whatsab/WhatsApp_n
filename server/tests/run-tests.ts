@@ -27,6 +27,7 @@ import { runSingleAlertMetadataTests } from './single-alert-metadata-tests.ts';
 import { runTrainingDynamicsTests } from './training-dynamics-tests.ts';
 import { runJulieCustodyRulingTests } from './julie-custody-ruling-tests.ts';
 import { runPrivacyHygieneRulingTests } from './privacy-hygiene-ruling-tests.ts';
+import { runReplyUiV3Tests } from './reply-ui-v3-tests.ts';
 
 const TEST_SECRET = 'unit-test-secret-token-2026';
 const TEST_WEBHOOK_SECRET = 'unit-test-meta-app-secret-2026';
@@ -785,6 +786,7 @@ async function runTests(): Promise<void> {
     await runTrainingDynamicsTests();
     await runJulieCustodyRulingTests();
     await runPrivacyHygieneRulingTests();
+    await runReplyUiV3Tests();
 
     console.log('ALL_NOA_SERVER_TESTS_PASSED');
   } finally {
