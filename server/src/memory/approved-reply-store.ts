@@ -7,6 +7,8 @@ const MAX_AUDIT = 2000;
 interface ApprovedReplyAuditEntry {
   corrId: string;
   inquiryId: string;
+  kind?: 'reply' | 'mark';
+  mark?: '✅' | '👍';
   textSha256: string;
   status: ApprovedReplyStatus;
   errorCode?: string;
@@ -67,6 +69,8 @@ export class ApprovedReplyStore {
     const entry: ApprovedReplyAuditEntry = {
       corrId: rec.corrId,
       inquiryId: rec.inquiryId,
+      ...(rec.kind ? { kind: rec.kind } : {}),
+      ...(rec.mark ? { mark: rec.mark } : {}),
       textSha256: rec.textSha256,
       status: rec.status,
       ...(rec.errorCode ? { errorCode: rec.errorCode } : {}),
@@ -77,10 +81,10 @@ export class ApprovedReplyStore {
     if (this.audit.length > MAX_AUDIT) {
       this.audit = this.audit.slice(-MAX_AUDIT);
     }
-    // Redacted structured audit log: NO token, NO full phone, NO message text.
+    // Redacted structured audit log: NO token, NO full phone, NO free message text.
     console.info(
       JSON.stringify({
-        event: 'approved_reply_audit',
+        event: rec.kind === 'mark' ? 'approved_mark_audit' : 'approved_reply_audit',
         ...entry,
       }),
     );
@@ -117,6 +121,10 @@ export class ApprovedReplyStore {
     textSha256: string;
     approvedAt: string;
     expiresAt: string;
+    kind?: 'reply' | 'mark';
+    mark?: '✅' | '👍';
+    sourceGroupId?: string;
+    targetWaMessageId?: string;
   }): Promise<ApprovedReplyRecord> {
     await this.init();
     const now = new Date().toISOString();
@@ -124,6 +132,10 @@ export class ApprovedReplyStore {
       corrId: input.corrId,
       inquiryId: input.inquiryId,
       textSha256: input.textSha256.toLowerCase(),
+      ...(input.kind ? { kind: input.kind } : {}),
+      ...(input.mark ? { mark: input.mark } : {}),
+      ...(input.sourceGroupId ? { sourceGroupId: input.sourceGroupId } : {}),
+      ...(input.targetWaMessageId ? { targetWaMessageId: input.targetWaMessageId } : {}),
       status: 'pending',
       approvedAt: input.approvedAt,
       expiresAt: input.expiresAt,
@@ -144,6 +156,8 @@ export class ApprovedReplyStore {
     approvedAt: string;
     expiresAt: string;
     errorCode: string;
+    kind?: 'reply' | 'mark';
+    mark?: '✅' | '👍';
   }): Promise<ApprovedReplyRecord> {
     await this.init();
     const existing = this.records.get(input.corrId);
@@ -155,6 +169,8 @@ export class ApprovedReplyStore {
       corrId: input.corrId,
       inquiryId: input.inquiryId,
       textSha256: input.textSha256.toLowerCase(),
+      ...(input.kind ? { kind: input.kind } : {}),
+      ...(input.mark ? { mark: input.mark } : {}),
       status: 'rejected',
       approvedAt: input.approvedAt,
       expiresAt: input.expiresAt,

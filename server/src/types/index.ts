@@ -310,13 +310,14 @@ export type SenderRole =
   | 'unknown_private';
 
 export interface SenderIdentityEntry {
-  role: Exclude<SenderRole, 'customer' | 'new_contact' | 'unknown_private'>;
+  role: Exclude<SenderRole, 'new_contact' | 'unknown_private'>;
   displayName: string;
   phones?: string[];
   lids?: string[];
   names?: string[];
   groupIds?: string[];
   maskedPhone?: string;
+  matchBySuffixOnly?: boolean;
 }
 
 export interface SenderIdentityResolution {
@@ -479,6 +480,10 @@ export interface ApprovedReplyRecord {
   corrId: string;
   inquiryId: string;
   textSha256: string;
+  kind?: 'reply' | 'mark';
+  mark?: '✅' | '👍';
+  sourceGroupId?: string;
+  targetWaMessageId?: string;
   status: ApprovedReplyStatus;
   approvedAt: string;
   expiresAt: string;
@@ -679,7 +684,8 @@ export interface WatchedGroupDefinition {
   id: string;
   name: string;
   isOrderGroup: boolean;
-  classification: 'customer_order' | 'dispatch_coordination' | 'delivery_photo_share';
+  classification: 'customer_order' | 'dispatch_coordination' | 'delivery_photo_share' | 'internal_report';
+  passiveOnly?: boolean;
 }
 
 export type GroupMembershipState = 'member' | 'not_member' | 'unknown';

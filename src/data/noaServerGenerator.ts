@@ -6,7 +6,7 @@ export function generateFullNoaServerMjs(
 ): string {
   const embeddedConfig = JSON.stringify(
     {
-      version: Math.max(172, Number(config.version || 0)),
+      version: Math.max(173, Number(config.version || 0)),
       brainProvider: config.brainProvider,
       brainModel: config.brainModel,
       temperaturePercent: config.temperaturePercent,
@@ -5071,32 +5071,61 @@ const DEFAULT_SENDER_IDENTITIES_SERVER = [
     maskedPhone: '•••8684'
   },
   {
-    role: 'staff',
-    displayName: 'נתנאל',
+    role: 'customer',
+    displayName: 'דניאל (קניין זבולון עדירן)',
     phones: [],
     lids: [],
-    names: ['נתנאל']
+    names: ['דניאל', 'דניאל זבולון', 'דניאל עדירן', 'דניאל (קניין זבולון עדירן)'],
+    maskedPhone: '•••6948',
+    matchBySuffixOnly: true
   },
   {
     role: 'staff',
-    displayName: 'תמיר',
+    displayName: 'נתנאל (קניין רכש ומחסן 90)',
     phones: [],
     lids: [],
-    names: ['תמיר']
+    names: ['נתנאל', 'נתנאל רכש', 'נתנאל מחסן 90'],
+    maskedPhone: '•••3933',
+    matchBySuffixOnly: true
   },
   {
     role: 'staff',
-    displayName: 'איציק זהבי',
+    displayName: 'יואב (סידור)',
     phones: [],
     lids: [],
-    names: ['איציק זהבי', 'איציק']
+    names: ['יואב', 'יואב סידור'],
+    maskedPhone: '•••6203',
+    matchBySuffixOnly: true
   },
   {
     role: 'staff',
-    displayName: 'אורן',
+    displayName: 'גליה (פקידת החרש)',
     phones: [],
     lids: [],
-    names: ['אורן']
+    names: ['גליה', 'גליה החרש'],
+    maskedPhone: '•••9926',
+    matchBySuffixOnly: true
+  },
+  {
+    role: 'staff',
+    displayName: 'תמיר מעודד (מחסן התלמיד)',
+    phones: [],
+    lids: [],
+    names: ['תמיר מעודד', 'תמיר', 'תמיר מחסן התלמיד']
+  },
+  {
+    role: 'staff',
+    displayName: 'איציק זהבי (מנהל החרש)',
+    phones: [],
+    lids: [],
+    names: ['איציק זהבי', 'איציק', 'איציק מנהל החרש']
+  },
+  {
+    role: 'staff',
+    displayName: 'אורן (מחסן החרש)',
+    phones: [],
+    lids: [],
+    names: ['אורן', 'אורן מחסן החרש']
   },
   {
     role: 'driver',
@@ -5547,10 +5576,11 @@ function resolveSenderIdentityServer({
         };
       }
     }
-    if (entry.maskedPhone && normName) {
+    if (entry.maskedPhone) {
       const suffix = String(entry.maskedPhone).replace(/\\D/g, '');
       const firstName = normalizeIdentityNameServer(String(entry.displayName || '').split(' ')[0] || '');
-      if (suffix.length === 4 && firstName && normName.includes(firstName) && Array.from(phoneTokens).some((p) => p.endsWith(suffix))) {
+      const hasFullSuffixMatch = suffix.length === 4 && Array.from(phoneTokens).some((p) => p.length >= 9 && p.endsWith(suffix));
+      if (hasFullSuffixMatch && (entry.matchBySuffixOnly || (firstName && normName && normName.includes(firstName)))) {
         return {
           role: entry.role,
           displayName: entry.displayName,
@@ -7249,8 +7279,18 @@ const WATCHED_ORDER_GROUPS_SERVER = [
   { id: '120363390702096083@g.us', name: 'הזמנות לקוחות בלבד ח.סבן' },
   { id: '120363151639755211@g.us', name: 'הזמנות' },
   { id: '120363239019649670@g.us', name: 'זבולון עדירן הזמנות' },
-  { id: '120363029681391313@g.us', name: 'שיתוף /נסיעה🚛צילום 📸תעודה' }
+  { id: '120363029681391313@g.us', name: 'שיתוף /נסיעה🚛צילום 📸תעודה' },
+  { id: String(process.env.MORNING_REPORT_GROUP_ID || '').trim(), name: 'דוח בוקר', isOrderGroup: false, classification: 'internal_report', passiveOnly: true }
 ];
+
+function isMorningReportGroupNameServer(groupName = '') {
+  const norm = normalizeGroupTitleForMatch(groupName);
+  return Boolean(norm && norm.includes('דוח בוקר'));
+}
+
+function isInternalStaffGroupServer(groupId = '', groupName = '') {
+  return INTERNAL_STAFF_GROUP_IDS_SERVER.has(String(groupId || '').trim()) || isMorningReportGroupNameServer(groupName);
+}
 
 function normalizeGroupTitleForMatch(raw = '') {
   return String(raw || '')
@@ -7267,7 +7307,7 @@ function findWatchedOrderGroupServer(chatId = '', groupName = '') {
     : [];
   const allGroups = [...WATCHED_ORDER_GROUPS_SERVER, ...configuredExtra];
   if (cleanId) {
-    const byId = allGroups.find((g) => String(g.id || '').trim() === cleanId);
+    const byId = allGroups.find((g) => String(g.id || '').trim() && String(g.id || '').trim() === cleanId);
     if (byId) return byId;
   }
   const normChatName = normalizeGroupTitleForMatch(groupName);
@@ -7699,7 +7739,7 @@ async function upsertOrderMonitorFromInput({
   const matchedGroup = findWatchedOrderGroupServer(sourceGroupId, sourceGroupName);
   const resolvedGroupId = String(sourceGroupId || matchedGroup?.id || '').trim();
   const resolvedGroupName = String(sourceGroupName || matchedGroup?.name || '').trim();
-  const internalGroupFlag = Boolean(isInternalGroup || INTERNAL_STAFF_GROUP_IDS_SERVER.has(resolvedGroupId));
+  const internalGroupFlag = Boolean(isInternalGroup || isInternalStaffGroupServer(resolvedGroupId, resolvedGroupName));
 
   const cleanPhoneInput = String(rawPhone || '').includes('@g.us') ? '' : String(rawPhone || '').trim();
   const cleanChatInput = String(rawChatId || '').includes('@g.us') ? '' : String(rawChatId || '').trim();
@@ -11813,10 +11853,43 @@ function saveApprovedRepliesStoreServer() {
   writeJsonAtomic(APPROVED_REPLIES_FILE_SERVER, approvedRepliesState);
 }
 
+function redactLogTextServer(raw) {
+  return String(raw || '')
+    .replace(/Bearer\\s+[A-Za-z0-9._~-]+/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/\\b[A-Za-z0-9._~-]{24,}\\b/g, (m) => (/^[a-z_]+$/.test(m) ? m : '[REDACTED_TOKEN]'))
+    .replace(/(?:\\+?972[-\\s]?|0)5\\d[-\\s]?\\d{3}[-\\s]?\\d{4}/g, (m) => {
+      const d = m.replace(/\\D/g, '');
+      return d.length >= 4 ? ('•••' + d.slice(-4)) : '•••';
+    })
+    .slice(0, 180);
+}
+
+function classifyControlSendErrorCodeServer(err, fallback = 'send_failed') {
+  const s = String(err?.message || err || '');
+  const isReact = fallback === 'reaction_send_failed';
+  if (/not attached|not ready|disconnected/i.test(s)) return 'whatsapp_not_ready';
+  if (/timeout|timed out/i.test(s)) return isReact ? 'reaction_timeout' : 'send_timeout';
+  if (/execution context|target closed|session closed|navigation/i.test(s)) {
+    return isReact ? 'reaction_nav_error' : 'send_nav_error';
+  }
+  if (/forbidden|permission|not authorized|not allowed|admin/i.test(s)) {
+    return isReact ? 'reaction_permission_denied' : 'send_permission_denied';
+  }
+  if (/rate.?limit|429|too many/i.test(s)) {
+    return isReact ? 'reaction_rate_limited' : 'send_rate_limited';
+  }
+  if (/not found|missing message|invalid message/i.test(s)) {
+    return isReact ? 'reaction_target_not_found' : 'send_target_not_found';
+  }
+  return fallback;
+}
+
 function emitApprovedReplyAuditServer(rec) {
   const entry = {
     corrId: rec.corrId,
     inquiryId: rec.inquiryId,
+    ...(rec.kind ? { kind: rec.kind } : {}),
+    ...(rec.mark ? { mark: rec.mark } : {}),
     textSha256: rec.textSha256,
     status: rec.status,
     ...(rec.errorCode ? { errorCode: rec.errorCode } : {}),
@@ -11824,14 +11897,16 @@ function emitApprovedReplyAuditServer(rec) {
     ts: new Date().toISOString()
   };
   approvedRepliesState.audit.push(entry);
-  // לוג ביקורת נקי: בלי טוקן, בלי טלפון מלא, בלי תוכן ההודעה
-  console.info(JSON.stringify({ event: 'approved_reply_audit', ...entry }));
+  // לוג ביקורת נקי: בלי טוקן, בלי טלפון מלא, בלי תוכן חופשי של ההודעה
+  console.info(JSON.stringify({ event: rec.kind === 'mark' ? 'approved_mark_audit' : 'approved_reply_audit', ...entry }));
 }
 
 function formatApprovedReplyStatusServer(rec) {
   return {
     corrId: rec.corrId,
     inquiryId: rec.inquiryId,
+    ...(rec.kind ? { kind: rec.kind } : {}),
+    ...(rec.mark ? { mark: rec.mark } : {}),
     textSha256: rec.textSha256,
     status: rec.status,
     approvedAt: rec.approvedAt,
@@ -12054,17 +12129,21 @@ app.post('/control/v1/approved-reply', async (req, res) => {
       emitApprovedReplyAuditServer(pendingRec);
       saveApprovedRepliesStoreServer();
       return res.status(200).json({ ok: true, duplicate: false, ...formatApprovedReplyStatusServer(pendingRec) });
-    } catch (_) {
+    } catch (err) {
       approvedReplyInFlight.delete(corrId);
+      const errCode = classifyControlSendErrorCodeServer(err, 'send_failed');
+      const detail = redactLogTextServer(err?.message || err);
+      console.warn(JSON.stringify({ event: 'approved_reply_send_error', corrId, inquiryId, errorCode: errCode, detail }));
       pendingRec.status = 'failed';
-      pendingRec.errorCode = 'send_failed';
+      pendingRec.errorCode = errCode;
       pendingRec.updatedAt = new Date().toISOString();
       emitApprovedReplyAuditServer(pendingRec);
       saveApprovedRepliesStoreServer();
-      return res.status(502).json({ ok: false, error: 'send_failed', ...formatApprovedReplyStatusServer(pendingRec) });
+      return res.status(errCode === 'whatsapp_not_ready' ? 503 : 502).json({ ok: false, error: errCode, errorCode: errCode, ...formatApprovedReplyStatusServer(pendingRec) });
     }
-  } catch (_) {
-    return res.status(500).json({ ok: false, error: 'internal_error' });
+  } catch (err) {
+    console.warn(JSON.stringify({ event: 'approved_reply_internal_error', detail: redactLogTextServer(err?.message || err) }));
+    return res.status(500).json({ ok: false, error: 'internal_error', errorCode: 'internal_error' });
   }
 });
 
@@ -12086,6 +12165,328 @@ app.all('/control/v1/approved-reply', (_req, res) => {
 });
 
 app.all('/control/v1/approved-reply/:corrId', (_req, res) => {
+  return res.status(405).json({ ok: false, error: 'method_not_allowed' });
+});
+
+// ==============================================================================
+// סימון אימוג׳י מאושר בלבד בקבוצות מנוטרות (✅/👍) — /control/v1/approved-mark
+// ==============================================================================
+const APPROVED_MARK_ALLOWED_SET = new Set(['✅', '👍']);
+const APPROVED_MARK_FORBIDDEN_FIELDS = [
+  ...APPROVED_REPLY_FORBIDDEN_FIELDS,
+  'sourceGroupId',
+  'groupId',
+  'waMessageId',
+  'text',
+  'message',
+  'body',
+  'caption'
+];
+
+function validateApprovedMarkTargetServer(inq) {
+  const linkedMon = (inq && typeof inq.id === 'string' && inq.id.startsWith('inq_'))
+    ? (orderMonitorsStore.find((m) => m && m.id === inq.id.slice(4)) || null)
+    : null;
+  const sourceGroupId = String(
+    inq.sourceGroupId ||
+    (inq.chatId && String(inq.chatId).includes('@g.us') ? inq.chatId : '') ||
+    linkedMon?.sourceGroupId ||
+    ''
+  ).trim();
+  const sourceGroupName = String(inq.sourceGroupName || linkedMon?.sourceGroupName || '').trim();
+  const waMessageId = String(inq.waMessageId || linkedMon?.waMessageId || '').trim();
+
+  if (!sourceGroupId || !sourceGroupId.includes('@g.us')) {
+    return { ok: false, status: 422, errorCode: 'group_target_missing' };
+  }
+  if (!waMessageId) {
+    return { ok: false, status: 422, errorCode: 'wa_message_id_missing' };
+  }
+
+  const combinedMeta = [inq.contactName, inq.displayName, inq.senderName, inq.reason, inq.summary].filter(Boolean).join(' ');
+  const normSender = normalizeContactPhoneKey(inq.phoneKey || inq.phone || '');
+  const contactDoc = normSender ? readContactMemoryDisk(normSender) : null;
+  if (
+    inq.privateForRami ||
+    inq.scope === 'personal' ||
+    isJulieContactServer(inq.phoneKey || inq.phone || '') ||
+    (contactDoc && isPersonalOnlyContact(contactDoc)) ||
+    isPersonalBridgeRecord(combinedMeta, inq.phoneKey || '') ||
+    APPROVED_REPLY_FAMILY_RE.test(combinedMeta)
+  ) {
+    return { ok: false, status: 403, errorCode: 'family_or_personal_blocked' };
+  }
+  if (
+    isHarelBlocked(inq.phoneKey || inq.phone || '') ||
+    contactDoc?.identity?.isHarel ||
+    contactDoc?.identity?.role === 'blocked' ||
+    inq.customerMatchStatus === 'management' ||
+    APPROVED_REPLY_MGMT_RE.test(String(inq.contactName || inq.displayName || '')) ||
+    APPROVED_REPLY_MGMT_RE.test(String(inq.senderName || ''))
+  ) {
+    return { ok: false, status: 403, errorCode: 'management_recipient_blocked' };
+  }
+  if (inq.isTest && inq.allowApprovedReplyTest !== true) {
+    return { ok: false, status: 403, errorCode: 'test_record_blocked' };
+  }
+
+  const watched = findWatchedOrderGroupServer(sourceGroupId, sourceGroupName);
+  if (!watched && !isCustomerOrdersGroupTarget(sourceGroupId, sourceGroupName)) {
+    return { ok: false, status: 403, errorCode: 'group_not_monitored' };
+  }
+  return { ok: true, sourceGroupId, sourceGroupName: sourceGroupName || watched?.name || '', waMessageId };
+}
+
+async function sendGroupReactionAsNoa(sourceGroupId, waMessageId, mark) {
+  if (!APPROVED_MARK_ALLOWED_SET.has(mark)) {
+    return { ok: false, errorCode: 'invalid_mark', error: 'only_check_or_thumbs_up_allowed' };
+  }
+  const cleanGroupId = String(sourceGroupId || '').trim();
+  const cleanWaId = String(waMessageId || '').trim();
+  if (!cleanGroupId.includes('@g.us')) {
+    return { ok: false, errorCode: 'group_target_missing', error: 'target_is_not_group' };
+  }
+  if (!cleanWaId) {
+    return { ok: false, errorCode: 'wa_message_id_missing', error: 'missing_wa_message_id' };
+  }
+  if (!findWatchedOrderGroupServer(cleanGroupId, '') && !isCustomerOrdersGroupTarget(cleanGroupId, '')) {
+    return { ok: false, errorCode: 'group_not_monitored', error: 'group_not_in_allowlist' };
+  }
+  if (isHarelBlocked(cleanGroupId)) {
+    return { ok: false, errorCode: 'management_recipient_blocked', error: 'harel_blocked' };
+  }
+  if (isJulieContactServer(cleanGroupId)) {
+    return { ok: false, errorCode: 'family_or_personal_blocked', error: 'family_blocked' };
+  }
+  if (!clientNoa || !isNoaReady) {
+    return { ok: false, errorCode: 'whatsapp_not_ready', error: 'whatsapp_client_not_ready' };
+  }
+
+  let targetMsg = null;
+  if (typeof clientNoa.getMessageById === 'function') {
+    try {
+      targetMsg = await clientNoa.getMessageById(cleanWaId);
+    } catch (err) {
+      console.warn(JSON.stringify({ event: 'approved_mark_get_msg_warn', detail: redactLogTextServer(err?.message || err) }));
+    }
+  }
+  if (!targetMsg && typeof clientNoa.getChatById === 'function') {
+    try {
+      const chat = await clientNoa.getChatById(cleanGroupId);
+      if (chat && typeof chat.fetchMessages === 'function') {
+        const recent = await chat.fetchMessages({ limit: 60 });
+        targetMsg = (recent || []).find((m) => m && (m.id?._serialized === cleanWaId || m.id?.id === cleanWaId)) || null;
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: classifyControlSendErrorCodeServer(err, 'reaction_target_lookup_failed'),
+        error: redactLogTextServer(err?.message || err)
+      };
+    }
+  }
+  if (!targetMsg) {
+    return { ok: false, errorCode: 'reaction_target_not_found', error: 'original_group_message_not_found' };
+  }
+  const msgRemote = String(targetMsg?.from || targetMsg?.id?.remote || '').trim();
+  if (msgRemote.endsWith('@g.us') && msgRemote !== cleanGroupId) {
+    return { ok: false, errorCode: 'reaction_group_mismatch', error: 'message_does_not_belong_to_source_group' };
+  }
+  if (typeof targetMsg.react !== 'function') {
+    return { ok: false, errorCode: 'reaction_api_unavailable', error: 'message_react_method_missing' };
+  }
+  try {
+    await targetMsg.react(mark);
+    return { ok: true, messageId: String(targetMsg?.id?._serialized || cleanWaId) };
+  } catch (err) {
+    return {
+      ok: false,
+      errorCode: classifyControlSendErrorCodeServer(err, 'reaction_send_failed'),
+      error: redactLogTextServer(err?.message || err)
+    };
+  }
+}
+
+function recordRejectedApprovedMarkServer({ corrId, inquiryId, mark, markSha256, approvedAt, expiresAt, errorCode }) {
+  loadApprovedRepliesStoreServer();
+  if (approvedRepliesState.records[corrId]) return approvedRepliesState.records[corrId];
+  const now = new Date().toISOString();
+  const rec = {
+    corrId,
+    inquiryId,
+    kind: 'mark',
+    mark,
+    textSha256: String(markSha256 || '').toLowerCase(),
+    status: 'rejected',
+    approvedAt,
+    expiresAt,
+    createdAt: now,
+    updatedAt: now,
+    errorCode
+  };
+  approvedRepliesState.records[corrId] = rec;
+  emitApprovedReplyAuditServer(rec);
+  saveApprovedRepliesStoreServer();
+  return rec;
+}
+
+app.use('/control/v1/approved-mark', checkApprovedReplyRateLimitServer);
+
+app.post('/control/v1/approved-mark', async (req, res) => {
+  try {
+    loadApprovedRepliesStoreServer();
+    const body = (req.body && typeof req.body === 'object') ? req.body : {};
+    for (const k of APPROVED_MARK_FORBIDDEN_FIELDS) {
+      if (body[k] !== undefined && body[k] !== null && body[k] !== '') {
+        return res.status(400).json({ ok: false, error: 'recipient_or_text_fields_forbidden', errorCode: 'recipient_or_text_fields_forbidden' });
+      }
+    }
+
+    const corrId = String(body.corrId || '').trim();
+    const inquiryId = String(body.inquiryId || '').trim();
+    const mark = typeof body.mark === 'string' ? body.mark.trim() : '';
+    const markSha256 = String(body.markSha256 || body.textSha256 || '').trim().toLowerCase();
+    const approvedAt = String(body.approvedAt || '').trim();
+    const expiresAt = String(body.expiresAt || '').trim();
+
+    if (!APPROVED_REPLY_CORR_RE.test(corrId)) {
+      return res.status(400).json({ ok: false, error: 'invalid_corr_id', errorCode: 'invalid_corr_id' });
+    }
+    if (!inquiryId || inquiryId.length > 120) {
+      return res.status(400).json({ ok: false, error: 'invalid_inquiry_id', errorCode: 'invalid_inquiry_id' });
+    }
+    if (!APPROVED_MARK_ALLOWED_SET.has(mark)) {
+      return res.status(400).json({ ok: false, error: 'invalid_mark', errorCode: 'invalid_mark' });
+    }
+    if (!APPROVED_REPLY_SHA256_RE.test(markSha256)) {
+      return res.status(400).json({ ok: false, error: 'invalid_mark_sha256', errorCode: 'invalid_mark_sha256' });
+    }
+
+    const existing = approvedRepliesState.records[corrId];
+    if (existing) {
+      if (!timingSafeTokenEqualServer(String(existing.textSha256 || '').toLowerCase(), markSha256)) {
+        return res.status(409).json({ ok: false, error: 'corr_id_hash_conflict', errorCode: 'corr_id_hash_conflict', ...formatApprovedReplyStatusServer(existing) });
+      }
+      return res.status(existing.status === 'sent' ? 200 : 409).json({
+        ok: existing.status === 'sent',
+        duplicate: true,
+        ...formatApprovedReplyStatusServer(existing)
+      });
+    }
+
+    const computedHash = nodeCrypto.createHash('sha256').update(mark, 'utf8').digest('hex').toLowerCase();
+    if (!timingSafeTokenEqualServer(computedHash, markSha256)) {
+      const rej = recordRejectedApprovedMarkServer({ corrId, inquiryId, mark, markSha256, approvedAt, expiresAt, errorCode: 'hash_mismatch' });
+      return res.status(400).json({ ok: false, error: 'hash_mismatch', errorCode: 'hash_mismatch', ...formatApprovedReplyStatusServer(rej) });
+    }
+
+    const approvedAtMs = Date.parse(approvedAt);
+    const expiresAtMs = Date.parse(expiresAt);
+    const nowMs = Date.now();
+    if (!Number.isFinite(approvedAtMs) || !Number.isFinite(expiresAtMs) || expiresAtMs <= approvedAtMs || (expiresAtMs - approvedAtMs) > APPROVED_REPLY_MAX_WINDOW_MS || approvedAtMs > nowMs + 60_000) {
+      const rej = recordRejectedApprovedMarkServer({ corrId, inquiryId, mark, markSha256, approvedAt, expiresAt, errorCode: 'invalid_approval_window' });
+      return res.status(400).json({ ok: false, error: 'invalid_approval_window', errorCode: 'invalid_approval_window', ...formatApprovedReplyStatusServer(rej) });
+    }
+    if (nowMs > expiresAtMs) {
+      const rej = recordRejectedApprovedMarkServer({ corrId, inquiryId, mark, markSha256, approvedAt, expiresAt, errorCode: 'approval_expired' });
+      return res.status(400).json({ ok: false, error: 'approval_expired', errorCode: 'approval_expired', ...formatApprovedReplyStatusServer(rej) });
+    }
+
+    const inqList = Array.isArray(agentState.customerInquiries) ? agentState.customerInquiries : [];
+    const inquiry = inqList.find((x) => x && x.id === inquiryId) || null;
+    if (!inquiry) {
+      const rej = recordRejectedApprovedMarkServer({ corrId, inquiryId, mark, markSha256, approvedAt, expiresAt, errorCode: 'inquiry_not_found' });
+      return res.status(404).json({ ok: false, error: 'inquiry_not_found', errorCode: 'inquiry_not_found', ...formatApprovedReplyStatusServer(rej) });
+    }
+
+    const targetCheck = validateApprovedMarkTargetServer(inquiry);
+    if (!targetCheck.ok) {
+      const rej = recordRejectedApprovedMarkServer({ corrId, inquiryId, mark, markSha256, approvedAt, expiresAt, errorCode: targetCheck.errorCode });
+      return res.status(targetCheck.status).json({ ok: false, error: targetCheck.errorCode, errorCode: targetCheck.errorCode, ...formatApprovedReplyStatusServer(rej) });
+    }
+
+    if (approvedReplyInFlight.has(corrId)) {
+      return res.status(409).json({ ok: false, error: 'request_in_flight', errorCode: 'request_in_flight', corrId });
+    }
+
+    const nowIso = new Date().toISOString();
+    const pendingRec = {
+      corrId,
+      inquiryId,
+      kind: 'mark',
+      mark,
+      textSha256: markSha256,
+      sourceGroupId: targetCheck.sourceGroupId,
+      targetWaMessageId: targetCheck.waMessageId,
+      status: 'pending',
+      approvedAt,
+      expiresAt,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    approvedReplyInFlight.add(corrId);
+    approvedRepliesState.records[corrId] = pendingRec;
+    emitApprovedReplyAuditServer(pendingRec);
+    saveApprovedRepliesStoreServer();
+
+    try {
+      const reactRes = await sendGroupReactionAsNoa(targetCheck.sourceGroupId, targetCheck.waMessageId, mark);
+      approvedReplyInFlight.delete(corrId);
+      if (!reactRes.ok) {
+        const errCode = reactRes.errorCode || 'reaction_send_failed';
+        console.warn(JSON.stringify({ event: 'approved_mark_failed', corrId, inquiryId, errorCode: errCode, detail: redactLogTextServer(reactRes.error || errCode) }));
+        pendingRec.status = 'failed';
+        pendingRec.errorCode = errCode;
+        pendingRec.updatedAt = new Date().toISOString();
+        emitApprovedReplyAuditServer(pendingRec);
+        saveApprovedRepliesStoreServer();
+        const statusHttp = (errCode === 'whatsapp_not_ready' || errCode === 'reaction_api_unavailable') ? 503 : 502;
+        return res.status(statusHttp).json({ ok: false, error: errCode, errorCode: errCode, ...formatApprovedReplyStatusServer(pendingRec) });
+      }
+      const sentAt = new Date().toISOString();
+      pendingRec.status = 'sent';
+      pendingRec.sentAt = sentAt;
+      pendingRec.updatedAt = sentAt;
+      pendingRec.messageId = String(reactRes.messageId || targetCheck.waMessageId);
+      delete pendingRec.errorCode;
+      emitApprovedReplyAuditServer(pendingRec);
+      saveApprovedRepliesStoreServer();
+      return res.status(200).json({ ok: true, duplicate: false, ...formatApprovedReplyStatusServer(pendingRec) });
+    } catch (err) {
+      approvedReplyInFlight.delete(corrId);
+      const errCode = classifyControlSendErrorCodeServer(err, 'reaction_send_failed');
+      console.warn(JSON.stringify({ event: 'approved_mark_exception', corrId, inquiryId, errorCode: errCode, detail: redactLogTextServer(err?.message || err) }));
+      pendingRec.status = 'failed';
+      pendingRec.errorCode = errCode;
+      pendingRec.updatedAt = new Date().toISOString();
+      emitApprovedReplyAuditServer(pendingRec);
+      saveApprovedRepliesStoreServer();
+      return res.status(errCode === 'whatsapp_not_ready' ? 503 : 502).json({ ok: false, error: errCode, errorCode: errCode, ...formatApprovedReplyStatusServer(pendingRec) });
+    }
+  } catch (err) {
+    console.warn(JSON.stringify({ event: 'approved_mark_internal_error', detail: redactLogTextServer(err?.message || err) }));
+    return res.status(500).json({ ok: false, error: 'internal_error', errorCode: 'internal_error' });
+  }
+});
+
+app.get('/control/v1/approved-mark/:corrId', (req, res) => {
+  loadApprovedRepliesStoreServer();
+  const corrId = String(req.params.corrId || '').trim();
+  if (!APPROVED_REPLY_CORR_RE.test(corrId)) {
+    return res.status(400).json({ ok: false, error: 'invalid_corr_id' });
+  }
+  const rec = approvedRepliesState.records[corrId];
+  if (!rec || rec.kind !== 'mark') {
+    return res.status(404).json({ ok: false, error: 'not_found' });
+  }
+  return res.json({ ok: true, ...formatApprovedReplyStatusServer(rec) });
+});
+
+app.all('/control/v1/approved-mark', (_req, res) => {
+  return res.status(405).json({ ok: false, error: 'method_not_allowed' });
+});
+
+app.all('/control/v1/approved-mark/:corrId', (_req, res) => {
   return res.status(405).json({ ok: false, error: 'method_not_allowed' });
 });
 
@@ -12725,8 +13126,9 @@ function initWhatsAppClients() {
     try {
       if (!isNoaReady || !clientNoa) {
         for (const grp of WATCHED_ORDER_GROUPS_SERVER) {
-          groupIntakeState.groupMeta[grp.id] = {
-            ...(groupIntakeState.groupMeta[grp.id] || {}),
+          const metaKey = grp.id || ('name:' + normalizeGroupTitleForMatch(grp.name));
+          groupIntakeState.groupMeta[metaKey] = {
+            ...(groupIntakeState.groupMeta[metaKey] || {}),
             membership: 'unknown',
             lastCheckedAt: nowIso,
             lastBackfillStatus: 'unknown',
@@ -12750,15 +13152,27 @@ function initWhatsAppClients() {
       }
 
       for (const grp of WATCHED_ORDER_GROUPS_SERVER) {
-        const meta = groupIntakeState.groupMeta[grp.id] || {};
+        const metaKey = grp.id || ('name:' + normalizeGroupTitleForMatch(grp.name));
+        const meta = groupIntakeState.groupMeta[metaKey] || {};
         meta.lastCheckedAt = nowIso;
-        const ch = groupChatMap.get(grp.id);
+        let ch = grp.id ? groupChatMap.get(grp.id) : null;
+        if (!ch && !grp.id) {
+          const targetNorm = normalizeGroupTitleForMatch(grp.name);
+          for (const candidateChat of groupChatMap.values()) {
+            const cNorm = normalizeGroupTitleForMatch(candidateChat?.name || '');
+            if (targetNorm && cNorm && (cNorm === targetNorm || cNorm.includes(targetNorm))) {
+              ch = candidateChat;
+              break;
+            }
+          }
+        }
+        const effectiveGid = grp.id || String(ch?.id?._serialized || '').trim() || metaKey;
         if (!ch) {
           meta.membership = 'not_member';
           meta.lastBackfillStatus = 'not_member';
           meta.lastError = 'החשבון המחובר אינו חבר בקבוצה או שהקבוצה לא נמצאה';
-          groupIntakeState.groupMeta[grp.id] = meta;
-          pushGroupIntakeException('group_not_member', grp.id, grp.name, meta.lastError);
+          groupIntakeState.groupMeta[effectiveGid] = meta;
+          pushGroupIntakeException('group_not_member', effectiveGid, grp.name, meta.lastError);
           continue;
         }
         meta.membership = 'member';
@@ -12784,13 +13198,13 @@ function initWhatsAppClients() {
           const msgErr = String(err?.message || err);
           meta.lastBackfillStatus = 'backfill_failed';
           meta.lastError = msgErr.slice(0, 240);
-          pushGroupIntakeException('backfill_failed', grp.id, grp.name, 'כשל בהשלמת היסטוריה: ' + msgErr);
+          pushGroupIntakeException('backfill_failed', effectiveGid, grp.name, 'כשל בהשלמת היסטוריה: ' + msgErr);
           if (isPuppeteerNavCrashError(err)) {
             isNoaReady = false;
             scheduleControlledWaReconnect('backfill_puppeteer_nav_error');
           }
         }
-        groupIntakeState.groupMeta[grp.id] = meta;
+        groupIntakeState.groupMeta[effectiveGid] = meta;
       }
       groupIntakeState.lastBackfillAt = nowIso;
       if (maxSeenSec > 0) groupIntakeState.backfillCheckpointSec = maxSeenSec;
@@ -12903,7 +13317,7 @@ function initWhatsAppClients() {
       }
 
       const groupFallbackKey = 'grp_' + onlyDigits(resolvedGroupId).slice(-14);
-      const isInternalGroup = INTERNAL_STAFF_GROUP_IDS_SERVER.has(resolvedGroupId);
+      const isInternalGroup = isInternalStaffGroupServer(resolvedGroupId, resolvedGroupName);
       const quotedMsg = msg.hasQuotedMsg ? await msg.getQuotedMessage().catch(() => null) : null;
       const quotedText = String(quotedMsg?.body || quotedMsg?.caption || '').trim();
       const quotedAuthor = String(quotedMsg?.author || quotedMsg?._data?.notifyName || '').trim();

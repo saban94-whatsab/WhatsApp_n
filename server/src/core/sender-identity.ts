@@ -55,32 +55,61 @@ export const DEFAULT_SENDER_IDENTITIES: SenderIdentityEntry[] = [
     maskedPhone: '•••8684',
   },
   {
-    role: 'staff',
-    displayName: 'נתנאל',
+    role: 'customer',
+    displayName: 'דניאל (קניין זבולון עדירן)',
     phones: [],
     lids: [],
-    names: ['נתנאל'],
+    names: ['דניאל', 'דניאל זבולון', 'דניאל עדירן', 'דניאל (קניין זבולון עדירן)'],
+    maskedPhone: '•••6948',
+    matchBySuffixOnly: true,
   },
   {
     role: 'staff',
-    displayName: 'תמיר',
+    displayName: 'נתנאל (קניין רכש ומחסן 90)',
     phones: [],
     lids: [],
-    names: ['תמיר'],
+    names: ['נתנאל', 'נתנאל רכש', 'נתנאל מחסן 90'],
+    maskedPhone: '•••3933',
+    matchBySuffixOnly: true,
   },
   {
     role: 'staff',
-    displayName: 'איציק זהבי',
+    displayName: 'יואב (סידור)',
     phones: [],
     lids: [],
-    names: ['איציק זהבי', 'איציק'],
+    names: ['יואב', 'יואב סידור'],
+    maskedPhone: '•••6203',
+    matchBySuffixOnly: true,
   },
   {
     role: 'staff',
-    displayName: 'אורן',
+    displayName: 'גליה (פקידת החרש)',
     phones: [],
     lids: [],
-    names: ['אורן'],
+    names: ['גליה', 'גליה החרש'],
+    maskedPhone: '•••9926',
+    matchBySuffixOnly: true,
+  },
+  {
+    role: 'staff',
+    displayName: 'תמיר מעודד (מחסן התלמיד)',
+    phones: [],
+    lids: [],
+    names: ['תמיר מעודד', 'תמיר', 'תמיר מחסן התלמיד'],
+  },
+  {
+    role: 'staff',
+    displayName: 'איציק זהבי (מנהל החרש)',
+    phones: [],
+    lids: [],
+    names: ['איציק זהבי', 'איציק', 'איציק מנהל החרש'],
+  },
+  {
+    role: 'staff',
+    displayName: 'אורן (מחסן החרש)',
+    phones: [],
+    lids: [],
+    names: ['אורן', 'אורן מחסן החרש'],
   },
   {
     role: 'driver',
@@ -148,15 +177,16 @@ export function loadSenderIdentities(overrides?: SenderIdentityEntry[]): SenderI
         for (const item of parsed) {
           if (item && typeof item === 'object' && typeof item.role === 'string' && typeof item.displayName === 'string') {
             const roleStr = item.role.trim().toLowerCase();
-            if (isInternalSenderRole(roleStr) || isPersonalFamilySenderRole(roleStr)) {
+            if (isInternalSenderRole(roleStr) || isPersonalFamilySenderRole(roleStr) || roleStr === 'customer') {
               result.push({
-                role: roleStr as Exclude<SenderRole, 'customer' | 'new_contact' | 'unknown_private'>,
+                role: roleStr as Exclude<SenderRole, 'new_contact' | 'unknown_private'>,
                 displayName: item.displayName.trim(),
                 phones: Array.isArray(item.phones) ? item.phones.map(String) : [],
                 lids: Array.isArray(item.lids) ? item.lids.map(String) : [],
                 names: Array.isArray(item.names) ? item.names.map(String) : [],
                 groupIds: Array.isArray(item.groupIds) ? item.groupIds.map(String) : [],
                 maskedPhone: typeof item.maskedPhone === 'string' ? item.maskedPhone : undefined,
+                matchBySuffixOnly: Boolean(item.matchBySuffixOnly),
               });
             }
           }
@@ -169,7 +199,7 @@ export function loadSenderIdentities(overrides?: SenderIdentityEntry[]): SenderI
 
   if (Array.isArray(overrides)) {
     for (const item of overrides) {
-      if (item && (isInternalSenderRole(item.role) || isPersonalFamilySenderRole(item.role))) {
+      if (item && (isInternalSenderRole(item.role) || isPersonalFamilySenderRole(item.role) || item.role === 'customer')) {
         result.push(item);
       }
     }
@@ -275,16 +305,14 @@ export function resolveSenderIdentity(input: {
         };
       }
     }
-    // Safe suffix fallback ONLY when driver entry carries maskedPhone AND name matches first token
-    if (entry.maskedPhone && normName) {
+    // Unique 4-digit suffix match for explicitly trained identities (requires full phone >= 9 digits).
+    // Checked BEFORE name fallback so e.g. Daniel •••6948 is never misclassified as Oren.
+    if (entry.maskedPhone) {
       const suffix = digitsOnly(entry.maskedPhone);
       const firstName = normalizeDisplayName(entry.displayName.split(' ')[0] || '');
-      if (
-        suffix.length === 4 &&
-        firstName &&
-        normName.includes(firstName) &&
-        Array.from(phoneTokens).some((p) => p.endsWith(suffix))
-      ) {
+      const hasFullSuffixMatch =
+        suffix.length === 4 && Array.from(phoneTokens).some((p) => p.length >= 9 && p.endsWith(suffix));
+      if (hasFullSuffixMatch && (entry.matchBySuffixOnly || (firstName && normName && normName.includes(firstName)))) {
         return {
           role: entry.role,
           displayName: entry.displayName,

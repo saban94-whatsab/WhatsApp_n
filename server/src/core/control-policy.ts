@@ -47,7 +47,8 @@ export interface OrderGroupPolicy {
   id: string;
   name: string;
   isOrderGroup: boolean;
-  classification: 'customer_order' | 'dispatch_coordination' | 'delivery_photo_share';
+  classification: 'customer_order' | 'dispatch_coordination' | 'delivery_photo_share' | 'internal_report';
+  passiveOnly?: boolean;
 }
 
 export const WATCHED_ORDER_GROUPS_SERVER: OrderGroupPolicy[] = [
@@ -59,6 +60,13 @@ export const WATCHED_ORDER_GROUPS_SERVER: OrderGroupPolicy[] = [
   { id: '120363151639755211@g.us', name: 'הזמנות', isOrderGroup: true, classification: 'customer_order' },
   { id: '120363239019649670@g.us', name: 'זבולון עדירן הזמנות', isOrderGroup: true, classification: 'customer_order' },
   { id: '120363029681391313@g.us', name: 'שיתוף /נסיעה🚛צילום 📸תעודה', isOrderGroup: false, classification: 'delivery_photo_share' },
+  {
+    id: String(process.env.MORNING_REPORT_GROUP_ID || '').trim(),
+    name: 'דוח בוקר',
+    isOrderGroup: false,
+    classification: 'internal_report',
+    passiveOnly: true,
+  },
 ];
 
 export const KNOWN_ORDER_GROUPS: OrderGroupPolicy[] = WATCHED_ORDER_GROUPS_SERVER;
@@ -71,16 +79,29 @@ export function normalizeGroupTitleForMatch(raw = ''): string {
     .trim();
 }
 
+export function isMorningReportGroupName(groupName = ''): boolean {
+  const norm = normalizeGroupTitleForMatch(groupName);
+  return Boolean(norm && norm.includes('דוח בוקר'));
+}
+
 export function findWatchedOrderGroupServer(chatId = '', groupName = ''): OrderGroupPolicy | null {
   const cleanId = String(chatId || '').trim();
+  const normName = normalizeGroupTitleForMatch(groupName);
   // Exact chatId match MUST always win first.
   if (cleanId) {
-    const byId = WATCHED_ORDER_GROUPS_SERVER.find((g) => g.id === cleanId);
+    const byId = WATCHED_ORDER_GROUPS_SERVER.find((g) => g.id && g.id === cleanId);
     if (byId) return byId;
-    // If a full @g.us JID was supplied and doesn't match the 8 approved IDs, reject it!
-    if (cleanId.endsWith('@g.us')) return null;
+    // Allow name match for monitored passive groups without a configured @g.us ID (e.g. "דוח בוקר").
+    if (cleanId.endsWith('@g.us')) {
+      if (normName) {
+        const byUnpinnedName = WATCHED_ORDER_GROUPS_SERVER.find(
+          (g) => !g.id && normalizeGroupTitleForMatch(g.name) && (normName === normalizeGroupTitleForMatch(g.name) || normName.includes(normalizeGroupTitleForMatch(g.name))),
+        );
+        if (byUnpinnedName) return byUnpinnedName;
+      }
+      return null;
+    }
   }
-  const normName = normalizeGroupTitleForMatch(groupName);
   if (!normName) return null;
   const exact = WATCHED_ORDER_GROUPS_SERVER.find((g) => normalizeGroupTitleForMatch(g.name) === normName);
   if (exact) return exact;

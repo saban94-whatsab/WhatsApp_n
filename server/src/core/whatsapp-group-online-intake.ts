@@ -40,6 +40,7 @@ import {
 } from '../integrations/bridge-privacy-filter.ts';
 import {
   findWatchedOrderGroupServer,
+  isMorningReportGroupName,
   maskPhoneForAudit,
   WATCHED_ORDER_GROUPS_SERVER,
 } from './control-policy.ts';
@@ -400,7 +401,7 @@ export class WhatsappGroupOnlineIntake {
     text: string;
     quotedText?: string;
   }): ResolvedCustomerInfo {
-    const isInternalGroup = INTERNAL_STAFF_GROUP_IDS.has(input.sourceGroupId);
+    const isInternalGroup = INTERNAL_STAFF_GROUP_IDS.has(input.sourceGroupId) || isMorningReportGroupName(input.sourceGroupId);
     const senderPhoneOnly = normalizePhoneKey(input.senderPhone || input.authorRaw);
     const phoneInText = extractPhoneFromText(input.text);
     const quotedText = String(input.quotedText || '').trim();
@@ -885,8 +886,8 @@ export class WhatsappGroupOnlineIntake {
       };
     }
 
-    const sourceGroupId = matchedGroup.id;
-    const sourceGroupName = matchedGroup.name;
+    const sourceGroupId = matchedGroup.id || rawChatId;
+    const sourceGroupName = matchedGroup.name || String(msg.groupName || '');
     const gMeta = this.getOrCreateGroupMeta(sourceGroupId);
     gMeta.membership = 'member';
     gMeta.lastCheckedAt = nowIso;
@@ -1188,8 +1189,8 @@ export class WhatsappGroupOnlineIntake {
     const matchedGroup = findWatchedOrderGroupServer(rawChatId, msg.groupName || '');
     if (!matchedGroup) return;
 
-    const sourceGroupId = matchedGroup.id;
-    const sourceGroupName = matchedGroup.name;
+    const sourceGroupId = matchedGroup.id || rawChatId;
+    const sourceGroupName = matchedGroup.name || String(msg.groupName || '');
     const bodyStr = String(msg.body || msg.caption || '').trim();
     const waMessageId = String(
       msg.waMessageId ||
@@ -2118,6 +2119,7 @@ export class WhatsappGroupOnlineIntake {
       const memberIds = new Set(await this.bridge.listGroupIds());
 
       for (const grp of WATCHED_ORDER_GROUPS_SERVER) {
+        if (!grp.id) continue;
         const gMeta = this.getOrCreateGroupMeta(grp.id);
         gMeta.lastCheckedAt = nowIso;
 

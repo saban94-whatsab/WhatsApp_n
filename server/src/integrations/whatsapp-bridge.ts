@@ -11,6 +11,11 @@ export interface WhatsappBridgeAdapter {
   getStatus(): BridgeStatus;
   getQrCode(): string | null;
   sendText(to: string, text: string): Promise<{ ok: boolean; messageId?: string; error?: string }>;
+  sendReaction?(
+    chatId: string,
+    waMessageId: string,
+    mark: '✅' | '👍',
+  ): Promise<{ ok: boolean; messageId?: string; errorCode?: string; error?: string }>;
   listGroupIds?(): Promise<string[]>;
   fetchGroupMessages?(groupId: string, opts: { limit: number; sinceMs: number }): Promise<IncomingWhatsappGroupMessage[]>;
   reconnect?(): Promise<{ ok: boolean; error?: string }>;
@@ -40,5 +45,13 @@ export class DetachedWhatsappBridge implements WhatsappBridgeAdapter {
 
   async sendText(_to: string, _text: string): Promise<{ ok: boolean; messageId?: string; error?: string }> {
     return { ok: false, error: 'whatsapp-web.js bridge is not attached' };
+  }
+
+  async sendReaction(
+    _chatId: string,
+    _waMessageId: string,
+    _mark: '✅' | '👍',
+  ): Promise<{ ok: boolean; messageId?: string; errorCode?: string; error?: string }> {
+    return { ok: false, errorCode: 'whatsapp_not_ready', error: 'whatsapp-web.js bridge is not attached' };
   }
 }

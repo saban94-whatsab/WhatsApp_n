@@ -28,6 +28,7 @@ import { runTrainingDynamicsTests } from './training-dynamics-tests.ts';
 import { runJulieCustodyRulingTests } from './julie-custody-ruling-tests.ts';
 import { runPrivacyHygieneRulingTests } from './privacy-hygiene-ruling-tests.ts';
 import { runReplyUiV3Tests } from './reply-ui-v3-tests.ts';
+import { runApprovedMarkTests } from './approved-mark-tests.ts';
 
 const TEST_SECRET = 'unit-test-secret-token-2026';
 const TEST_WEBHOOK_SECRET = 'unit-test-meta-app-secret-2026';
@@ -787,6 +788,7 @@ async function runTests(): Promise<void> {
     await runJulieCustodyRulingTests();
     await runPrivacyHygieneRulingTests();
     await runReplyUiV3Tests();
+    await runApprovedMarkTests();
 
     console.log('ALL_NOA_SERVER_TESTS_PASSED');
   } finally {

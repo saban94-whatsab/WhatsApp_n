@@ -54,8 +54,8 @@ export async function runWhatsappGroupIntakeTests(): Promise<void> {
     ownerLid: '140901368230048',
   });
 
-  // Check #1: exact 8 watched groups
-  assert.equal(WATCHED_ORDER_GROUPS_SERVER.length, 8, 'Must contain exactly 8 watched WhatsApp groups');
+  // Check #1: exact 9 watched groups (including passive Morning Report)
+  assert.equal(WATCHED_ORDER_GROUPS_SERVER.length, 9, 'Must contain exactly 9 watched WhatsApp groups');
   assert.equal(
     WATCHED_ORDER_GROUPS_SERVER.find((g) => g.id === deliveryShareGroupId)?.isOrderGroup,
     false,
@@ -422,7 +422,7 @@ export async function runWhatsappGroupIntakeTests(): Promise<void> {
     const bGroupStatus = await jsonReq(baseUrl, '/bridge/v1/group-intake-status', {}, TEST_BRIDGE_TOKEN);
     assert.equal(bGroupStatus.status, 200);
     assert.equal(bGroupStatus.body.personalDataFiltered, true);
-    assert.equal((bGroupStatus.body.groups as Array<unknown>).length, 8);
+    assert.equal((bGroupStatus.body.groups as Array<unknown>).length, 9);
 
     // Check #15: Puppeteer "Execution context was destroyed" error handled safely without crash, triggers controlled reconnect
     await booted.engine.groupIntake.handleClientError(
